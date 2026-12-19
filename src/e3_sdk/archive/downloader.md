@@ -1,5 +1,7 @@
 # `e3_sdk.archive.downloader`
 
+Download tasks may specify a remote `modified_time` in Unix seconds. Existing files with a different timestamp are refreshed, and successful downloads retain the remote timestamp. Without a timestamp, the downloader uses the existing size-based behavior.
+
 Bounded-concurrency streaming downloader for large Moodle assets (videos up to several hundred MB, slides, attachments, and embedded images).
 
 ## Public API

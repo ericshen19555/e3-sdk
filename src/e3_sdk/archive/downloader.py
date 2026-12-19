@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Sequence
@@ -39,6 +40,7 @@ class DownloadTask:
     dest_path: Path
     expected_size: int | None = None
     label: str | None = None
+    modified_time: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +68,7 @@ def resolve_collision_free_paths(tasks: Sequence[DownloadTask]) -> list[Download
                 dest_path=parent / unique_name,
                 expected_size=task.expected_size,
                 label=task.label,
+                modified_time=task.modified_time,
             )
         )
     return resolved
@@ -99,6 +102,8 @@ class ConcurrentDownloader:
     def _should_skip(self, task: DownloadTask) -> bool:
         if not self.skip_existing or not task.dest_path.exists():
             return False
+        if task.modified_time and int(task.dest_path.stat().st_mtime) != task.modified_time:
+            return False
         if task.expected_size is None or task.expected_size <= 0:
             return task.dest_path.stat().st_size > 0
         return task.dest_path.stat().st_size == task.expected_size
@@ -118,6 +123,8 @@ class ConcurrentDownloader:
                     task.dest_path,
                     chunk_size=self.chunk_size,
                 )
+                if task.modified_time and task.modified_time > 0:
+                    os.utime(task.dest_path, (task.modified_time, task.modified_time))
                 return DownloadResult(task=task, status="downloaded", bytes_written=written)
             except (E3Error, OSError) as exc:
                 last_error = str(exc)

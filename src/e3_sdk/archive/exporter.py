@@ -235,11 +235,15 @@ class CourseArchiver:
         changed_files: list[str] = []
         used_by_dir: dict[Path, set[str]] = {}
 
-        def queue_file(target_dir: Path, filename: str, url: str, size: int | None) -> Path:
+        def queue_file(
+            target_dir: Path, filename: str, url: str, size: int | None, modified_time: int | None = None
+        ) -> Path:
             used = used_by_dir.setdefault(target_dir, set())
             unique_name = deduplicate_filename(sanitize_filename(filename), used)
             dest = target_dir / unique_name
-            tasks.append(DownloadTask(url=url, dest_path=dest, expected_size=size or None))
+            tasks.append(DownloadTask(
+                url=url, dest_path=dest, expected_size=size or None, modified_time=modified_time or None
+            ))
             return dest
 
         items: list[MaterialItem] = [
@@ -273,7 +277,7 @@ class CourseArchiver:
                 if item.intro_files:
                     lines.append("## Intro Files")
                     for mf in item.intro_files:
-                        dest = queue_file(item_dir / "intro_files", mf.filename, mf.url, mf.size)
+                        dest = queue_file(item_dir / "intro_files", mf.filename, mf.url, mf.size, mf.timemodified)
                         rel = os.path.relpath(dest, item_dir).replace(os.sep, "/")
                         lines.append(f"- [{mf.filename}]({rel}) ({mf.kind}, {mf.size} bytes)")
                     lines.append("")
@@ -283,7 +287,7 @@ class CourseArchiver:
 
             for mf in item.files:
                 sub = _safe_rel_subpath(mf.filepath)
-                queue_file(item_dir / sub, mf.filename, mf.url, mf.size)
+                queue_file(item_dir / sub, mf.filename, mf.url, mf.size, mf.timemodified)
 
         if materials.supervideo_items:
             report.supervideos_skipped += len(materials.supervideo_items)
