@@ -117,7 +117,7 @@ def _cmd_sso(args: argparse.Namespace) -> int:
     if args.listen:
         with SsoCallbackServer(port=args.port) as server:
             print(f"Listening locally on port {server.port} (timeout {args.timeout:.0f}s)...")
-            callback_url = server.wait_for_callback(timeout=args.timeout)
+            callback_url = server.wait(timeout=args.timeout)
     else:
         callback_url = input("Paste the redirect callback URL (moodlemobile://token=...): ").strip()
 
