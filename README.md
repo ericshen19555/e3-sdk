@@ -50,6 +50,21 @@ uv run e3 archive --site nycu --output ./my-e3-archive
 uv run e3 ws core_course_get_contents courseid=25283
 ```
 
+### Shell completion
+
+With `e3` on your PATH, enable completion in your current shell using the matching command.
+
+```sh
+# Bash
+eval "$(e3 completion bash)"
+# Zsh, after compinit
+eval "$(e3 completion zsh)"
+# Fish
+e3 completion fish | source
+```
+
+Add the command to your shell startup file for persistent completion.
+
 ### Python SDK
 
 ```python

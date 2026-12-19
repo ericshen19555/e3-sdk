@@ -4,6 +4,7 @@ Headless `argparse`-based CLI entrypoint installed as the `e3` command (no extra
 
 ## Subcommands
 
+- `e3 completion <bash|zsh|fish>`: prints a shell completion registration script.
 - `e3 sites`: lists built-in Taiwan university Moodle presets (`sso-only` and mail plugin flags).
 - `e3 login`: exchanges username/password via `/login/token.php` and prints the token (or JSON with user info).
 - `e3 sso`: prints the SSO launch URL, verifies the returned callback URL (paste or `--listen`), and prints the token.
@@ -12,6 +13,23 @@ Headless `argparse`-based CLI entrypoint installed as the `e3` command (no extra
 - `e3 ws <wsfunction> [key=value ...]`: direct read-only Web Service caller (replaces `scripts/e3-ws.py` with `assert_read_only` protection).
 - `e3 mail`: lists internal mail index without opening messages (preserves server-side unread state).
 - `e3 calendar`: lists unsubmitted action events or upcoming calendar view (with base64 images stripped).
+
+## Shell completion
+
+With `e3` on your PATH, load the script in the current shell.
+
+```sh
+# Bash
+eval "$(e3 completion bash)"
+
+# Zsh, after compinit
+eval "$(e3 completion zsh)"
+
+# Fish
+e3 completion fish | source
+```
+
+Add the matching command to your shell startup file to enable it in future sessions. Completion covers commands, options, site IDs, mail folders and plugins, option choices, and archive output directories. It runs locally without credentials or network access.
 
 ## Environment Variables
 

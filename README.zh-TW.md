@@ -50,6 +50,21 @@ uv run e3 archive --site nycu --output ./my-e3-archive
 uv run e3 ws core_course_get_contents courseid=25283
 ```
 
+### Shell 自動補全
+
+確認 `e3` 位於 PATH 後，依使用的 Shell 執行對應指令。
+
+```sh
+# Bash
+eval "$(e3 completion bash)"
+# Zsh，需先執行 compinit
+eval "$(e3 completion zsh)"
+# Fish
+e3 completion fish | source
+```
+
+將對應指令加入 Shell 啟動設定，即可在之後的工作階段使用補全。補全在本機執行，不需登入 E3。
+
 ### Python SDK 範例
 
 ```python

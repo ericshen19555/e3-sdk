@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from e3_sdk.archive.exporter import ArchiveOptions, CourseArchiver
+from e3_sdk.completion import SHELLS, candidates, shell_script
 from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import E3Error
 from e3_sdk.core.guard import assert_read_only
@@ -251,12 +252,21 @@ def _add_auth_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--username", help="Username for token login (or E3_USERNAME env)")
 
 
+def _cmd_completion(args: argparse.Namespace) -> int:
+    print(shell_script(args.shell), end="")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="e3",
         description="Headless, read-only SDK CLI for NYCU E3 and compatible Moodle systems.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_completion = sub.add_parser("completion", help="Print a shell completion script")
+    p_completion.add_argument("shell", choices=SHELLS, help="Shell to configure")
+    p_completion.set_defaults(func=_cmd_completion)
 
     p_sites = sub.add_parser("sites", help="List built-in university Moodle presets")
     p_sites.set_defaults(func=_cmd_sites)
@@ -327,6 +337,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["__complete"]:
+        words = argv[2:] if argv[1:2] == ["--"] else argv[1:]
+        for candidate in candidates(parser, words):
+            print(candidate)
+        return 0
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
