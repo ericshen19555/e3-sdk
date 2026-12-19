@@ -1,0 +1,463 @@
+# Copyright (c) EM3 Contributors (elvisdragonmao/EM3)
+# Copyright (c) 2026 e3-sdk Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Adapted from EM3 commit bca683c05101d1ab11494aab4adf8e5e6ba99d2d:
+#   - src/lib/moodle/client.ts
+#   - worker/moodle.ts
+# Modifications:
+#   - Eliminated all global mutable baseUrl/token state in favor of stateless MoodleClient instances.
+#   - Enforced read-only guards on call(), call_many(), and call_many_safe().
+#   - Omitted uploadToDraft() (e3-sdk is strictly read-only).
+#   - Added streaming downloads with atomic .part replacement and HTTP 200 JSON error sniffing.
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import requests
+
+from .errors import AuthError, MoodleError, ReadOnlyViolationError, is_moodle_error_payload
+from .files import attach_token, rewrite_pluginfile_url
+from .guard import assert_read_only
+from .params import urlencode_moodle_params
+from .site import is_same_site, join_site_url, normalize_base_url
+
+_BATCH_WSFUNCTION = "tool_mobile_call_external_functions"
+_PLUGINFILE_MARKER = "/webservice/pluginfile.php/"
+_JSON_SNIFF_LIMIT = 65536
+
+
+def _parse_batch_exception(raw_exc: Any) -> MoodleError:
+    if isinstance(raw_exc, dict):
+        if is_moodle_error_payload(raw_exc):
+            return MoodleError.from_payload(raw_exc)
+        return MoodleError(str(raw_exc.get("message") or raw_exc), errorcode="batch_error", raw=raw_exc)
+    if isinstance(raw_exc, str):
+        stripped = raw_exc.strip()
+        if stripped.startswith("{"):
+            try:
+                decoded = json.loads(stripped)
+            except json.JSONDecodeError:
+                decoded = None
+            if isinstance(decoded, dict):
+                if is_moodle_error_payload(decoded):
+                    return MoodleError.from_payload(decoded)
+                return MoodleError(
+                    str(decoded.get("message") or stripped),
+                    errorcode=str(decoded.get("errorcode") or "batch_error"),
+                    raw=decoded,
+                )
+        return MoodleError(stripped or "Batch web service error", errorcode="batch_error")
+    return MoodleError("Batch web service error", errorcode="batch_error")
+
+
+def _maybe_raise_json_error(payload_bytes: bytes) -> None:
+    stripped = payload_bytes.lstrip()
+    if not stripped.startswith(b"{"):
+        return
+    try:
+        decoded = json.loads(stripped.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return
+    if is_moodle_error_payload(decoded):
+        raise MoodleError.from_payload(decoded)
+
+
+class MoodleClient:
+    """Stateless, read-only-by-default client for Moodle's mobile REST API."""
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str | None = None,
+        *,
+        timeout: float = 60.0,
+        session: requests.Session | None = None,
+        read_only: bool = True,
+        user_agent: str | None = None,
+    ) -> None:
+        self.base_url: str = normalize_base_url(base_url)
+        self.token: str | None = token
+        self.timeout: float = timeout
+        self.read_only: bool = read_only
+        self.user_agent: str | None = user_agent
+        self._owns_session: bool = session is None
+        self._session: requests.Session = session if session is not None else requests.Session()
+
+    def _headers(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if self.user_agent:
+            headers["User-Agent"] = self.user_agent
+        if extra:
+            headers.update(extra)
+        return headers
+
+    @classmethod
+    def login(
+        cls,
+        base_url: str,
+        username: str,
+        password: str,
+        *,
+        service: str = "moodle_mobile_app",
+        timeout: float = 60.0,
+        session: requests.Session | None = None,
+        read_only: bool = True,
+        user_agent: str | None = None,
+    ) -> MoodleClient:
+        """Authenticate against ``/login/token.php`` and return a token-bearing client."""
+        normalized = normalize_base_url(base_url)
+        owns_session = session is None
+        sess = session if session is not None else requests.Session()
+        headers: dict[str, str] = {"Content-Type": "application/x-www-form-urlencoded"}
+        if user_agent:
+            headers["User-Agent"] = user_agent
+
+        endpoint = join_site_url(normalized, "login/token.php")
+        try:
+            response = sess.post(
+                endpoint,
+                data={"username": username, "password": password, "service": service},
+                headers=headers,
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            if owns_session:
+                sess.close()
+            raise MoodleError(f"Network error contacting Moodle login endpoint: {exc}", errorcode="network") from exc
+
+        if not response.ok:
+            if owns_session:
+                sess.close()
+            raise MoodleError(f"HTTP {response.status_code} during login", errorcode="http")
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            if owns_session:
+                sess.close()
+            raise MoodleError("Login endpoint did not return valid JSON.", errorcode="notmoodle") from exc
+
+        if not isinstance(data, dict):
+            if owns_session:
+                sess.close()
+            raise MoodleError("Unexpected login response format.", errorcode="notmoodle")
+
+        if is_moodle_error_payload(data) or "error" in data:
+            if owns_session:
+                sess.close()
+            err_code = str(data.get("errorcode") or "invalidlogin")
+            err_msg = str(data.get("message") or data.get("error") or err_code)
+            raise AuthError(err_msg, errorcode=err_code, raw=data)
+
+        token = data.get("token")
+        if not isinstance(token, str) or not token:
+            if owns_session:
+                sess.close()
+            raise AuthError("Login response did not contain a token.", errorcode="missingtoken", raw=data)
+
+        client = cls(
+            normalized,
+            token=token,
+            timeout=timeout,
+            session=sess,
+            read_only=read_only,
+            user_agent=user_agent,
+        )
+        client._owns_session = owns_session
+        return client
+
+    def with_token(self, token: str) -> MoodleClient:
+        """Return a new client sharing this configuration and session with a different token."""
+        return MoodleClient(
+            self.base_url,
+            token=token,
+            timeout=self.timeout,
+            session=self._session,
+            read_only=self.read_only,
+            user_agent=self.user_agent,
+        )
+
+    def _call_unchecked(self, wsfunction: str, params: Mapping[str, Any] | None = None) -> Any:
+        if not self.token:
+            raise AuthError("Not authenticated: missing Moodle token.", errorcode="notloggedin")
+
+        payload: dict[str, Any] = dict(params) if params else {}
+        payload["wstoken"] = self.token
+        payload["wsfunction"] = wsfunction
+        payload["moodlewsrestformat"] = "json"
+        body = urlencode_moodle_params(payload)
+
+        endpoint = f"{join_site_url(self.base_url, 'webservice/rest/server.php')}?wsfunction={wsfunction}"
+        try:
+            response = self._session.post(
+                endpoint,
+                data=body,
+                headers=self._headers({"Content-Type": "application/x-www-form-urlencoded"}),
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise MoodleError(f"Network error calling {wsfunction}: {exc}", errorcode="network") from exc
+
+        if not response.ok:
+            raise MoodleError(f"HTTP {response.status_code} calling {wsfunction}", errorcode="http")
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise MoodleError(f"Invalid JSON response calling {wsfunction}", errorcode="notmoodle") from exc
+
+        if is_moodle_error_payload(data):
+            raise MoodleError.from_payload(data)
+        return data
+
+    def call(self, wsfunction: str, params: Mapping[str, Any] | None = None) -> Any:
+        """Invoke a Moodle REST web service function."""
+        if self.read_only:
+            assert_read_only(wsfunction)
+        return self._call_unchecked(wsfunction, params)
+
+    def _validate_batch_requests(
+        self, requests_list: Sequence[tuple[str, Mapping[str, Any] | None]]
+    ) -> list[dict[str, Any]]:
+        packed: list[dict[str, Any]] = []
+        for wsfunction, args in requests_list:
+            if wsfunction.strip() == _BATCH_WSFUNCTION:
+                raise ReadOnlyViolationError(
+                    f"Nested {_BATCH_WSFUNCTION!r} calls are not allowed in batch requests."
+                )
+            if self.read_only:
+                assert_read_only(wsfunction)
+            packed.append(
+                {
+                    "function": wsfunction,
+                    "arguments": json.dumps(dict(args) if args else {}, ensure_ascii=False),
+                    "settingfilter": 1,
+                    "settingfileurl": 1,
+                }
+            )
+        return packed
+
+    def _execute_batch(
+        self, requests_list: Sequence[tuple[str, Mapping[str, Any] | None]]
+    ) -> list[dict[str, Any]]:
+        packed = self._validate_batch_requests(requests_list)
+        result = self._call_unchecked(_BATCH_WSFUNCTION, {"requests": packed})
+        if not isinstance(result, dict) or not isinstance(result.get("responses"), list):
+            raise MoodleError("Malformed batch response from Moodle.", errorcode="notmoodle")
+        return result["responses"]
+
+    def call_many(
+        self, requests_list: Sequence[tuple[str, Mapping[str, Any] | None]]
+    ) -> list[Any]:
+        """Run multiple WS calls in one HTTP request; raises on the first item error."""
+        if not requests_list:
+            return []
+        responses = self._execute_batch(requests_list)
+        output: list[Any] = []
+        for item in responses:
+            if item.get("error"):
+                raise _parse_batch_exception(item.get("exception"))
+            raw_data = item.get("data")
+            if isinstance(raw_data, str):
+                decoded = json.loads(raw_data) if raw_data else None
+                if is_moodle_error_payload(decoded):
+                    raise MoodleError.from_payload(decoded)
+                output.append(decoded)
+            else:
+                if is_moodle_error_payload(raw_data):
+                    raise MoodleError.from_payload(raw_data)
+                output.append(raw_data)
+        return output
+
+    def call_many_safe(
+        self, requests_list: Sequence[tuple[str, Mapping[str, Any] | None]]
+    ) -> list[dict[str, Any]]:
+        """Run multiple WS calls in one HTTP request without aborting on per-item errors.
+
+        Each returned element is either ``{"ok": True, "data": ...}`` or
+        ``{"ok": False, "error": MoodleError}``.
+        """
+        if not requests_list:
+            return []
+        responses = self._execute_batch(requests_list)
+        output: list[dict[str, Any]] = []
+        for item in responses:
+            if item.get("error"):
+                output.append({"ok": False, "error": _parse_batch_exception(item.get("exception"))})
+                continue
+            raw_data = item.get("data")
+            try:
+                decoded = json.loads(raw_data) if isinstance(raw_data, str) and raw_data else raw_data
+            except json.JSONDecodeError as exc:
+                output.append(
+                    {
+                        "ok": False,
+                        "error": MoodleError(f"Invalid JSON in batch item: {exc}", errorcode="notmoodle"),
+                    }
+                )
+                continue
+            if is_moodle_error_payload(decoded):
+                output.append({"ok": False, "error": MoodleError.from_payload(decoded)})
+            else:
+                output.append({"ok": True, "data": decoded})
+        return output
+
+    def _prepare_file_url(self, fileurl: str) -> str:
+        rewritten = rewrite_pluginfile_url(fileurl, base_url=self.base_url)
+        needs_token = (
+            is_same_site(rewritten, self.base_url)
+            and _PLUGINFILE_MARKER in urlsplit(rewritten).path
+        )
+        if needs_token:
+            if not self.token:
+                raise AuthError("Not authenticated: missing Moodle token.", errorcode="notloggedin")
+            return attach_token(rewritten, self.token, base_url=self.base_url)
+        return rewritten
+
+    def download_stream(
+        self,
+        fileurl: str,
+        dest_path: Path | str,
+        *,
+        chunk_size: int = 1024 * 1024,
+    ) -> int:
+        """Stream a file to ``<dest_path>.part`` and atomically move it to ``dest_path``.
+
+        Detects Moodle HTTP 200 JSON error responses (e.g. ``missingparam``, ``invalidtoken``)
+        and raises ``MoodleError`` / ``AuthError`` instead of saving error JSON to disk.
+        """
+        target_url = self._prepare_file_url(fileurl)
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part_path = Path(f"{dest}.part")
+
+        total_bytes = 0
+        try:
+            with self._session.get(
+                target_url,
+                headers=self._headers(),
+                stream=True,
+                timeout=self.timeout,
+            ) as response:
+                if not response.ok:
+                    raise MoodleError(
+                        f"HTTP {response.status_code} downloading {fileurl}",
+                        errorcode="http",
+                    )
+
+                content_type = (response.headers.get("Content-Type") or "").lower()
+                is_json_ct = "application/json" in content_type
+
+                chunks = response.iter_content(chunk_size=chunk_size)
+                first_chunk = b""
+                for chunk in chunks:
+                    if chunk:
+                        first_chunk = chunk
+                        break
+
+                if is_json_ct or first_chunk.lstrip().startswith(b"{"):
+                    sniff_buf = bytearray(first_chunk)
+                    while len(sniff_buf) < _JSON_SNIFF_LIMIT:
+                        try:
+                            nxt = next(chunks)
+                        except StopIteration:
+                            break
+                        if nxt:
+                            sniff_buf.extend(nxt)
+                    _maybe_raise_json_error(bytes(sniff_buf))
+                    initial_data = bytes(sniff_buf)
+                else:
+                    initial_data = first_chunk
+
+                with part_path.open("wb") as handle:
+                    if initial_data:
+                        handle.write(initial_data)
+                        total_bytes += len(initial_data)
+                    for chunk in chunks:
+                        if chunk:
+                            handle.write(chunk)
+                            total_bytes += len(chunk)
+
+            os.replace(part_path, dest)
+        except requests.RequestException as exc:
+            if part_path.exists():
+                try:
+                    part_path.unlink()
+                except OSError:
+                    pass
+            raise MoodleError(f"Network error downloading {fileurl}: {exc}", errorcode="network") from exc
+        except BaseException:
+            if part_path.exists():
+                try:
+                    part_path.unlink()
+                except OSError:
+                    pass
+            raise
+
+        return total_bytes
+
+    def fetch_bytes(self, fileurl: str, *, max_bytes: int | None = None) -> bytes:
+        """Fetch a Moodle file into memory, checking for HTTP 200 JSON error payloads."""
+        target_url = self._prepare_file_url(fileurl)
+        try:
+            with self._session.get(
+                target_url,
+                headers=self._headers(),
+                stream=True,
+                timeout=self.timeout,
+            ) as response:
+                if not response.ok:
+                    raise MoodleError(
+                        f"HTTP {response.status_code} fetching {fileurl}",
+                        errorcode="http",
+                    )
+                buf = bytearray()
+                for chunk in response.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    if max_bytes is not None and len(buf) + len(chunk) > max_bytes:
+                        raise MoodleError(
+                            f"Response exceeded max_bytes ({max_bytes})",
+                            errorcode="toolarge",
+                        )
+                    buf.extend(chunk)
+        except requests.RequestException as exc:
+            raise MoodleError(f"Network error fetching {fileurl}: {exc}", errorcode="network") from exc
+
+        data = bytes(buf)
+        _maybe_raise_json_error(data)
+        return data
+
+    def get_site_info(self) -> dict[str, Any]:
+        """Return ``core_webservice_get_site_info`` for the authenticated user."""
+        result = self.call("core_webservice_get_site_info")
+        return result if isinstance(result, dict) else {}
+
+    def close(self) -> None:
+        """Close the HTTP session if this client created it."""
+        if self._owns_session:
+            self._session.close()
+
+    def __enter__(self) -> MoodleClient:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()

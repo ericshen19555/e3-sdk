@@ -1,0 +1,238 @@
+# Copyright (c) 2026 e3-sdk Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for e3_sdk.core using stubbed transports."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs
+
+import pytest
+
+from e3_sdk.core import (
+    BUILTIN_SITES,
+    AuthError,
+    InvalidSiteError,
+    MoodleClient,
+    MoodleError,
+    ReadOnlyViolationError,
+    assert_read_only,
+    attach_token,
+    build_sso_launch_url,
+    deduplicate_filename,
+    encode_moodle_params,
+    find_site_by_url,
+    generate_passport,
+    get_site_preset,
+    guess_extension,
+    is_read_only,
+    is_video_filename,
+    linkify_bare_urls,
+    normalize_base_url,
+    parse_sso_callback,
+    rewrite_pluginfile_url,
+    sanitize_filename,
+    urlencode_moodle_params,
+)
+
+
+class _StubResponse:
+    def __init__(self, payload: Any, *, status_code: int = 200, headers: dict[str, str] | None = None, body: bytes | None = None) -> None:
+        self._payload = payload
+        self.status_code = status_code
+        self.headers = headers or {"Content-Type": "application/json"}
+        self._body = body if body is not None else json.dumps(payload).encode("utf-8")
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self) -> Any:
+        return self._payload
+
+    @property
+    def content(self) -> bytes:
+        return self._body
+
+    def iter_content(self, chunk_size: int = 1024):
+        for i in range(0, len(self._body), chunk_size):
+            yield self._body[i : i + chunk_size]
+
+    def __enter__(self) -> _StubResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+class _StubSession:
+    def __init__(self, handler) -> None:
+        self.handler = handler
+        self.calls: list[tuple[str, str, Any]] = []
+
+    def post(self, url: str, data: Any = None, timeout: float | None = None, headers: Any = None) -> _StubResponse:
+        self.calls.append(("POST", url, data))
+        return self.handler("POST", url, data)
+
+    def get(self, url: str, stream: bool = False, timeout: float | None = None, headers: Any = None) -> _StubResponse:
+        self.calls.append(("GET", url, None))
+        return self.handler("GET", url, None)
+
+
+def test_sites_and_normalization() -> None:
+    assert len(BUILTIN_SITES) == 9
+    nycu = get_site_preset("nycu")
+    assert nycu is not None and nycu.mail_plugin == "dcpcmail"
+    ccu = get_site_preset("ccu")
+    assert ccu is not None and ccu.sso_only is True and ccu.mail_plugin == "local_mail"
+
+    nutn = find_site_by_url("https://moodle.nutn.edu.tw/moodle/course/view.php?id=1")
+    assert nutn is not None and nutn.id == "nutn"
+
+    assert normalize_base_url("https://moodle.example.edu.tw/moodle/") == "https://moodle.example.edu.tw/moodle"
+    with pytest.raises(InvalidSiteError):
+        normalize_base_url("http://e3p.nycu.edu.tw")
+    with pytest.raises(InvalidSiteError):
+        normalize_base_url("https://e3p.nycu.edu.tw/?foo=bar")
+
+
+def test_encode_moodle_params() -> None:
+    encoded = encode_moodle_params(
+        {
+            "courseids": [1, 2],
+            "flag_on": True,
+            "flag_off": False,
+            "nested": {"a": [{"b": "c"}]},
+            "skip": None,
+        }
+    )
+    assert encoded == {
+        "courseids[0]": "1",
+        "courseids[1]": "2",
+        "flag_on": "1",
+        "flag_off": "0",
+        "nested[a][0][b]": "c",
+    }
+    qs = urlencode_moodle_params({"a": [True, False]})
+    assert parse_qs(qs) == {"a[0]": ["1"], "a[1]": ["0"]}
+
+
+def test_read_only_guard() -> None:
+    assert is_read_only("core_course_get_contents") is True
+    assert is_read_only("mod_assign_list_participants") is True
+    assert is_read_only("mod_quiz_get_attempt_data") is False
+    assert is_read_only("mod_supervideo_progress_save_mobile") is False
+    assert is_read_only("mod_assign_save_submission") is False
+    assert is_read_only("tool_mobile_call_external_functions") is False
+    with pytest.raises(ReadOnlyViolationError):
+        assert_read_only("mod_quiz_get_attempt_data")
+
+
+def test_files_helpers() -> None:
+    base = "https://e3p.nycu.edu.tw"
+    assert (
+        rewrite_pluginfile_url(f"{base}/pluginfile.php/12/mod_folder/content/0/a.pdf?forcedownload=1", base_url=base)
+        == f"{base}/webservice/pluginfile.php/12/mod_folder/content/0/a.pdf?forcedownload=1"
+    )
+    assert (
+        attach_token(f"{base}/pluginfile.php/1/a.pdf?forcedownload=1", "TOK", base_url=base)
+        == f"{base}/webservice/pluginfile.php/1/a.pdf?forcedownload=1&token=TOK"
+    )
+    # Must not leak token to cross-origin URL.
+    assert attach_token("https://evil.example/pluginfile.php/1/a.pdf", "TOK", base_url=base) == "https://evil.example/webservice/pluginfile.php/1/a.pdf"
+
+    assert sanitize_filename('a<b>c:d/e\\f|g?h*i. ') == "a_b_c_d_e_f_g_h_i"
+    used: set[str] = set()
+    assert deduplicate_filename("report.pdf", used) == "report.pdf"
+    assert deduplicate_filename("Report.pdf", used) == "Report (1).pdf"
+
+    assert guess_extension("/some.dir/file.F3D").lstrip(".") == "f3d"
+    assert is_video_filename("lecture.mp4") is True
+    linked = linkify_bare_urls('<p>See https://nycu.edu.tw and <a href="https://a.tw">https://a.tw</a></p>')
+    assert linked.count("<a ") == 2
+
+
+def test_sso_passport_verification() -> None:
+    base = "https://ecourse2.ccu.edu.tw"
+    passport = generate_passport()
+    launch = build_sso_launch_url(base, passport)
+    assert "admin/tool/mobile/launch.php" in launch
+    assert passport in launch
+
+    sig = hashlib.md5((base + passport).encode("utf-8")).hexdigest()
+    payload = base64.b64encode(f"{sig}:::TOK123:::PRIV456".encode("utf-8")).decode("ascii")
+    creds = parse_sso_callback(f"moodlemobile://token={payload}", base, passport)
+    assert creds["token"] == "TOK123"
+    assert creds["privatetoken"] == "PRIV456"
+
+    bad_payload = base64.b64encode(b"deadbeef:::TOK123").decode("ascii")
+    with pytest.raises(AuthError):
+        parse_sso_callback(f"moodlemobile://token={bad_payload}", base, passport)
+
+
+def test_client_errors_batch_and_download(tmp_path: Path) -> None:
+    def handler(method: str, url: str, data: Any) -> _StubResponse:
+        if url.endswith("/login/token.php"):
+            return _StubResponse({"token": "SECRET"})
+        if url.endswith("/webservice/rest/server.php"):
+            parsed = parse_qs(data or "")
+            fn = parsed.get("wsfunction", [""])[0]
+            if fn == "core_course_get_contents":
+                return _StubResponse({"exception": "moodle_exception", "errorcode": "invalidtoken", "message": "bad"})
+            if fn == "tool_mobile_call_external_functions":
+                return _StubResponse(
+                    {
+                        "responses": [
+                            {"error": False, "data": json.dumps([{"id": 1}])},
+                            {"error": True, "exception": {"errorcode": "nopermissions", "message": "denied"}},
+                        ]
+                    }
+                )
+        if "/webservice/pluginfile.php/" in url and "error.pdf" in url:
+            return _StubResponse({"error": "missingparam", "errorcode": "missingparam"})
+        if "/webservice/pluginfile.php/" in url:
+            return _StubResponse(None, headers={"Content-Type": "application/pdf"}, body=b"%PDF-1.4")
+        return _StubResponse({"ok": True})
+
+    session = _StubSession(handler)
+    client = MoodleClient.login("https://e3p.nycu.edu.tw", "u", "p", session=session)
+    assert client.token == "SECRET"
+
+    with pytest.raises(AuthError):
+        client.call("core_course_get_contents", {"courseid": 1})
+
+    with pytest.raises(ReadOnlyViolationError):
+        client.call("mod_quiz_get_attempt_data", {"attemptid": 1})
+
+    results = client.call_many_safe(
+        [
+            ("core_course_get_contents", {"courseid": 1}),
+            ("core_course_get_contents", {"courseid": 2}),
+        ]
+    )
+    assert results[0]["ok"] is True and results[0]["data"] == [{"id": 1}]
+    assert results[1]["ok"] is False and isinstance(results[1]["error"], MoodleError)
+
+    dest = tmp_path / "slide.pdf"
+    written = client.download_stream("https://e3p.nycu.edu.tw/pluginfile.php/1/slide.pdf", dest)
+    assert written == 8 and dest.read_bytes() == b"%PDF-1.4"
+
+    with pytest.raises(MoodleError):
+        client.download_stream("https://e3p.nycu.edu.tw/pluginfile.php/1/error.pdf", tmp_path / "bad.pdf")
+    assert not (tmp_path / "bad.pdf").exists()
