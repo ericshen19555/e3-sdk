@@ -21,6 +21,7 @@ Knowledge lives next to the code. Every `.py` file has a sibling `.md` file docu
 - **Dependencies**: Keep dependencies minimal (`requests`, `beautifulsoup4`, optional `browser-cookie3`). Prefer Python stdlib over extra packages.
 - **Archive commits**: Course archive repositories use `[course](type): msg` commit subjects and split multi-update syncs into batched commits.
 - **Development commits**: Commit each completed small feature or fix separately after running its relevant tests. Include the corresponding sibling documentation in the same commit.
+- **Regression tests**: After fixing a bug, review the existing test structure and integrate regression coverage into a relevant test where appropriate. Add a standalone test when the case is independent.
 - **Secrets**: Never commit `.env.local`, tokens, passwords, or real personal course data (`ICT.0112-NN` test-zone courses).
 
 ## Common Commands
