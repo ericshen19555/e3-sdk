@@ -607,18 +607,35 @@ class CourseArchiver:
             subject = str(disc.get("subject") or disc.get("name") or f"news_{did}").strip()
             md_path = sn_dir / _safe_segment(f"{did}_{subject}", f"news_{did}")
             md_path = md_path.with_suffix(".md")
+            assets_dir = sn_dir / "assets" / f"d_{did}"
+            tasks: list[DownloadTask] = []
+            used_assets: set[str] = set()
             lines = [f"# {subject}", "", f"- Created: {_format_ts(disc.get('created'))}", ""]
             for post in flatten_thread(disc.get("posts") or []):
                 msg_html = str(post.get("message") or "")
                 if msg_html:
-                    lines.extend([html_to_markdown(msg_html, base_url=self.client.base_url), ""])
-            if _write_text_if_changed(md_path, "\n".join(lines).rstrip() + "\n"):
+                    lines.extend([self._download_embedded_assets(
+                        msg_html, assets_dir, sn_dir, tasks, used_assets
+                    ), ""])
+                for attachment in post.get("attachments") or []:
+                    url = str(attachment.get("fileurl") or "")
+                    if not url:
+                        continue
+                    name = str(attachment.get("filename") or _url_basename(url))
+                    unique = deduplicate_filename(sanitize_filename(name), used_assets)
+                    dest = assets_dir / unique
+                    tasks.append(DownloadTask(url=url, dest_path=dest, expected_size=attachment.get("filesize")))
+                    rel = os.path.relpath(dest, sn_dir).replace(os.sep, "/")
+                    lines.extend([f"- [{name}]({rel})", ""])
+            downloaded = self._run_downloads(tasks, report)
+            wrote = _write_text_if_changed(md_path, "\n".join(lines).rstrip() + "\n")
+            if wrote or downloaded:
                 commits.append(
                     PendingCommit(
                         course="site",
                         change_type=ctype,
                         message=subject,
-                        paths=(self._rel(md_path),),
+                        paths=tuple([self._rel(md_path), *(self._rel(path) for path in downloaded)]),
                     )
                 )
 
