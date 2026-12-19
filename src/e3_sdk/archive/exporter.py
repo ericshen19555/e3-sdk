@@ -247,6 +247,7 @@ class CourseArchiver:
             *materials.resources,
             *materials.urls,
             *materials.pages,
+            *materials.labels,
         ]
         for item in items:
             sec_dir = mat_dir / _safe_segment(item.section_name or f"section_{item.section_id}", "general")
@@ -261,7 +262,7 @@ class CourseArchiver:
                 if _write_text_if_changed(out, md):
                     changed_files.append(self._rel(out))
 
-            if item.kind == "folder" and (item.description or item.intro_files):
+            if item.kind != "url" and (item.description or item.intro_files):
                 assets_dir = item_dir / "intro_assets"
                 used_assets = used_by_dir.setdefault(assets_dir, set())
                 intro_html = item.description or ""
