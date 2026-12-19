@@ -35,3 +35,6 @@ Read-only forum discovery, course announcements, site news, internal link extrac
 - `mod_forum_get_discussion_posts` returns posts newest-first with the root post last; `reconstruct_threads` rebuilds chronological trees using `parentid`.
 - Author names follow `系所 / 英文縮寫 姓名`; administrative units omit the abbreviation and are left intact by `clean_author` rather than risking truncating a person's name.
 - Post HTML frequently links to internal E3 URLs (forums, discussions, folders, `dcpc_news`) which `extract_internal_links` surfaces structurally.
+# Discussion pagination
+
+Pass `all_pages=True` to `get_course_announcements` or `get_site_news` to fetch every page. Set `filter_expired=False` to include expired discussions. The default preserves the single-page behavior.

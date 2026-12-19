@@ -32,6 +32,7 @@ High-level, strictly read-only course archiver that orchestrates `e3_sdk.core`, 
 - Incomplete course runs retain their previous sync timestamp and are retried on the next run, even when the updates endpoint reports no changes.
 - Material descriptions and intro files are saved alongside folders, resources, pages, and labels when provided by Moodle.
 - Material downloads use Moodle modification timestamps when available to refresh changed files, including files whose sizes remain unchanged.
+- Course and site announcements are paginated and include expired discussions for historical archives.
 
 - Excludes `ICT.0112-NN` / `測試區` personal test-zone courses unless `include_test_zone=True`.
 - Explicitly skips `mod_supervideo` and records skipped items in `materials/supervideos_skipped.md`.

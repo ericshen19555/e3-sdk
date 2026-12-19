@@ -326,7 +326,9 @@ class CourseArchiver:
         report: ArchiveReport,
         commits: list[PendingCommit],
     ) -> None:
-        data = get_course_announcements(self.client, parsed.id, include_posts=True, include_qa=True)
+        data = get_course_announcements(
+            self.client, parsed.id, include_posts=True, include_qa=True, all_pages=True, filter_expired=False
+        )
         ann_dir = course_dir / "announcements"
         label = self._course_label(parsed)
         ctype = localize_change_type("announcements", self.options.commit_locale)
@@ -592,7 +594,9 @@ class CourseArchiver:
 
     def _archive_site_news(self, report: ArchiveReport, commits: list[PendingCommit]) -> None:
         try:
-            discussions = get_site_news(self.client, forum_id=1, perpage=50, include_posts=True)
+            discussions = get_site_news(
+                self.client, forum_id=1, perpage=50, include_posts=True, all_pages=True, filter_expired=False
+            )
         except E3Error as exc:
             report.warnings.append(f"Site news skipped: {exc}")
             return

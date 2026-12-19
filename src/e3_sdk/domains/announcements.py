@@ -189,6 +189,38 @@ def get_forum_discussions(
     return discussions
 
 
+def _get_discussions_for_archive(
+    client: MoodleClient,
+    forum_id: int,
+    *,
+    perpage: int,
+    filter_expired: bool,
+) -> list[dict[str, Any]]:
+    if perpage < 1:
+        raise ValueError("perpage must be >= 1")
+    page = 0
+    seen: set[int] = set()
+    discussions: list[dict[str, Any]] = []
+    now = time.time()
+    while True:
+        batch = get_forum_discussions(client, forum_id, perpage=perpage, page=page, filter_expired=False)
+        new_count = 0
+        for discussion in batch:
+            discussion_id = int(discussion.get("discussion") or discussion.get("id") or 0)
+            if discussion_id and discussion_id in seen:
+                continue
+            if discussion_id:
+                seen.add(discussion_id)
+            new_count += 1
+            end = int(discussion.get("timeend") or 0)
+            if not filter_expired or not end or end >= now:
+                discussions.append(discussion)
+        if len(batch) < perpage or new_count == 0:
+            break
+        page += 1
+    return discussions
+
+
 def _normalize_posts_response(
     res: Any,
     *,
@@ -266,6 +298,7 @@ def get_course_announcements(
     include_qa: bool = True,
     perpage: int = 50,
     filter_expired: bool = True,
+    all_pages: bool = False,
 ) -> dict[str, Any]:
     """Fetch course announcements from the news forum and optionally general/Q&A forums."""
     cid = int(course_id)
@@ -286,12 +319,10 @@ def get_course_announcements(
         fid = int(forum.get("id") or 0)
         ftype = str(forum.get("type") or "")
         cmid = int(forum.get("cmid") or 0)
-        discs = get_forum_discussions(
-            client,
-            fid,
-            perpage=perpage,
-            filter_expired=filter_expired,
-        )
+        if all_pages:
+            discs = _get_discussions_for_archive(client, fid, perpage=perpage, filter_expired=filter_expired)
+        else:
+            discs = get_forum_discussions(client, fid, perpage=perpage, filter_expired=filter_expired)
         for d in discs:
             d["course_id"] = cid
             d["forum_id"] = fid
@@ -329,14 +360,13 @@ def get_site_news(
     perpage: int = 50,
     include_posts: bool = True,
     filter_expired: bool = True,
+    all_pages: bool = False,
 ) -> list[dict[str, Any]]:
     """Fetch site-wide announcements (default ``forum_id=1`` on NYCU E3)."""
-    discussions = get_forum_discussions(
-        client,
-        forum_id,
-        perpage=perpage,
-        filter_expired=filter_expired,
-    )
+    if all_pages:
+        discussions = _get_discussions_for_archive(client, forum_id, perpage=perpage, filter_expired=filter_expired)
+    else:
+        discussions = get_forum_discussions(client, forum_id, perpage=perpage, filter_expired=filter_expired)
     if include_posts and discussions:
         _attach_posts_batch(client, discussions)
     return discussions
