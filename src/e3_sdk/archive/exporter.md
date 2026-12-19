@@ -35,6 +35,7 @@ High-level, strictly read-only course archiver that orchestrates `e3_sdk.core`, 
 - Course and site announcements are paginated and include expired discussions for historical archives.
 - Site announcement attachments and embedded files are downloaded and linked locally.
 - Moodle page bodies are saved as `content.md` with local embedded assets and content files.
+- Teacher archives include submission files, online text, and feedback under each assignment's `teaching/submissions` directory when available.
 
 - Excludes `ICT.0112-NN` / `測試區` personal test-zone courses unless `include_test_zone=True`.
 - Explicitly skips `mod_supervideo` and records skipped items in `materials/supervideos_skipped.md`.

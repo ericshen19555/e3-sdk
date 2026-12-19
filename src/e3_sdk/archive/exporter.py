@@ -57,6 +57,7 @@ from e3_sdk.domains.materials import (
 )
 from e3_sdk.domains.quizzes import get_course_quizzes
 from e3_sdk.domains.teaching import (
+    folder_name,
     get_assignment_teaching_bundle,
     get_enrolled_roster,
     is_teacher_role,
@@ -528,10 +529,40 @@ class CourseArchiver:
 
             if is_staff and self.options.include_teaching and aid:
                 try:
-                    bundle = get_assignment_teaching_bundle(self.client, parsed.id, int(aid))
+                    bundle = get_assignment_teaching_bundle(self.client, parsed.id, int(aid), fetch_statuses=True)
                     bundle_path = a_dir / "teaching" / "bundle.json"
                     if _write_json_if_changed(bundle_path, bundle):
                         changed_paths.append(self._rel(bundle_path))
+                    for participant in bundle.get("participants") or []:
+                        if not participant.get("submitted") and not participant.get("submitted_files") and not participant.get("online_text") and not participant.get("feedback_files") and not participant.get("feedback_comment"):
+                            continue
+                        student_dir = a_dir / "teaching" / "submissions" / _safe_segment(folder_name(participant))
+                        student_lines = [f"# {participant.get('fullname') or participant['id']}", ""]
+                        for field_name, heading in (("online_text", "Online Text"), ("feedback_comment", "Feedback")):
+                            if participant.get(field_name):
+                                student_lines.extend([
+                                    f"## {heading}", "",
+                                    self._download_embedded_assets(
+                                        str(participant[field_name]), student_dir / "assets",
+                                        student_dir, tasks, set(),
+                                    ), "",
+                                ])
+                        for field_name, folder in (("submitted_files", "files"), ("feedback_files", "feedback")):
+                            used: set[str] = set()
+                            for entry in participant.get(field_name) or []:
+                                url = str(entry.get("fileurl") or entry.get("url") or "")
+                                if not url:
+                                    continue
+                                name = str(entry.get("filename") or _url_basename(url))
+                                unique = deduplicate_filename(sanitize_filename(name), used)
+                                tasks.append(DownloadTask(
+                                    url=url, dest_path=student_dir / folder / unique,
+                                    expected_size=entry.get("filesize"), modified_time=entry.get("timemodified"),
+                                ))
+                                student_lines.append(f"- [{name}]({folder}/{unique})")
+                        submission_path = student_dir / "submission.md"
+                        if _write_text_if_changed(submission_path, "\n".join(student_lines).rstrip() + "\n"):
+                            changed_paths.append(self._rel(submission_path))
                 except E3Error as exc:
                     report.warnings.append(f"Teaching bundle skipped for assign {aid}: {exc}")
 
