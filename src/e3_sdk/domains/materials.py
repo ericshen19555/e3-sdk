@@ -210,6 +210,15 @@ def _module_href(base_url: str | None, modname: str, cmid: int) -> str | None:
     return f"{base_url.rstrip('/')}/mod/{modname}/view.php?id={cmid}"
 
 
+def get_pages_by_courses(client: MoodleClient, course_ids: Sequence[int]) -> list[dict[str, Any]]:
+    """Fetch page bodies and content files for the specified courses."""
+    ids = sorted({int(cid) for cid in course_ids})
+    if not ids:
+        return []
+    result = client.call("mod_page_get_pages_by_courses", {"courseids": ids})
+    return list(result.get("pages") or []) if isinstance(result, dict) else []
+
+
 def build_course_materials(
     course_id: int,
     sections: Sequence[dict[str, Any]],

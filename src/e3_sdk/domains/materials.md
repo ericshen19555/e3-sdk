@@ -10,6 +10,8 @@ Read-only course contents fetching, material normalization, folder intro backfil
 
 ## Public API
 
+- `get_pages_by_courses(client, course_ids)` — fetches Moodle page bodies and content files.
+
 - `MATERIAL_MODS` — mapping from Moodle `modname` (`folder`, `resource`, `url`, `supervideo`, `page`, `book`, `label`) to normalized kind.
 - `SUPERVIDEO_SKIPPED_REASON` — `"mod_supervideo exposes no read-only source URL"`.
 - `MaterialFile`, `MaterialDate`, `MaterialItem`, `CourseMaterials` — normalized dataclasses.

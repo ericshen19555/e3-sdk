@@ -51,6 +51,7 @@ from e3_sdk.domains.materials import (
     CourseMaterials,
     MaterialItem,
     get_course_materials,
+    get_pages_by_courses,
     get_updates_since,
     summarize_updated_cmids,
 )
@@ -318,6 +319,55 @@ class CourseArchiver:
                     paths=tuple(sorted(set(changed_files))),
                 )
             )
+
+    def _archive_pages(
+        self,
+        parsed: ParsedCourse,
+        course_dir: Path,
+        materials: CourseMaterials,
+        report: ArchiveReport,
+        commits: list[PendingCommit],
+    ) -> None:
+        pages = {item.cmid: item for item in materials.pages if item.modname == "page"}
+        if not pages:
+            return
+        changed: list[str] = []
+        for page in get_pages_by_courses(self.client, [parsed.id]):
+            item = pages.get(int(page.get("coursemodule") or 0))
+            if item is None:
+                continue
+            section = _safe_segment(item.section_name or f"section_{item.section_id}", "general")
+            page_dir = course_dir / "materials" / section / _safe_segment(f"{item.cmid}_{item.title}")
+            tasks: list[DownloadTask] = []
+            content = self._download_embedded_assets(
+                str(page.get("content") or ""), page_dir / "content_assets", page_dir, tasks, set()
+            )
+            lines = [f"# {item.title}", "", content, ""]
+            used: set[str] = set()
+            for entry in page.get("contentfiles") or []:
+                url = str(entry.get("fileurl") or "")
+                if not url:
+                    continue
+                name = str(entry.get("filename") or _url_basename(url))
+                unique = deduplicate_filename(sanitize_filename(name), used)
+                dest = page_dir / "content_files" / unique
+                tasks.append(DownloadTask(
+                    url=url, dest_path=dest, expected_size=entry.get("filesize"),
+                    modified_time=entry.get("timemodified"),
+                ))
+                lines.append(f"- [{name}](content_files/{unique})")
+            downloaded = self._run_downloads(tasks, report)
+            out = page_dir / "content.md"
+            if _write_text_if_changed(out, "\n".join(lines).rstrip() + "\n"):
+                changed.append(self._rel(out))
+            changed.extend(self._rel(path) for path in downloaded)
+        if changed:
+            commits.append(PendingCommit(
+                course=self._course_label(parsed),
+                change_type=localize_change_type("materials", self.options.commit_locale),
+                message="update page content",
+                paths=tuple(sorted(set(changed))),
+            ))
 
     def _archive_announcements(
         self,
@@ -745,6 +795,7 @@ class CourseArchiver:
             try:
                 materials = get_course_materials(self.client, parsed.id)
                 self._archive_materials(parsed, course_dir, materials, report, commits)
+                self._archive_pages(parsed, course_dir, materials, report, commits)
             except E3Error as exc:
                 report.warnings.append(f"Materials skipped for course {parsed.id}: {exc}")
 

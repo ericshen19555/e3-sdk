@@ -7,6 +7,7 @@ import pytest
 from e3_sdk.archive import ArchiveOptions, CourseArchiver
 from e3_sdk.core.errors import E3Error
 from e3_sdk.archive import exporter
+from e3_sdk.domains.materials import build_course_materials
 
 
 @pytest.mark.parametrize("failure", ["download", "domain"])
@@ -19,7 +20,7 @@ def test_incomplete_course_is_retried_even_without_updates(tmp_path, monkeypatch
     }
     monkeypatch.setattr(exporter, "get_enrolled_courses", lambda *a, **kw: [course])
     monkeypatch.setattr(exporter, "get_user_course_roles", lambda *a: [])
-    monkeypatch.setattr(exporter, "get_course_materials", lambda *a: None)
+    monkeypatch.setattr(exporter, "get_course_materials", lambda *a: build_course_materials(10, []))
     monkeypatch.setattr(exporter, "get_updates_since", lambda *a: [])
     attempts = []
 
