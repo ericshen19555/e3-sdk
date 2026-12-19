@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "e3-sdk"
+version = "0.1.0"
+description = "Headless, read-only Python SDK and CLI for NYCU E3 and compatible Moodle systems"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.31",
+    "beautifulsoup4>=4.12",
+]
+
+[project.optional-dependencies]
+cookies = [
+    "browser-cookie3>=0.19",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+e3 = "e3_sdk.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/e3_sdk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

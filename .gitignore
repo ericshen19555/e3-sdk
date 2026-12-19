@@ -1,0 +1,31 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local credentials & session state
+.env
+.env.*
+!.env.example
+*.token
+session.json
+credentials.json
+
+# Default archive outputs
+/archive/
+/downloads/
+*.zip
+*.tar.gz
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

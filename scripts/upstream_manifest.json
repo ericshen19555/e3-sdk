@@ -1,0 +1,124 @@
+{
+  "upstream_url": "https://github.com/elvisdragonmao/EM3",
+  "upstream_repo": "/home/eric/Github/others/EM3",
+  "pinned_commit": "bca683c05101d1ab11494aab4adf8e5e6ba99d2d",
+  "data_files": [
+    {
+      "upstream": "src/lib/moodle/sites.ts",
+      "target": "src/e3_sdk/core/sites.py",
+      "sha256": "d2ba649418c5ca8ba146227493e3aff8e5097dd8073079364a6dfc62116873c9"
+    },
+    {
+      "upstream": "src/lib/moodle/params.ts",
+      "target": "src/e3_sdk/core/params.py",
+      "sha256": "3a80a57c3d1e6ad399fb550450e2f40bf89fe4917601d5bec614cce236ed18f5"
+    },
+    {
+      "upstream": "src/lib/moodle/types.ts",
+      "target": "src/e3_sdk/core/types.py",
+      "sha256": "d82397d024a69443a997f82c575642fb37213bd13935bdd589db63f76da6758c"
+    }
+  ],
+  "adapted_files": [
+    {
+      "upstream": "AGENTS.md",
+      "targets": ["AGENTS.md", "src/e3_sdk/core/guard.md"]
+    },
+    {
+      "upstream": "LICENSE",
+      "targets": ["LICENSE"]
+    },
+    {
+      "upstream": "scripts/e3-ws.py",
+      "targets": ["src/e3_sdk/core/guard.py", "src/e3_sdk/cli.py"]
+    },
+    {
+      "upstream": "src/lib/moodle/site.ts",
+      "targets": ["src/e3_sdk/core/site.py"]
+    },
+    {
+      "upstream": "src/lib/moodle/client.ts",
+      "targets": ["src/e3_sdk/core/client.py", "src/e3_sdk/core/errors.py"]
+    },
+    {
+      "upstream": "src/lib/moodle/files.ts",
+      "targets": ["src/e3_sdk/core/files.py"]
+    },
+    {
+      "upstream": "src/lib/moodle/sso.ts",
+      "targets": ["src/e3_sdk/core/sso.py"]
+    },
+    {
+      "upstream": "worker/moodle.ts",
+      "targets": ["src/e3_sdk/core/client.py"]
+    },
+    {
+      "upstream": "src/features/courses/parse.ts",
+      "targets": ["src/e3_sdk/domains/courses.py"]
+    },
+    {
+      "upstream": "src/features/course/materials.ts",
+      "targets": ["src/e3_sdk/domains/materials.py"]
+    },
+    {
+      "upstream": "src/features/assignments/api.ts",
+      "targets": ["src/e3_sdk/domains/assignments.py"]
+    },
+    {
+      "upstream": "src/features/announcements/api.ts",
+      "targets": ["src/e3_sdk/domains/announcements.py"]
+    },
+    {
+      "upstream": "src/features/course/GradesTab.tsx",
+      "targets": ["src/e3_sdk/domains/grades.py"]
+    },
+    {
+      "upstream": "src/features/quizzes/api.ts",
+      "targets": ["src/e3_sdk/domains/quizzes.py"]
+    },
+    {
+      "upstream": "src/features/quizzes/review.ts",
+      "targets": ["src/e3_sdk/domains/quizzes.py"]
+    },
+    {
+      "upstream": "src/features/quizzes/attempt.ts",
+      "targets": ["src/e3_sdk/domains/quizzes.py"]
+    },
+    {
+      "upstream": "src/features/quizzes/questionHtml.ts",
+      "targets": ["src/e3_sdk/domains/quizzes.py"]
+    },
+    {
+      "upstream": "src/features/mail/api.ts",
+      "targets": ["src/e3_sdk/domains/mail.py"]
+    },
+    {
+      "upstream": "src/features/teaching/api.ts",
+      "targets": ["src/e3_sdk/domains/teaching.py"]
+    },
+    {
+      "upstream": "src/features/teaching/bundle.ts",
+      "targets": ["src/e3_sdk/domains/teaching.py"]
+    },
+    {
+      "upstream": "src/features/timetable/periods.ts",
+      "targets": ["src/e3_sdk/domains/timetable.py"]
+    },
+    {
+      "upstream": "src/features/timetable/syllabus.ts",
+      "targets": ["src/e3_sdk/domains/timetable.py"]
+    },
+    {
+      "upstream": "worker/nycu.ts",
+      "targets": ["src/e3_sdk/domains/timetable.py"]
+    },
+    {
+      "upstream": "worker/notify/activities.ts",
+      "targets": ["src/e3_sdk/domains/notifications.py"]
+    },
+    {
+      "upstream": "worker/notify/reminders.ts",
+      "targets": ["src/e3_sdk/domains/notifications.py"]
+    }
+  ]
+}

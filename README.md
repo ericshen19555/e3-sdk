@@ -1,0 +1,90 @@
+# e3-sdk
+
+English | [繁體中文](README.zh-TW.md)
+
+Headless, strictly read-only Python SDK and CLI for **NYCU E3** and compatible **Moodle** systems across Taiwan universities.
+
+Built on protocol knowledge and pure logic adapted from [EM3](https://github.com/elvisdragonmao/EM3) (Apache License 2.0), decoupled from React/DOM/browser state so it can power one-click Git-versioned course archives, scheduled sync scripts, automation pipelines, and AI / MCP tool backends.
+
+## Features
+
+- **Stateless Core SDK (`e3_sdk.core`)**: `MoodleClient(base_url, token)` with zero global account state, PHP-style nested form encoding (`a[0][b]=c`, booleans as `1`/`0`), batched `tool_mobile_call_external_functions` calls, HTTP 200 JSON error detection, `/pluginfile.php` -> `/webservice/pluginfile.php` rewriting with token handling, and a strict read-only guard.
+- **Multi-School & Auth**: Built-in presets for Taiwan university Moodle instances (from EM3), custom HTTPS base URLs (including subdirectory installs like `/moodle`), username/password login (`/login/token.php`), SSO launch (`admin/tool/mobile/launch.php` with MD5 passport check), and optional local cookie loading via `browser-cookie3`.
+- **Rich Domain Layer (`e3_sdk.domains`)**:
+  - `courses`: NYCU/CCU shortname & term parsing, test-zone filtering (`ICT.0112-NN`), base64 SVG stripping, reliable role shortnames.
+  - `materials`: course contents, `mod_folder_get_folders_by_courses` intro/introfile backfill, subdirectory `filepath` preservation, extension-based file typing, incremental `core_course_get_updates_since`, and explicit `mod_supervideo` skip markers.
+  - `assignments`: specs, attachments, open/due timestamps (with `00:00` midnight flagging), local late detection, submissions, feedback, and filetype group expansion.
+  - `announcements`: news/Q&A/site news forums, `parentid` thread reconstruction, NYCU author cleanup, internal E3 link detection.
+  - `grades`: overview grades & per-course grade items (auto-passing `userid` for student accounts).
+  - `quizzes`: quiz metadata, attempts, structured HTML review parsing, question HTML cleanup, and attempt rules (never calls `mod_quiz_get_attempt_data`).
+  - `mail`: read-only adapters for `local_dcpcmail` (NYCU) and `local_mail` (CCU).
+  - `teaching`: teacher/TA detection, roster merge with real student IDs via `core_grades_get_gradable_users`, assignment bundles, and UTF-8 BOM/Big5 CSV & ZIP helpers.
+  - `timetable` & `notifications`: NYCU/CCU period tables, public NYCU syllabus API, calendar action/upcoming events, and read-only popup notifications.
+- **Archiver & Git Sync (`e3_sdk.archive`)**: HTML-to-Markdown conversion with local asset path rewriting, bounded concurrent streaming downloads (default 4 workers), incremental state tracking, and batched Git commits formatted `[course](type): msg`.
+
+## Installation
+
+```sh
+uv sync --extra dev          # core SDK + CLI + pytest
+uv sync --extra cookies      # optional browser-cookie3 support
+```
+
+Runtime dependencies are intentionally minimal: `requests` and `beautifulsoup4`.
+
+## Quick Start
+
+```sh
+# List built-in university sites
+uv run e3 sites
+
+# Password login (prints token or writes nothing if piped)
+uv run e3 login --site nycu --username YOUR_ID
+
+# SSO login flow (e.g., CCU eCourse2)
+uv run e3 sso --site ccu
+
+# Archive all enrolled courses into a Git repository
+uv run e3 archive --site nycu --output ./my-e3-archive
+
+# Inspect a read-only Moodle Web Service function directly
+uv run e3 ws core_course_get_contents courseid=25283
+```
+
+### Python SDK
+
+```python
+from e3_sdk.core import MoodleClient
+from e3_sdk.domains import get_enrolled_courses, get_course_materials
+from e3_sdk.archive import ArchiveOptions, CourseArchiver
+
+client = MoodleClient.login("https://e3p.nycu.edu.tw", "USER", "PASS")
+courses = get_enrolled_courses(client)
+for c in courses:
+    print(c["archive_path"], c["display_title"])
+
+report = CourseArchiver(client, ArchiveOptions(output_dir="./my-e3-archive")).run()
+print(f"Downloaded {report.files_downloaded} files, {len(report.commits)} commits")
+```
+
+## Read-Only Safety Boundary
+
+All SDK and CLI calls default to `read_only=True`:
+- Never saves Moodle preferences, stars/hides courses, marks notifications or announcements read, submits assignments, or starts quiz attempts.
+- Blocks `mod_quiz_get_attempt_data` (a read-named endpoint that mutates attempt pages).
+- Explicitly skips `mod_supervideo` because its WS APIs expose no video URL and only mutate watch progress.
+
+## Upstream Tracking & License
+
+This repository is licensed under the **Apache License 2.0**. See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and [`scripts/upstream_manifest.json`](scripts/upstream_manifest.json).
+
+Enable the pre-commit upstream monitor hook with:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+Check upstream EM3 whitelist changes manually anytime:
+
+```sh
+python3 scripts/sync_upstream.py --check --diff
+```
