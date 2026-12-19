@@ -1,0 +1,167 @@
+# Copyright (c) 2026 e3-sdk Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for e3_sdk.domains modules."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from e3_sdk.domains.announcements import clean_author, extract_internal_links, flatten_thread, reconstruct_threads
+from e3_sdk.domains.assignments import expand_filetypes, is_due_midnight, normalize_assignment
+from e3_sdk.domains.courses import get_current_term, is_test_zone_course, parse_course, strip_course_images
+from e3_sdk.domains.grades import get_course_grade_items, get_overview_grades
+from e3_sdk.domains.mail import detect_mail_plugin, list_mail
+from e3_sdk.domains.materials import SUPERVIDEO_SKIPPED_REASON, build_course_materials, get_courses_materials_batch
+from e3_sdk.domains.notifications import extract_cmid_from_event, normalize_event_name
+from e3_sdk.domains.quizzes import parse_review_html
+from e3_sdk.domains.teaching import decode_csv_bytes, format_grades_csv, is_teacher_role
+from e3_sdk.domains.timetable import parse_ccu_schedule, parse_nycu_schedule
+
+
+class _FakeClient:
+    def __init__(self, base_url: str = "https://e3p.nycu.edu.tw") -> None:
+        self.base_url = base_url
+        self.token = "TOK"
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def get_site_info(self) -> dict[str, Any]:
+        return {"userid": 99}
+
+    def call(self, wsfunction: str, params: dict[str, Any] | None = None) -> Any:
+        self.calls.append((wsfunction, dict(params or {})))
+        if wsfunction == "gradereport_user_get_grade_items":
+            return {"usergrades": [{"gradeitems": [{"itemname": "HW1", "itemtype": "mod", "graderaw": 95, "gradeformatted": "95&nbsp;/&nbsp;100"}]}]}
+        if wsfunction == "gradereport_overview_get_course_grades":
+            return {"grades": [{"courseid": 1, "grade": "-", "rawgrade": None}, {"courseid": 2, "grade": "90", "rawgrade": 90}]}
+        if wsfunction == "mod_folder_get_folders_by_courses":
+            return {"folders": [{"coursemodule": 50, "intro": "<p>Drive link</p>", "introfiles": []}]}
+        if wsfunction == "local_dcpcmail_get_index":
+            return {"totalcount": 1, "messages": [{"id": 7, "subject": "Hello", "unread": True}]}
+        return {}
+
+    def call_many_safe(self, requests_list):
+        out = []
+        for fn, params in requests_list:
+            if fn == "core_course_get_contents":
+                out.append(
+                    {
+                        "ok": True,
+                        "data": [
+                            {
+                                "id": 1,
+                                "name": "Week 1",
+                                "modules": [
+                                    {"id": 50, "instance": 5, "modname": "folder", "name": "Empty Folder", "contents": []},
+                                    {"id": 51, "instance": 6, "modname": "supervideo", "name": "Clip 1"},
+                                ],
+                            }
+                        ],
+                    }
+                )
+            else:
+                out.append({"ok": False, "error": RuntimeError("unexpected")})
+        return out
+
+
+def test_courses_parsing_and_filtering() -> None:
+    raw = {
+        "id": 101,
+        "shortname": "1151.515505",
+        "fullname": "1151.515505.演算法概論 Introduction to Algorithms",
+        "categoryname": "115上學期 ",
+        "courseimage": "data:image/svg+xml;base64,AAAA",
+    }
+    stripped = strip_course_images([raw])[0]
+    assert "courseimage" not in stripped or not str(stripped.get("courseimage", "")).startswith("data:")
+    parsed = parse_course(stripped)
+    assert parsed.term == "1151"
+    assert parsed.code == "515505"
+    assert parsed.title_zh == "演算法概論"
+    assert parsed.is_test_zone is False
+    assert "1151" in parsed.archive_path
+
+    test_course = {"id": 999, "shortname": "ICT.0112-01", "fullname": "王小明 112000001", "categoryname": "測試區"}
+    assert is_test_zone_course(test_course) is True
+    assert get_current_term([raw, {"id": 102, "shortname": "1142.100001", "fullname": "1142.100001.X", "startdate": 1}]) == "1151"
+
+
+def test_materials_folder_backfill_and_supervideo() -> None:
+    client = _FakeClient()
+    batch = get_courses_materials_batch(client, [101])
+    mats = batch[101]
+    assert len(mats.folders) == 1
+    assert "Drive link" in mats.folders[0].description
+    assert len(mats.supervideo_items) == 1
+    assert mats.supervideo_items[0].skipped_reason == SUPERVIDEO_SKIPPED_REASON
+
+    direct = build_course_materials(
+        101,
+        [{"id": 1, "name": "S", "modules": [{"id": 1, "modname": "resource", "name": "R", "contents": [{"filename": "part.f3d", "filepath": "/sub/", "fileurl": "https://e3p.nycu.edu.tw/webservice/pluginfile.php/1/part.f3d", "filesize": 10, "mimetype": "application/zip"}]}]}],
+    )
+    assert direct.resources[0].files[0].ext == "f3d"
+    assert direct.resources[0].files[0].filepath == "/sub/"
+
+
+def test_assignments_and_announcements() -> None:
+    assert "pdf" in expand_filetypes("document")
+    # 2026-10-01 00:00 UTC+8 == 2026-09-30 16:00 UTC
+    assert is_due_midnight(1790784000, tz_offset_hours=8) is True
+    norm = normalize_assignment(
+        {"id": 10, "name": "HW1", "duedate": 1790784000, "nosubmissions": 1},
+        {"lastattempt": {"canedit": False}},
+    )
+    assert norm["is_grade_only"] is True
+    assert norm["due_is_midnight"] is True
+
+    assert clean_author("資工系 / CS 王小明") == "王小明"
+    posts = [
+        {"id": 2, "parentid": 1, "timecreated": 20, "message": "reply"},
+        {"id": 1, "parentid": 0, "timecreated": 10, "message": "root"},
+    ]
+    roots = reconstruct_threads(posts)
+    flat = flatten_thread(roots)
+    assert [p["id"] for p in flat] == [1, 2]
+    assert flat[0]["depth"] == 0 and flat[1]["depth"] == 1
+    links = extract_internal_links('<a href="https://e3p.nycu.edu.tw/mod/folder/view.php?id=55">f</a>')
+    assert links and links[0]["kind"] == "folder"
+
+
+def test_grades_quizzes_mail_teaching_timetable_notifications() -> None:
+    client = _FakeClient()
+    items = get_course_grade_items(client, 101)
+    assert items[0]["itemname"] == "HW1"
+    assert client.calls[-1][1]["userid"] == 99
+    overview = get_overview_grades(client)
+    assert overview[0]["is_graded"] is False and overview[1]["is_graded"] is True
+
+    review = parse_review_html('<div class="que multichoice"><div class="info"><span class="qno">1</span><div class="state">Correct</div><div class="grade">Mark 1.00 out of 1.00</div></div><div class="content"><div class="qtext">What is 1+1?</div></div></div>')
+    assert review["question_count"] == 1
+
+    assert detect_mail_plugin("https://e3p.nycu.edu.tw") == "dcpcmail"
+    assert detect_mail_plugin("https://ecourse2.ccu.edu.tw") == "mail"
+    mail_res = list_mail(client, folder="inbox")
+    assert mail_res["totalcount"] == 1 and mail_res["messages"][0].subject == "Hello"
+
+    assert is_teacher_role(["editingteacher"]) is True
+    assert is_teacher_role(["student"]) is False
+    csv_bytes = format_grades_csv([["1120001", "Alice", "95"]])
+    assert decode_csv_bytes(csv_bytes).startswith("學號") or "1120001" in decode_csv_bytes(csv_bytes)
+    assert "中文" in decode_csv_bytes("中文".encode("big5"))
+
+    assert parse_nycu_schedule("M1M2") or parse_nycu_schedule("1AB")
+    assert parse_ccu_schedule("一 1,2") is not None
+
+    assert extract_cmid_from_event({"url": "https://e3p.nycu.edu.tw/mod/assign/view.php?id=777"}) == 777
+    assert normalize_event_name({"activityname": "Quiz 1", "name": "Quiz 1 關閉"}) == "Quiz 1"
