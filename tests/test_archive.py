@@ -94,6 +94,21 @@ def test_git_archive_batched_commits(tmp_path: Path) -> None:
     assert lines == ["[微積分](教材): 講義", "[微積分](公告): 第一則"]
 
 
+def test_git_archive_commits_remaining_unicode_paths(tmp_path: Path) -> None:
+    repo = GitArchive(tmp_path / "repo")
+    repo.init_if_needed()
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo.repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo.repo_dir, check=True)
+    subprocess.run(["git", "config", "core.quotepath", "true"], cwd=repo.repo_dir, check=True)
+    course = repo.repo_dir / "1151" / "微積分甲(一)"
+    course.mkdir(parents=True)
+    (course / "course.json").write_text("{}\n", encoding="utf-8")
+
+    assert "1151/微積分甲(一)/course.json" in repo.changed_paths()
+    assert repo.commit_remaining() is not None
+    assert repo.changed_paths() == []
+
+
 def test_course_archiver_end_to_end(tmp_path: Path) -> None:
     class _StubArchiverClient:
         base_url = "https://e3p.nycu.edu.tw"

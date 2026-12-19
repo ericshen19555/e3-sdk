@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from collections.abc import Sequence
@@ -106,18 +107,21 @@ class GitArchive:
 
     def changed_paths(self) -> list[str]:
         """Return repository-relative paths with staged, unstaged, or untracked changes."""
-        proc = self._run("status", "--porcelain", "-uall")
+        proc = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "-uall"],
+            cwd=self.repo_dir,
+            capture_output=True,
+            check=True,
+        )
+        entries = iter(proc.stdout.split(b"\0"))
         paths: list[str] = []
-        for line in proc.stdout.splitlines():
-            if len(line) < 4:
+        for entry in entries:
+            if len(entry) < 4:
                 continue
-            entry = line[3:].strip()
-            if " -> " in entry:
-                entry = entry.split(" -> ", 1)[1]
-            if entry.startswith('"') and entry.endswith('"'):
-                entry = entry[1:-1]
-            if entry:
-                paths.append(entry)
+            paths.append(os.fsdecode(entry[3:]))
+            if b"R" in entry[:2] or b"C" in entry[:2]:
+                # In porcelain v1 -z, the original path follows the destination.
+                next(entries, None)
         return paths
 
     def _has_staged_diff(self) -> bool:
