@@ -1,0 +1,342 @@
+# Copyright (c) 2026 e3-sdk Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Headless CLI entrypoint (``e3``) for NYCU E3 and compatible Moodle sites."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from e3_sdk.archive.exporter import ArchiveOptions, CourseArchiver
+from e3_sdk.core.client import MoodleClient
+from e3_sdk.core.errors import E3Error
+from e3_sdk.core.guard import assert_read_only
+from e3_sdk.core.site import normalize_base_url
+from e3_sdk.core.sites import BUILTIN_SITES, DEFAULT_MOODLE_URL, get_site_preset
+from e3_sdk.core.sso import (
+    SsoCallbackServer,
+    build_sso_launch_url,
+    generate_passport,
+    parse_sso_callback,
+)
+from e3_sdk.domains.courses import get_enrolled_courses, parse_course
+from e3_sdk.domains.mail import list_mail
+from e3_sdk.domains.notifications import get_action_events, get_upcoming_events
+
+
+def _resolve_base_url(args: argparse.Namespace) -> str:
+    if getattr(args, "url", None):
+        return normalize_base_url(args.url)
+    site_id = getattr(args, "site", None) or os.environ.get("E3_SITE") or "nycu"
+    preset = get_site_preset(site_id)
+    if preset is None:
+        raise E3Error(f"Unknown site preset {site_id!r}. Run 'e3 sites' to list presets.")
+    return normalize_base_url(preset.origin)
+
+
+def _resolve_client(args: argparse.Namespace) -> MoodleClient:
+    base_url = _resolve_base_url(args)
+    token = getattr(args, "token", None) or os.environ.get("E3_TOKEN")
+    if token:
+        return MoodleClient(base_url, token, read_only=True)
+
+    username = getattr(args, "username", None) or os.environ.get("E3_USERNAME")
+    password = os.environ.get("E3_PASSWORD")
+    if username and password:
+        return MoodleClient.login(base_url, username, password)
+    if username:
+        pw = getpass.getpass(f"Password for {username} ({base_url}): ")
+        return MoodleClient.login(base_url, username, pw)
+    raise E3Error("Provide --token / E3_TOKEN or --username / E3_USERNAME (+ E3_PASSWORD).")
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _cmd_sites(_args: argparse.Namespace) -> int:
+    for site in BUILTIN_SITES:
+        flags = []
+        if site.sso_only:
+            flags.append("sso-only")
+        if site.mail_plugin:
+            flags.append(f"mail={site.mail_plugin}")
+        suffix = f"  [{', '.join(flags)}]" if flags else ""
+        print(f"{site.id:<10} {site.origin:<36} {site.label}{suffix}")
+    return 0
+
+
+def _cmd_login(args: argparse.Namespace) -> int:
+    base_url = _resolve_base_url(args)
+    username = args.username or os.environ.get("E3_USERNAME")
+    if not username:
+        username = input(f"Username ({base_url}): ").strip()
+    password = os.environ.get("E3_PASSWORD") if not args.prompt_password else None
+    if not password:
+        password = getpass.getpass(f"Password for {username}: ")
+    client = MoodleClient.login(base_url, username, password, service=args.service)
+    if args.json:
+        info = client.get_site_info()
+        _print_json(
+            {
+                "base_url": client.base_url,
+                "token": client.token,
+                "userid": info.get("userid"),
+                "fullname": info.get("fullname"),
+            }
+        )
+    else:
+        print(client.token)
+    return 0
+
+
+def _cmd_sso(args: argparse.Namespace) -> int:
+    base_url = _resolve_base_url(args)
+    passport = generate_passport()
+    launch_url = build_sso_launch_url(base_url, passport, service=args.service)
+    print("Open this URL in your browser to sign in via SSO:")
+    print(f"  {launch_url}")
+
+    if args.listen:
+        with SsoCallbackServer(port=args.port) as server:
+            print(f"Listening locally on port {server.port} (timeout {args.timeout:.0f}s)...")
+            callback_url = server.wait_for_callback(timeout=args.timeout)
+    else:
+        callback_url = input("Paste the redirect callback URL (moodlemobile://token=...): ").strip()
+
+    creds = parse_sso_callback(callback_url, base_url, passport)
+    if args.json:
+        _print_json({"base_url": base_url, **creds})
+    else:
+        print(creds["token"])
+    return 0
+
+
+def _cmd_courses(args: argparse.Namespace) -> int:
+    with _resolve_client(args) as client:
+        raw = get_enrolled_courses(
+            client,
+            include_test_zone=args.include_test_zone,
+            strip_images=True,
+        )
+        parsed = [parse_course(c) for c in raw]
+        if args.json:
+            _print_json(
+                [
+                    {
+                        "id": c.id,
+                        "shortname": c.shortname,
+                        "term": c.term,
+                        "code": c.code,
+                        "display_title": c.display_title,
+                        "archive_path": c.archive_path,
+                        "is_test_zone": c.is_test_zone,
+                    }
+                    for c in parsed
+                ]
+            )
+        else:
+            for c in parsed:
+                print(f"{c.id:<8} {c.archive_path:<32} {c.display_title}")
+    return 0
+
+
+def _cmd_archive(args: argparse.Namespace) -> int:
+    options = ArchiveOptions(
+        output_dir=Path(args.output),
+        max_workers=args.workers,
+        incremental=not args.full,
+        include_test_zone=args.include_test_zone,
+        include_site_news=not args.no_site_news,
+        include_quizzes=not args.no_quizzes,
+        include_grades=not args.no_grades,
+        include_mail=args.include_mail,
+        include_teaching=not args.no_teaching,
+        git_commit=not args.no_git,
+        skip_existing_files=not args.overwrite_files,
+        course_ids=args.course_id or None,
+        commit_locale=args.commit_locale,
+        progress_callback=None if args.quiet else lambda msg: print(msg, file=sys.stderr),
+    )
+    with _resolve_client(args) as client:
+        report = CourseArchiver(client, options).run()
+
+    if args.json:
+        _print_json(
+            {
+                "output_dir": str(report.output_dir),
+                "courses_processed": report.courses_processed,
+                "courses_skipped_unchanged": report.courses_skipped_unchanged,
+                "files_downloaded": report.files_downloaded,
+                "files_skipped": report.files_skipped,
+                "files_failed": report.files_failed,
+                "supervideos_skipped": report.supervideos_skipped,
+                "commits": report.commits,
+                "warnings": report.warnings,
+            }
+        )
+    else:
+        print(
+            f"Archived {report.courses_processed} course(s) "
+            f"({report.courses_skipped_unchanged} unchanged); "
+            f"downloaded={report.files_downloaded}, skipped={report.files_skipped}, "
+            f"failed={report.files_failed}, supervideos_skipped={report.supervideos_skipped}, "
+            f"commits={len(report.commits)}"
+        )
+        for warning in report.warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+    return 0 if report.files_failed == 0 else 1
+
+
+def _cmd_ws(args: argparse.Namespace) -> int:
+    assert_read_only(args.wsfunction)
+    params: dict[str, Any] = {}
+    for pair in args.params:
+        if "=" not in pair:
+            raise E3Error(f"Expected key=value parameter, got {pair!r}")
+        key, value = pair.split("=", 1)
+        params[key] = value
+    with _resolve_client(args) as client:
+        result = client.call(args.wsfunction, params)
+    _print_json(result)
+    return 0
+
+
+def _cmd_mail(args: argparse.Namespace) -> int:
+    with _resolve_client(args) as client:
+        result = list_mail(client, folder=args.folder, limit=args.limit, plugin=args.plugin)
+    serializable = {
+        **result,
+        "messages": [m.to_dict() if hasattr(m, "to_dict") else m for m in result.get("messages", [])],
+    }
+    _print_json(serializable)
+    return 0
+
+
+def _cmd_calendar(args: argparse.Namespace) -> int:
+    with _resolve_client(args) as client:
+        if args.upcoming:
+            data = get_upcoming_events(client, strip_course_images=True)
+        else:
+            data = get_action_events(client, limit=args.limit)
+    _print_json(data)
+    return 0
+
+
+def _add_site_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--site", help="Built-in site ID (default: nycu or E3_SITE)")
+    parser.add_argument("--url", help=f"Custom HTTPS Moodle base URL (e.g. {DEFAULT_MOODLE_URL})")
+
+
+def _add_auth_args(parser: argparse.ArgumentParser) -> None:
+    _add_site_args(parser)
+    parser.add_argument("--token", help="Moodle mobile token (or E3_TOKEN env)")
+    parser.add_argument("--username", help="Username for token login (or E3_USERNAME env)")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="e3",
+        description="Headless, read-only SDK CLI for NYCU E3 and compatible Moodle systems.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_sites = sub.add_parser("sites", help="List built-in university Moodle presets")
+    p_sites.set_defaults(func=_cmd_sites)
+
+    p_login = sub.add_parser("login", help="Exchange username/password for a Moodle token")
+    _add_site_args(p_login)
+    p_login.add_argument("--username", help="Account username")
+    p_login.add_argument("--service", default="moodle_mobile_app", help="Moodle WS service name")
+    p_login.add_argument("--prompt-password", action="store_true", help="Ignore E3_PASSWORD and prompt")
+    p_login.add_argument("--json", action="store_true", help="Output JSON including site user info")
+    p_login.set_defaults(func=_cmd_login)
+
+    p_sso = sub.add_parser("sso", help="Authenticate via Moodle SSO launch flow")
+    _add_site_args(p_sso)
+    p_sso.add_argument("--service", default="moodle_mobile_app", help="Moodle WS service name")
+    p_sso.add_argument("--listen", action="store_true", help="Wait for callback on localhost")
+    p_sso.add_argument("--port", type=int, default=0, help="Local listener port (0 = ephemeral)")
+    p_sso.add_argument("--timeout", type=float, default=180.0, help="Listener timeout in seconds")
+    p_sso.add_argument("--json", action="store_true", help="Output JSON payload")
+    p_sso.set_defaults(func=_cmd_sso)
+
+    p_courses = sub.add_parser("courses", help="List enrolled courses with parsed archive paths")
+    _add_auth_args(p_courses)
+    p_courses.add_argument("--include-test-zone", action="store_true", help="Include ICT.0112-NN test zone")
+    p_courses.add_argument("--json", action="store_true", help="Output JSON")
+    p_courses.set_defaults(func=_cmd_courses)
+
+    p_archive = sub.add_parser("archive", help="Archive enrolled courses into a Git repository")
+    _add_auth_args(p_archive)
+    p_archive.add_argument("-o", "--output", default="./archive", help="Archive output directory")
+    p_archive.add_argument("--workers", type=int, default=4, help="Max concurrent downloads (default: 4)")
+    p_archive.add_argument("--course-id", type=int, action="append", help="Archive only specific course ID(s)")
+    p_archive.add_argument("--full", action="store_true", help="Ignore incremental updates_since state")
+    p_archive.add_argument("--overwrite-files", action="store_true", help="Re-download existing files")
+    p_archive.add_argument("--include-test-zone", action="store_true", help="Include ICT.0112-NN test zone")
+    p_archive.add_argument("--include-mail", action="store_true", help="Archive mail inbox index (read-safe)")
+    p_archive.add_argument("--no-site-news", action="store_true", help="Skip site news (forumid=1)")
+    p_archive.add_argument("--no-quizzes", action="store_true", help="Skip quizzes")
+    p_archive.add_argument("--no-grades", action="store_true", help="Skip gradebooks")
+    p_archive.add_argument("--no-teaching", action="store_true", help="Skip teacher/TA roster & bundles")
+    p_archive.add_argument("--no-git", action="store_true", help="Disable Git commits")
+    p_archive.add_argument("--commit-locale", choices=("zh", "en"), default="zh", help="Commit type label language")
+    p_archive.add_argument("--quiet", action="store_true", help="Suppress progress output")
+    p_archive.add_argument("--json", action="store_true", help="Print JSON summary report")
+    p_archive.set_defaults(func=_cmd_archive)
+
+    p_ws = sub.add_parser("ws", help="Call a read-only Moodle Web Service function directly")
+    _add_auth_args(p_ws)
+    p_ws.add_argument("wsfunction", help="Moodle WS function name (read-only enforced)")
+    p_ws.add_argument("params", nargs="*", help="Parameters as key=value (Moodle bracket syntax supported)")
+    p_ws.set_defaults(func=_cmd_ws)
+
+    p_mail = sub.add_parser("mail", help="List internal mail index (does not open messages)")
+    _add_auth_args(p_mail)
+    p_mail.add_argument("--folder", default="inbox", help="Mail folder (inbox, sent, starred, ...)")
+    p_mail.add_argument("--limit", type=int, default=30, help="Max messages to list")
+    p_mail.add_argument("--plugin", help="Override mail plugin (dcpcmail or local_mail)")
+    p_mail.set_defaults(func=_cmd_mail)
+
+    p_cal = sub.add_parser("calendar", help="List action or upcoming calendar events")
+    _add_auth_args(p_cal)
+    p_cal.add_argument("--upcoming", action="store_true", help="Fetch upcoming view instead of action events")
+    p_cal.add_argument("--limit", type=int, default=50, help="Max action events to return")
+    p_cal.set_defaults(func=_cmd_calendar)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except E3Error as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("aborted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
