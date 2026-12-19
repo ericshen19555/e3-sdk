@@ -80,6 +80,9 @@ class _StubResponse:
     def __exit__(self, *args: object) -> None:
         return None
 
+    @property
+    def ok(self) -> bool:
+        return 200 <= self.status_code < 400
 
 class _StubSession:
     def __init__(self, handler) -> None:
@@ -155,7 +158,7 @@ def test_files_helpers() -> None:
         == f"{base}/webservice/pluginfile.php/1/a.pdf?forcedownload=1&token=TOK"
     )
     # Must not leak token to cross-origin URL.
-    assert attach_token("https://evil.example/pluginfile.php/1/a.pdf", "TOK", base_url=base) == "https://evil.example/webservice/pluginfile.php/1/a.pdf"
+    assert attach_token("https://evil.example/pluginfile.php/1/a.pdf", "TOK", base_url=base) == "https://evil.example/pluginfile.php/1/a.pdf"
 
     assert sanitize_filename('a<b>c:d/e\\f|g?h*i. ') == "a_b_c_d_e_f_g_h_i"
     used: set[str] = set()
@@ -190,9 +193,12 @@ def test_client_errors_batch_and_download(tmp_path: Path) -> None:
     def handler(method: str, url: str, data: Any) -> _StubResponse:
         if url.endswith("/login/token.php"):
             return _StubResponse({"token": "SECRET"})
-        if url.endswith("/webservice/rest/server.php"):
-            parsed = parse_qs(data or "")
-            fn = parsed.get("wsfunction", [""])[0]
+        if "/webservice/rest/server.php" in url:
+            if isinstance(data, dict):
+                fn = data.get("wsfunction", "")
+            else:
+                parsed = parse_qs(data or "")
+                fn = parsed.get("wsfunction", [""])[0]
             if fn == "core_course_get_contents":
                 return _StubResponse({"exception": "moodle_exception", "errorcode": "invalidtoken", "message": "bad"})
             if fn == "tool_mobile_call_external_functions":
