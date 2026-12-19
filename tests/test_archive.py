@@ -109,6 +109,19 @@ def test_git_archive_commits_remaining_unicode_paths(tmp_path: Path) -> None:
     assert repo.changed_paths() == []
 
 
+def test_git_archive_stages_literal_paths(tmp_path: Path) -> None:
+    repo = GitArchive(tmp_path / "repo")
+    repo.init_if_needed()
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo.repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo.repo_dir, check=True)
+    (repo.repo_dir / "[a].md").write_text("literal\n", encoding="utf-8")
+    (repo.repo_dir / "a.md").write_text("other\n", encoding="utf-8")
+
+    assert repo.commit_batch(PendingCommit("course", "materials", "update", ("[a].md",)))
+    assert "a.md" in repo.changed_paths()
+    assert "[a].md" not in repo.changed_paths()
+
+
 def test_course_archiver_end_to_end(tmp_path: Path) -> None:
     class _StubArchiverClient:
         base_url = "https://e3p.nycu.edu.tw"

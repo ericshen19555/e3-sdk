@@ -10,7 +10,7 @@ Manages local Git version control for course archives so changes can be inspecte
 - `GitArchive(repo_dir)`:
   - `init_if_needed() -> bool`: initializes `git init -b main` and writes a safe `.gitignore` (excludes `*.part`, tokens, `.env*`).
   - `changed_paths() -> list[str]`: parses NUL-delimited `git status --porcelain=v1 -z -uall` output, preserving Unicode and special characters and returning destination paths for renames and copies.
-  - `commit_batch(pending) -> str | None`: stages only the batch paths and skips empty diffs.
+  - `commit_batch(pending) -> str | None`: stages only the literal batch paths and skips empty diffs. Path pattern characters in filenames are preserved.
   - `commit_all_grouped(groups) -> list[str]`: emits one commit per update batch.
   - `commit_remaining(...) -> str | None`: commits leftover metadata files such as `.e3-archive-state.json`.
 

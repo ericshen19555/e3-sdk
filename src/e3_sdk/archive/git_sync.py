@@ -136,7 +136,7 @@ class GitArchive:
         if not valid_paths:
             return None
 
-        self._run("add", "-A", "--", *valid_paths)
+        self._run("--literal-pathspecs", "add", "-A", "--", *valid_paths)
         if not self._has_staged_diff():
             return None
 
@@ -146,7 +146,7 @@ class GitArchive:
         return sha or None
 
     def _is_tracked(self, rel_path: str) -> bool:
-        proc = self._run("ls-files", "--error-unmatch", "--", rel_path, check=False)
+        proc = self._run("--literal-pathspecs", "ls-files", "--error-unmatch", "--", rel_path, check=False)
         return proc.returncode == 0
 
     def commit_all_grouped(self, groups: Sequence[PendingCommit]) -> list[str]:
