@@ -1,0 +1,183 @@
+# Copyright (c) 2026 e3-sdk Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for e3_sdk.archive (HTML-MD, downloader, Git sync, exporter)."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from e3_sdk.archive import (
+    ArchiveOptions,
+    ConcurrentDownloader,
+    CourseArchiver,
+    DownloadTask,
+    GitArchive,
+    PendingCommit,
+    format_commit_subject,
+    html_to_markdown,
+)
+
+
+def test_html_to_markdown_cleans_and_rewrites() -> None:
+    html = """
+    <div style="color:red" class="msg">
+      <style>.x{}</style>
+      <h2>Notice</h2>
+      <p>Read <a href="https://e3p.nycu.edu.tw/pluginfile.php/1/a.pdf">Slides</a> and https://nycu.edu.tw.</p>
+      <p><img src="https://e3p.nycu.edu.tw/webservice/pluginfile.php/2/fig.png" alt="diagram"></p>
+      <table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>
+    </div>
+    """
+    md = html_to_markdown(
+        html,
+        base_url="https://e3p.nycu.edu.tw",
+        asset_rewriter=lambda u: "assets/fig.png" if "fig.png" in u else "assets/a.pdf",
+    )
+    assert "## Notice" in md
+    assert "[Slides](assets/a.pdf)" in md
+    assert "![diagram](assets/fig.png)" in md
+    assert "<https://nycu.edu.tw>" in md
+    assert "| A | B |" in md
+    assert ".x{}" not in md
+
+
+def test_concurrent_downloader(tmp_path: Path) -> None:
+    class _FakeClient:
+        def download_stream(self, url: str, dest: Path, chunk_size: int = 1024) -> int:
+            data = url.encode("utf-8")
+            dest.write_bytes(data)
+            return len(data)
+
+    dl = ConcurrentDownloader(_FakeClient(), max_workers=2)
+    tasks = [
+        DownloadTask(url="https://example.com/a", dest_path=tmp_path / "doc.pdf"),
+        DownloadTask(url="https://example.com/b", dest_path=tmp_path / "doc.pdf"),
+    ]
+    results = dl.download_all(tasks, deduplicate=True)
+    assert [r.status for r in results] == ["downloaded", "downloaded"]
+    assert results[0].task.dest_path.name == "doc.pdf"
+    assert results[1].task.dest_path.name == "doc (1).pdf"
+
+
+def test_git_archive_batched_commits(tmp_path: Path) -> None:
+    assert format_commit_subject("微積分", "公告", "期末考時間") == "[微積分](公告): 期末考時間"
+    repo = GitArchive(tmp_path / "repo")
+    repo.init_if_needed()
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo.repo_dir, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo.repo_dir, check=True)
+
+    (repo.repo_dir / "a.md").write_text("hello\n", encoding="utf-8")
+    (repo.repo_dir / "b.md").write_text("world\n", encoding="utf-8")
+    shas = repo.commit_all_grouped(
+        [
+            PendingCommit(course="微積分", change_type="公告", message="第一則", paths=("a.md",)),
+            PendingCommit(course="微積分", change_type="教材", message="講義", paths=("b.md",)),
+        ]
+    )
+    assert len(shas) == 2
+    log = subprocess.run(["git", "log", "--format=%s"], cwd=repo.repo_dir, capture_output=True, text=True, check=True)
+    lines = log.stdout.splitlines()
+    assert lines == ["[微積分](教材): 講義", "[微積分](公告): 第一則"]
+
+
+def test_course_archiver_end_to_end(tmp_path: Path) -> None:
+    class _StubArchiverClient:
+        base_url = "https://e3p.nycu.edu.tw"
+        token = "TOK"
+
+        def get_site_info(self) -> dict[str, Any]:
+            return {"userid": 7}
+
+        def call(self, wsfunction: str, params: dict[str, Any] | None = None) -> Any:
+            if wsfunction == "core_enrol_get_users_courses":
+                return [
+                    {
+                        "id": 10,
+                        "shortname": "1151.123456",
+                        "fullname": "1151.123456.微積分 Calculus",
+                        "categoryname": "115上學期",
+                    },
+                    {
+                        "id": 11,
+                        "shortname": "ICT.0112-01",
+                        "fullname": "個人測試課程",
+                        "categoryname": "測試區",
+                    },
+                ]
+            if wsfunction == "core_user_get_course_user_profiles":
+                return [{"roles": [{"shortname": "student"}]}]
+            if wsfunction == "core_course_get_contents":
+                return [
+                    {
+                        "id": 1,
+                        "name": "Week 1",
+                        "modules": [
+                            {"id": 90, "instance": 1, "modname": "supervideo", "name": "Intro Video"},
+                            {
+                                "id": 91,
+                                "instance": 2,
+                                "modname": "resource",
+                                "name": "Syllabus",
+                                "contents": [
+                                    {
+                                        "filename": "syllabus.pdf",
+                                        "filepath": "/",
+                                        "fileurl": "https://e3p.nycu.edu.tw/webservice/pluginfile.php/1/syllabus.pdf",
+                                        "filesize": 4,
+                                    }
+                                ],
+                            },
+                        ],
+                    }
+                ]
+            if wsfunction == "mod_folder_get_folders_by_courses":
+                return {"folders": []}
+            if wsfunction == "mod_forum_get_forums_by_courses":
+                return [{"id": 200, "type": "news", "name": "公告", "cmid": 5}]
+            if wsfunction == "mod_forum_get_forum_discussions":
+                return {"discussions": []}
+            if wsfunction == "mod_assign_get_assignments":
+                return {"courses": [{"id": 10, "assignments": []}]}
+            if wsfunction == "mod_quiz_get_quizzes_by_courses":
+                return {"quizzes": []}
+            if wsfunction == "gradereport_user_get_grade_items":
+                return {"usergrades": [{"gradeitems": [{"itemname": "Midterm", "itemtype": "manual", "gradeformatted": "88"}]}]}
+            return {}
+
+        def call_many_safe(self, reqs):
+            return [{"ok": True, "data": self.call(fn, p)} for fn, p in reqs]
+
+        def download_stream(self, url: str, dest: Path, chunk_size: int = 1024) -> int:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"PDF!")
+            return 4
+
+    out_dir = tmp_path / "archive"
+    archiver = CourseArchiver(
+        _StubArchiverClient(),
+        ArchiveOptions(
+            output_dir=out_dir,
+            include_site_news=False,
+            git_commit=False,
+        ),
+    )
+    report = archiver.run()
+    assert report.courses_processed == 1
+    assert report.files_downloaded == 1
+    assert report.supervideos_skipped == 1
+    assert (out_dir / "1151" / "123456_微積分" / "materials" / "supervideos_skipped.md").exists()
+    assert (out_dir / "1151" / "123456_微積分" / "grades" / "grades.md").exists()
