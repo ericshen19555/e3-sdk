@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -82,6 +82,8 @@ def _maybe_raise_json_error(payload_bytes: bytes) -> None:
 
 class MoodleClient:
     """Stateless, read-only-by-default client for Moodle's mobile REST API."""
+
+    SUPPORTS_PROGRESS = True
 
     def __init__(
         self,
@@ -338,6 +340,7 @@ class MoodleClient:
         dest_path: Path | str,
         *,
         chunk_size: int = 1024 * 1024,
+        progress_callback: Callable[[int, int | None], None] | None = None,
     ) -> int:
         """Stream a file to ``<dest_path>.part`` and atomically move it to ``dest_path``.
 
@@ -364,6 +367,8 @@ class MoodleClient:
                     )
 
                 content_type = (response.headers.get("Content-Type") or "").lower()
+                raw_len = response.headers.get("Content-Length")
+                total_len = int(raw_len) if raw_len and raw_len.isdigit() else None
                 is_json_ct = "application/json" in content_type
 
                 chunks = response.iter_content(chunk_size=chunk_size)
@@ -391,10 +396,14 @@ class MoodleClient:
                     if initial_data:
                         handle.write(initial_data)
                         total_bytes += len(initial_data)
+                        if progress_callback is not None:
+                            progress_callback(len(initial_data), total_len)
                     for chunk in chunks:
                         if chunk:
                             handle.write(chunk)
                             total_bytes += len(chunk)
+                            if progress_callback is not None:
+                                progress_callback(len(chunk), total_len)
 
             os.replace(part_path, dest)
         except requests.RequestException as exc:

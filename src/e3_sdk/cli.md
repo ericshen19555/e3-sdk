@@ -1,6 +1,6 @@
 # `e3_sdk.cli`
 
-Headless `argparse`-based CLI entrypoint installed as the `e3` command (no extra CLI framework dependencies).
+Headless `argparse`-based CLI entrypoint installed as the `e3` command with optional Rich terminal output.
 
 ## Subcommands
 
@@ -41,3 +41,7 @@ Add the matching command to your shell startup file to enable it in future sessi
 
 - Every command constructs `MoodleClient(..., read_only=True)`.
 - `e3 ws` explicitly validates `assert_read_only(wsfunction)` before creating a client or making network requests.
+
+## Terminal output
+
+Install the optional `[cli]` extra for Rich tables and live archive progress. Redirected output and installations without Rich use plain text. Mail and calendar accept `--json` for machine-readable output, and archive JSON remains a single summary object. Archive progress is written to stderr.

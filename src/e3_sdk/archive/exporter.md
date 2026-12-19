@@ -5,7 +5,7 @@ High-level, strictly read-only course archiver that orchestrates `e3_sdk.core`, 
 ## Public API
 
 - `STATE_FILENAME = ".e3-archive-state.json"`: per-course `last_sync` state (never stores credentials or tokens).
-- `ArchiveOptions`: configures `output_dir`, `max_workers` (default `4`), `incremental`, `include_test_zone`, `include_site_news`, `include_quizzes`, `include_grades`, `include_mail`, `include_teaching`, `git_commit`, `skip_existing_files`, `course_ids`, `commit_locale` (`"zh"` or `"en"`), and `progress_callback`.
+- `ArchiveOptions`: configures `output_dir`, `max_workers` (default `4`), `incremental`, `include_test_zone`, `include_site_news`, `include_quizzes`, `include_grades`, `include_mail`, `include_teaching`, `git_commit`, `skip_existing_files`, `course_ids`, `commit_locale` (`"zh"` or `"en"`), `progress_callback`, and `event_callback`.
 - `ArchiveReport`: counts processed/unchanged courses, downloaded/skipped/failed files, skipped `mod_supervideo` entries, created Git commit SHAs, and non-fatal warnings.
 - `CourseArchiver(client, options).run() -> ArchiveReport`: executes the archive sync and returns the report.
 
@@ -41,3 +41,7 @@ High-level, strictly read-only course archiver that orchestrates `e3_sdk.core`, 
 - Explicitly skips `mod_supervideo` and records skipped items in `materials/supervideos_skipped.md`.
 - Archives only the mail inbox **index** when `include_mail=True`, never calling `get_mail_message` automatically so unread state is preserved.
 - Groups Git commits by course and change type using `[course](type): msg`.
+
+## Progress events
+
+The optional `event_callback` receives dictionaries with a `type` of `courses_listed`, `course_start`, `course_skip`, `course_stage`, `course_done`, `git_start`, or `download`. Download events also contain the downloader phase and may be delivered from worker threads. The existing string progress callback remains available.

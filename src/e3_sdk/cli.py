@@ -24,7 +24,16 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from e3_sdk.archive.exporter import ArchiveOptions, CourseArchiver
+from e3_sdk._cli_ui import (
+    render_archive_summary,
+    render_calendar,
+    render_courses,
+    render_json_pretty,
+    render_mail,
+    render_sites,
+    run_archive_with_ui,
+)
+from e3_sdk.archive.exporter import ArchiveOptions
 from e3_sdk.completion import SHELLS, candidates, shell_script
 from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import E3Error
@@ -73,14 +82,7 @@ def _print_json(data: Any) -> None:
 
 
 def _cmd_sites(_args: argparse.Namespace) -> int:
-    for site in BUILTIN_SITES:
-        flags = []
-        if site.sso_only:
-            flags.append("sso-only")
-        if site.mail_plugin:
-            flags.append(f"mail={site.mail_plugin}")
-        suffix = f"  [{', '.join(flags)}]" if flags else ""
-        print(f"{site.id:<10} {site.origin:<36} {site.label}{suffix}")
+    render_sites(BUILTIN_SITES)
     return 0
 
 
@@ -154,8 +156,7 @@ def _cmd_courses(args: argparse.Namespace) -> int:
                 ]
             )
         else:
-            for c in parsed:
-                print(f"{c.id:<8} {c.archive_path:<32} {c.display_title}")
+            render_courses(parsed)
     return 0
 
 
@@ -177,7 +178,7 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         progress_callback=None if args.quiet else lambda msg: print(msg, file=sys.stderr),
     )
     with _resolve_client(args) as client:
-        report = CourseArchiver(client, options).run()
+        report = run_archive_with_ui(client, options, quiet=args.quiet, json_output=args.json)
 
     if args.json:
         _print_json(
@@ -194,15 +195,7 @@ def _cmd_archive(args: argparse.Namespace) -> int:
             }
         )
     else:
-        print(
-            f"Archived {report.courses_processed} course(s) "
-            f"({report.courses_skipped_unchanged} unchanged); "
-            f"downloaded={report.files_downloaded}, skipped={report.files_skipped}, "
-            f"failed={report.files_failed}, supervideos_skipped={report.supervideos_skipped}, "
-            f"commits={len(report.commits)}"
-        )
-        for warning in report.warnings:
-            print(f"warning: {warning}", file=sys.stderr)
+        render_archive_summary(report)
     return 0 if report.files_failed == 0 else 1
 
 
@@ -216,7 +209,7 @@ def _cmd_ws(args: argparse.Namespace) -> int:
         params[key] = value
     with _resolve_client(args) as client:
         result = client.call(args.wsfunction, params)
-    _print_json(result)
+    render_json_pretty(result)
     return 0
 
 
@@ -227,7 +220,10 @@ def _cmd_mail(args: argparse.Namespace) -> int:
         **result,
         "messages": [m.to_dict() if hasattr(m, "to_dict") else m for m in result.get("messages", [])],
     }
-    _print_json(serializable)
+    if args.json:
+        _print_json(serializable)
+    else:
+        render_mail(result)
     return 0
 
 
@@ -237,7 +233,10 @@ def _cmd_calendar(args: argparse.Namespace) -> int:
             data = get_upcoming_events(client, strip_course_images=True)
         else:
             data = get_action_events(client, limit=args.limit)
-    _print_json(data)
+    if args.json:
+        _print_json(data)
+    else:
+        render_calendar(data, upcoming=args.upcoming)
     return 0
 
 
@@ -324,12 +323,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_mail.add_argument("--folder", default="inbox", help="Mail folder (inbox, sent, starred, ...)")
     p_mail.add_argument("--limit", type=int, default=30, help="Max messages to list")
     p_mail.add_argument("--plugin", help="Override mail plugin (dcpcmail or local_mail)")
+    p_mail.add_argument("--json", action="store_true", help="Output JSON")
     p_mail.set_defaults(func=_cmd_mail)
 
     p_cal = sub.add_parser("calendar", help="List action or upcoming calendar events")
     _add_auth_args(p_cal)
     p_cal.add_argument("--upcoming", action="store_true", help="Fetch upcoming view instead of action events")
     p_cal.add_argument("--limit", type=int, default=50, help="Max action events to return")
+    p_cal.add_argument("--json", action="store_true", help="Output JSON")
     p_cal.set_defaults(func=_cmd_calendar)
 
     return parser

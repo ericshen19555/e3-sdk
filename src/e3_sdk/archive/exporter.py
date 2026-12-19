@@ -85,6 +85,7 @@ class ArchiveOptions:
     course_ids: list[int] | None = None
     commit_locale: Literal["zh", "en"] = "zh"
     progress_callback: Callable[[str], None] | None = None
+    event_callback: Callable[[dict[str, Any]], None] | None = None
 
 
 @dataclass(slots=True)
@@ -154,12 +155,21 @@ class CourseArchiver:
             client,
             max_workers=options.max_workers,
             skip_existing=options.skip_existing_files,
+            chunk_size=256 * 1024 if options.event_callback else 1024 * 1024,
+            progress_callback=self._on_download_event if options.event_callback else None,
         )
         self.git = GitArchive(self.output_dir)
 
     def _emit(self, message: str) -> None:
         if self.options.progress_callback is not None:
             self.options.progress_callback(message)
+
+    def _emit_event(self, payload: dict[str, Any]) -> None:
+        if self.options.event_callback is not None:
+            self.options.event_callback(payload)
+
+    def _on_download_event(self, payload: dict[str, Any]) -> None:
+        self._emit_event({"type": "download", **payload})
 
     def _state_path(self) -> Path:
         return self.output_dir / STATE_FILENAME
@@ -764,12 +774,13 @@ class CourseArchiver:
             allowed = {int(cid) for cid in self.options.course_ids}
             raw_courses = [c for c in raw_courses if int(c.get("id", 0)) in allowed]
 
+        self._emit_event({"type": "courses_listed", "total": len(raw_courses)})
         if self.options.include_site_news:
             self._archive_site_news(report, commits)
         if self.options.include_mail:
             self._archive_mail_index(report, commits)
 
-        for raw_course in raw_courses:
+        for index, raw_course in enumerate(raw_courses):
             parsed = parse_course(raw_course)
             cid_key = str(parsed.id)
             course_state = state["courses"].get(cid_key, {})
@@ -781,12 +792,18 @@ class CourseArchiver:
                     if not summarize_updated_cmids(updates):
                         report.courses_skipped_unchanged += 1
                         self._emit(f"[skip] {parsed.display_title} (no updates since {last_sync})")
+                        self._emit_event({"type": "course_skip", "course": parsed.display_title,
+                                          "archive_path": parsed.archive_path, "index": index,
+                                          "total": len(raw_courses)})
                         continue
                 except E3Error:
                     # Fall back to full refresh when updates_since is unavailable.
                     pass
 
             self._emit(f"[sync] {parsed.display_title} ({parsed.archive_path})")
+            self._emit_event({"type": "course_start", "course": parsed.display_title,
+                              "archive_path": parsed.archive_path, "index": index,
+                              "total": len(raw_courses)})
             warning_count = len(report.warnings)
             failed_count = report.files_failed
             course_dir = self.output_dir / parsed.archive_path
@@ -824,6 +841,7 @@ class CourseArchiver:
                     report.warnings.append(f"Roster skipped for course {parsed.id}: {exc}")
 
             try:
+                self._emit_event({"type": "course_stage", "course": parsed.display_title, "stage": "materials"})
                 materials = get_course_materials(self.client, parsed.id)
                 self._archive_materials(parsed, course_dir, materials, report, commits)
                 self._archive_pages(parsed, course_dir, materials, report, commits)
@@ -831,23 +849,27 @@ class CourseArchiver:
                 report.warnings.append(f"Materials skipped for course {parsed.id}: {exc}")
 
             try:
+                self._emit_event({"type": "course_stage", "course": parsed.display_title, "stage": "announcements"})
                 self._archive_announcements(parsed, course_dir, report, commits)
             except E3Error as exc:
                 report.warnings.append(f"Announcements skipped for course {parsed.id}: {exc}")
 
             try:
+                self._emit_event({"type": "course_stage", "course": parsed.display_title, "stage": "assignments"})
                 self._archive_assignments(parsed, course_dir, is_staff, report, commits)
             except E3Error as exc:
                 report.warnings.append(f"Assignments skipped for course {parsed.id}: {exc}")
 
             if self.options.include_quizzes:
                 try:
+                    self._emit_event({"type": "course_stage", "course": parsed.display_title, "stage": "quizzes"})
                     self._archive_quizzes(parsed, course_dir, report, commits)
                 except E3Error as exc:
                     report.warnings.append(f"Quizzes skipped for course {parsed.id}: {exc}")
 
             if self.options.include_grades:
                 try:
+                    self._emit_event({"type": "course_stage", "course": parsed.display_title, "stage": "grades"})
                     self._archive_grades(parsed, course_dir, commits)
                 except E3Error as exc:
                     report.warnings.append(f"Grades skipped for course {parsed.id}: {exc}")
@@ -859,11 +881,13 @@ class CourseArchiver:
                 "needs_retry": incomplete,
             }
             report.courses_processed += 1
+            self._emit_event({"type": "course_done", "course": parsed.display_title})
 
         state["last_run"] = now_ts
         self._save_state(state)
 
         if self.options.git_commit:
+            self._emit_event({"type": "git_start", "count": len(commits)})
             report.commits.extend(self.git.commit_all_grouped(commits))
             leftover = self.git.commit_remaining(
                 course="archive",
