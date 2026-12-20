@@ -50,6 +50,28 @@ uv run e3 archive --site nycu --output ./my-e3-archive
 uv run e3 ws core_course_get_contents courseid=25283
 ```
 
+### Archive selection
+
+Create a local `archive.toml` to customize synchronization.
+
+```toml
+[archive]
+output_dir = "./my-e3-archive"
+max_workers = 4
+exclude_course_ids = [27532, 7528]
+# include_course_ids = [25280, 25287]
+include_grades = false
+```
+
+```sh
+uv run e3 archive --site nycu --config archive.toml
+uv run e3 archive --site nycu --exclude-course-id 27532 --exclude-course-id 7528
+```
+
+Without an allowlist, all enrolled courses are eligible. Exclusions take precedence. CLI `--course-id` values replace the configured allowlist, and `--exclude-course-id` values extend the configured exclusions. Excluded courses and their existing files are left untouched. Site news and mail have separate options.
+
+The archive package depends on Core and Domains. Its configuration, selection rules, directory layout, downloads and Git workflow live under `e3_sdk.archive`. Legacy top-level archive exports remain available on demand.
+
 ### Shell completion
 
 With `e3` on your PATH, enable completion in your current shell using the matching command.

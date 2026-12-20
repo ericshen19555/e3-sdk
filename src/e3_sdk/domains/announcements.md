@@ -38,3 +38,5 @@ Read-only forum discovery, course announcements, site news, internal link extrac
 # Discussion pagination
 
 Pass `all_pages=True` to `get_course_announcements` or `get_site_news` to fetch every page. Set `filter_expired=False` to include expired discussions. The default preserves the single-page behavior.
+
+Pagination for all forum discussions is shared by course and site announcement APIs.

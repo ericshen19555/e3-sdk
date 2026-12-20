@@ -131,8 +131,8 @@ class GitArchive:
                 next(entries, None)
         return paths
 
-    def _has_staged_diff(self) -> bool:
-        proc = self._run("diff", "--cached", "--quiet", check=False)
+    def _has_staged_diff(self, paths: Sequence[str]) -> bool:
+        proc = self._run("--literal-pathspecs", "diff", "--cached", "--quiet", "--", *paths, check=False)
         return proc.returncode != 0
 
     def commit_batch(self, pending: PendingCommit) -> str | None:
@@ -144,11 +144,11 @@ class GitArchive:
             return None
 
         self._run("--literal-pathspecs", "add", "-A", "--", *valid_paths)
-        if not self._has_staged_diff():
+        if not self._has_staged_diff(valid_paths):
             return None
 
         subject = format_commit_subject(pending.course, pending.change_type, pending.message)
-        self._run("commit", "-m", subject)
+        self._run("--literal-pathspecs", "commit", "--only", "-m", subject, "--", *valid_paths)
         sha = self._run("rev-parse", "--short", "HEAD").stdout.strip()
         return sha or None
 

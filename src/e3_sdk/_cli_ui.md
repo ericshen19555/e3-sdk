@@ -10,3 +10,5 @@ Optional terminal presentation for CLI commands and external archive runners. Ri
 - `render_archive_summary(report)` prints the final summary and sends warnings to stderr.
 
 The live display serializes events from download workers and resets byte progress on retries.
+
+The archive runner is imported only when the archive UI is invoked.

@@ -163,6 +163,7 @@ def test_rich_tables_and_live_progress_accept_brackets(tmp_path, monkeypatch):
                 self.options.event_callback(event)
             return ArchiveReport(tmp_path)
 
-    monkeypatch.setattr(_cli_ui, "CourseArchiver", Archiver)
+    from e3_sdk.archive import exporter
+    monkeypatch.setattr(exporter, "CourseArchiver", Archiver)
     client = type("Client", (), {"base_url": "https://example.com"})()
     assert _cli_ui.run_archive_with_ui(client, ArchiveOptions(tmp_path)).files_failed == 0

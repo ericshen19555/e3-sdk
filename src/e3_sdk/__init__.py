@@ -14,15 +14,8 @@
 
 """e3-sdk: Headless, strictly read-only Python SDK and CLI for NYCU E3 & Moodle."""
 
-from e3_sdk.archive import (
-    ArchiveOptions,
-    ArchiveReport,
-    ConcurrentDownloader,
-    CourseArchiver,
-    GitArchive,
-    PendingCommit,
-    html_to_markdown,
-)
+from importlib import import_module
+
 from e3_sdk.core import (
     BUILTIN_SITES,
     AuthError,
@@ -62,3 +55,16 @@ __all__ = [
     "html_to_markdown",
     "is_read_only",
 ]
+
+
+_ARCHIVE_EXPORTS = frozenset({
+    "ArchiveOptions", "ArchiveReport", "ConcurrentDownloader", "CourseArchiver",
+    "GitArchive", "PendingCommit", "html_to_markdown",
+})
+
+
+def __getattr__(name: str):
+    """Load legacy archive exports only when requested."""
+    if name in _ARCHIVE_EXPORTS:
+        return getattr(import_module("e3_sdk.archive"), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

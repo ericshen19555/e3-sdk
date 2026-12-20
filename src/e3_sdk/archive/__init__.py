@@ -14,15 +14,15 @@
 
 """Package exports for the e3-sdk archive, conversion, and Git-sync layer."""
 
-from e3_sdk.archive.downloader import (
+from .downloader import (
     ConcurrentDownloader,
     DownloadResult,
     DownloadTask,
     resolve_collision_free_paths,
 )
-from e3_sdk.archive.exporter import ArchiveOptions, ArchiveReport, CourseArchiver
-from e3_sdk.archive.git_sync import GitArchive, PendingCommit, format_commit_subject
-from e3_sdk.archive.html_md import clean_html, extract_pluginfile_urls, html_to_markdown
+from .exporter import ArchiveOptions, ArchiveReport, CourseArchiver
+from .git_sync import GitArchive, PendingCommit, format_commit_subject
+from .html_md import clean_html, extract_pluginfile_urls, html_to_markdown
 
 __all__ = [
     "ArchiveOptions",

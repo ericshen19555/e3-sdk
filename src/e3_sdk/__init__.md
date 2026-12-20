@@ -8,3 +8,5 @@ Top-level package for the headless, read-only NYCU E3 & Moodle SDK.
 - `e3_sdk.domains`: pure API wrappers and parsers for courses, materials, assignments, announcements, grades, quizzes, mail, teaching, timetable, and notifications.
 - `e3_sdk.archive`: HTML-to-Markdown conversion, concurrent streaming downloads, incremental course exporter, and Git sync.
 - `e3_sdk.cli`: `e3` CLI entrypoint.
+
+Legacy top-level archive exports are loaded on demand. Importing Core or Domains does not load the archive package.

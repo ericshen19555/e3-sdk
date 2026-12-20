@@ -12,7 +12,7 @@ def test_git_archive_keeps_sync_state_out_of_commits(tmp_path, monkeypatch):
     clock = iter([100, 200])
     monkeypatch.setattr(exporter.time, "time", lambda: next(clock))
     archiver = CourseArchiver(object(), ArchiveOptions(tmp_path, include_site_news=False))
-    archiver.git.init_if_needed()
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
     first = archiver.run()

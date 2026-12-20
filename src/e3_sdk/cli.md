@@ -45,3 +45,7 @@ Add the matching command to your shell startup file to enable it in future sessi
 ## Terminal output
 
 Install the optional `[cli]` extra for Rich tables and live archive progress. Redirected output and installations without Rich use plain text. Mail and calendar accept `--json` for machine-readable output, and archive JSON remains a single summary object. Archive progress is written to stderr.
+
+## Archive configuration
+
+Use `e3 archive --config archive.toml` to load the `[archive]` table. Repeat `--course-id` to replace the configured allowlist and `--exclude-course-id` to add exclusions. Exclusions take precedence. Other explicitly supplied CLI flags override matching settings. See `archive/config.md` for supported keys.

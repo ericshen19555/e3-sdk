@@ -10,9 +10,10 @@ import threading
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from e3_sdk.archive.exporter import ArchiveOptions, ArchiveReport, CourseArchiver
+if TYPE_CHECKING:
+    from e3_sdk.archive.exporter import ArchiveOptions, ArchiveReport
 from e3_sdk.core.client import MoodleClient
 
 try:
@@ -129,6 +130,7 @@ def run_archive_with_ui(
     client: MoodleClient, options: ArchiveOptions, *, quiet: bool = False, json_output: bool = False
 ) -> ArchiveReport:
     """Run the archive with live terminal progress when available."""
+    from e3_sdk.archive.exporter import CourseArchiver
     if quiet or json_output or not _can_rich_tty(stderr=True):
         return CourseArchiver(client, options).run()
 

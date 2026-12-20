@@ -33,7 +33,6 @@ from e3_sdk._cli_ui import (
     render_sites,
     run_archive_with_ui,
 )
-from e3_sdk.archive.exporter import ArchiveOptions
 from e3_sdk.completion import SHELLS, candidates, shell_script
 from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import E3Error
@@ -161,20 +160,46 @@ def _cmd_courses(args: argparse.Namespace) -> int:
 
 
 def _cmd_archive(args: argparse.Namespace) -> int:
+    from e3_sdk.archive.config import load_archive_config
+    from e3_sdk.archive.exporter import ArchiveOptions
+
+    try:
+        settings = load_archive_config(args.config) if args.config else {}
+    except ValueError as exc:
+        raise E3Error(str(exc)) from exc
+    include_ids = settings.pop("include_course_ids", None)
+    exclude_ids = settings.pop("exclude_course_ids", [])
+    if args.course_id is not None:
+        include_ids = args.course_id
+    exclude_ids = list(dict.fromkeys([*exclude_ids, *(args.exclude_course_id or [])]))
+    if any(cid <= 0 for cid in [*(include_ids or []), *exclude_ids]):
+        raise E3Error("Course IDs must be positive integers.")
+    if args.output is not None:
+        settings["output_dir"] = Path(args.output)
+    settings.setdefault("output_dir", Path("./archive"))
+    if args.workers is not None:
+        if args.workers < 1:
+            raise E3Error("Workers must be a positive integer.")
+        settings["max_workers"] = args.workers
+    if args.commit_locale is not None:
+        settings["commit_locale"] = args.commit_locale
+    for flag, option, value in (
+        (args.full, "incremental", False),
+        (args.overwrite_files, "skip_existing_files", False),
+        (args.include_test_zone, "include_test_zone", True),
+        (args.include_mail, "include_mail", True),
+        (args.no_site_news, "include_site_news", False),
+        (args.no_quizzes, "include_quizzes", False),
+        (args.no_grades, "include_grades", False),
+        (args.no_teaching, "include_teaching", False),
+        (args.no_git, "git_commit", False),
+    ):
+        if flag:
+            settings[option] = value
     options = ArchiveOptions(
-        output_dir=Path(args.output),
-        max_workers=args.workers,
-        incremental=not args.full,
-        include_test_zone=args.include_test_zone,
-        include_site_news=not args.no_site_news,
-        include_quizzes=not args.no_quizzes,
-        include_grades=not args.no_grades,
-        include_mail=args.include_mail,
-        include_teaching=not args.no_teaching,
-        git_commit=not args.no_git,
-        skip_existing_files=not args.overwrite_files,
-        course_ids=args.course_id or None,
-        commit_locale=args.commit_locale,
+        **settings,
+        course_ids=include_ids,
+        exclude_course_ids=exclude_ids,
         progress_callback=None if args.quiet else lambda msg: print(msg, file=sys.stderr),
     )
     with _resolve_client(args) as client:
@@ -295,8 +320,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_archive = sub.add_parser("archive", help="Archive enrolled courses into a Git repository")
     _add_auth_args(p_archive)
-    p_archive.add_argument("-o", "--output", default="./archive", help="Archive output directory")
-    p_archive.add_argument("--workers", type=int, default=4, help="Max concurrent downloads (default: 4)")
+    p_archive.add_argument("-o", "--output", help="Archive output directory")
+    p_archive.add_argument("--workers", type=int, help="Max concurrent downloads (default: 4)")
+    p_archive.add_argument("--config", type=Path, help="Load archive options from a TOML file")
+    p_archive.add_argument("--exclude-course-id", type=int, action="append", help="Exclude course ID(s)")
     p_archive.add_argument("--course-id", type=int, action="append", help="Archive only specific course ID(s)")
     p_archive.add_argument("--full", action="store_true", help="Ignore incremental updates_since state")
     p_archive.add_argument("--overwrite-files", action="store_true", help="Re-download existing files")
@@ -307,7 +334,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_archive.add_argument("--no-grades", action="store_true", help="Skip gradebooks")
     p_archive.add_argument("--no-teaching", action="store_true", help="Skip teacher/TA roster & bundles")
     p_archive.add_argument("--no-git", action="store_true", help="Disable Git commits")
-    p_archive.add_argument("--commit-locale", choices=("zh", "en"), default="zh", help="Commit type label language")
+    p_archive.add_argument("--commit-locale", choices=("zh", "en"), help="Commit type label language")
     p_archive.add_argument("--quiet", action="store_true", help="Suppress progress output")
     p_archive.add_argument("--json", action="store_true", help="Print JSON summary report")
     p_archive.set_defaults(func=_cmd_archive)

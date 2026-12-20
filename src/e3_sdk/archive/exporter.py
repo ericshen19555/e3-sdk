@@ -27,9 +27,11 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
-from e3_sdk.archive.downloader import ConcurrentDownloader, DownloadTask
-from e3_sdk.archive.git_sync import GitArchive, PendingCommit, localize_change_type
-from e3_sdk.archive.html_md import extract_pluginfile_urls, html_to_markdown
+from .downloader import ConcurrentDownloader, DownloadTask
+from .git_sync import GitArchive, PendingCommit, localize_change_type
+from .html_md import extract_pluginfile_urls, html_to_markdown
+from .paths import build_archive_path
+from .policy import select_courses
 from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import E3Error
 from e3_sdk.core.files import deduplicate_filename, sanitize_filename
@@ -86,6 +88,7 @@ class ArchiveOptions:
     commit_locale: Literal["zh", "en"] = "zh"
     progress_callback: Callable[[str], None] | None = None
     event_callback: Callable[[dict[str, Any]], None] | None = None
+    exclude_course_ids: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -766,6 +769,8 @@ class CourseArchiver:
     def run(self) -> ArchiveReport:
         """Execute a full or incremental archive run across enrolled courses."""
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        gitignore = self.output_dir / ".gitignore"
+        had_gitignore = gitignore.exists()
         if self.options.git_commit:
             self.git.init_if_needed()
 
@@ -773,6 +778,8 @@ class CourseArchiver:
         state = self._load_state()
         now_ts = int(time.time())
         commits: list[PendingCommit] = []
+        if self.options.git_commit and not had_gitignore and gitignore.exists():
+            commits.append(PendingCommit("archive", "sync", "initialize ignore rules", (".gitignore",)))
 
         self._emit("Fetching enrolled courses...")
         raw_courses = get_enrolled_courses(
@@ -780,9 +787,7 @@ class CourseArchiver:
             include_test_zone=self.options.include_test_zone,
             strip_images=True,
         )
-        if self.options.course_ids:
-            allowed = {int(cid) for cid in self.options.course_ids}
-            raw_courses = [c for c in raw_courses if int(c.get("id", 0)) in allowed]
+        raw_courses = select_courses(raw_courses, self.options.course_ids, self.options.exclude_course_ids)
 
         self._emit_event({"type": "courses_listed", "total": len(raw_courses)})
         if self.options.include_site_news:
@@ -792,6 +797,7 @@ class CourseArchiver:
 
         for index, raw_course in enumerate(raw_courses):
             parsed = parse_course(raw_course)
+            archive_path = build_archive_path(parsed)
             cid_key = str(parsed.id)
             course_state = state["courses"].get(cid_key, {})
             last_sync = int(course_state.get("last_sync", 0) or 0)
@@ -803,20 +809,20 @@ class CourseArchiver:
                         report.courses_skipped_unchanged += 1
                         self._emit(f"[skip] {parsed.display_title} (no updates since {last_sync})")
                         self._emit_event({"type": "course_skip", "course": parsed.display_title,
-                                          "archive_path": parsed.archive_path, "index": index,
+                                          "archive_path": archive_path, "index": index,
                                           "total": len(raw_courses)})
                         continue
                 except E3Error:
                     # Fall back to full refresh when updates_since is unavailable.
                     pass
 
-            self._emit(f"[sync] {parsed.display_title} ({parsed.archive_path})")
+            self._emit(f"[sync] {parsed.display_title} ({archive_path})")
             self._emit_event({"type": "course_start", "course": parsed.display_title,
-                              "archive_path": parsed.archive_path, "index": index,
+                              "archive_path": archive_path, "index": index,
                               "total": len(raw_courses)})
             warning_count = len(report.warnings)
             failed_count = report.files_failed
-            course_dir = self.output_dir / parsed.archive_path
+            course_dir = self.output_dir / archive_path
             course_dir.mkdir(parents=True, exist_ok=True)
 
             roles: list[str] = []
@@ -827,7 +833,8 @@ class CourseArchiver:
             is_staff = is_teacher_role(roles)
 
             meta_path = course_dir / "course.json"
-            _write_json_if_changed(
+            metadata_paths: list[str] = []
+            if _write_json_if_changed(
                 meta_path,
                 {
                     "id": parsed.id,
@@ -841,12 +848,15 @@ class CourseArchiver:
                     "is_ict": parsed.is_ict,
                     "roles": roles,
                 },
-            )
+            ):
+                metadata_paths.append(self._rel(meta_path))
 
             if is_staff and self.options.include_teaching:
                 try:
                     roster = get_enrolled_roster(self.client, parsed.id)
-                    _write_json_if_changed(course_dir / "roster.json", roster)
+                    roster_path = course_dir / "roster.json"
+                    if _write_json_if_changed(roster_path, roster):
+                        metadata_paths.append(self._rel(roster_path))
                 except E3Error as exc:
                     report.warnings.append(f"Roster skipped for course {parsed.id}: {exc}")
 
@@ -885,9 +895,16 @@ class CourseArchiver:
                     report.warnings.append(f"Grades skipped for course {parsed.id}: {exc}")
 
             incomplete = len(report.warnings) > warning_count or report.files_failed > failed_count
+            if metadata_paths:
+                commits.append(PendingCommit(
+                    self._course_label(parsed),
+                    localize_change_type("course", self.options.commit_locale),
+                    "update course metadata",
+                    tuple(metadata_paths),
+                ))
             state["courses"][cid_key] = {
                 "last_sync": last_sync if incomplete else now_ts,
-                "archive_path": parsed.archive_path,
+                "archive_path": archive_path,
                 "needs_retry": incomplete,
             }
             report.courses_processed += 1
@@ -899,12 +916,5 @@ class CourseArchiver:
         if self.options.git_commit:
             self._emit_event({"type": "git_start", "count": len(commits)})
             report.commits.extend(self.git.commit_all_grouped(commits))
-            leftover = self.git.commit_remaining(
-                course="archive",
-                change_type=localize_change_type("course", self.options.commit_locale),
-                message="update archive metadata and sync state",
-            )
-            if leftover:
-                report.commits.append(leftover)
 
         return report

@@ -5,7 +5,7 @@ High-level, strictly read-only course archiver that orchestrates `e3_sdk.core`, 
 ## Public API
 
 - `STATE_FILENAME = ".e3-archive-state.json"`: state filename for archives without Git. Git archives store state in the repository's Git directory as `e3-archive-state.json`. Legacy state is migrated on load.
-- `ArchiveOptions`: configures `output_dir`, `max_workers` (default `4`), `incremental`, `include_test_zone`, `include_site_news`, `include_quizzes`, `include_grades`, `include_mail`, `include_teaching`, `git_commit`, `skip_existing_files`, `course_ids`, `commit_locale` (`"zh"` or `"en"`), `progress_callback`, and `event_callback`.
+- `ArchiveOptions`: configures `output_dir`, `max_workers` (default `4`), `incremental`, `include_test_zone`, `include_site_news`, `include_quizzes`, `include_grades`, `include_mail`, `include_teaching`, `git_commit`, `skip_existing_files`, `course_ids`, `exclude_course_ids`, `commit_locale` (`"zh"` or `"en"`), `progress_callback`, and `event_callback`.
 - `ArchiveReport`: counts processed/unchanged courses, downloaded/skipped/failed files, skipped `mod_supervideo` entries, created Git commit SHAs, and non-fatal warnings.
 - `CourseArchiver(client, options).run() -> ArchiveReport`: executes the archive sync and returns the report.
 
@@ -46,3 +46,7 @@ High-level, strictly read-only course archiver that orchestrates `e3_sdk.core`, 
 ## Progress events
 
 The optional `event_callback` receives dictionaries with a `type` of `courses_listed`, `course_start`, `course_skip`, `course_stage`, `course_done`, `git_start`, or `download`. Download events also contain the downloader phase and may be delivered from worker threads. The existing string progress callback remains available.
+
+Course selection occurs before per-course synchronization. `course_ids=None` selects all enrolled courses, and an empty list selects none. Exclusions always take precedence. Existing archives are preserved when a course is excluded.
+
+The runner commits only files it generated or updated. Unrelated working-tree files and staged changes are left alone.

@@ -189,13 +189,14 @@ def get_forum_discussions(
     return discussions
 
 
-def _get_discussions_for_archive(
+def _get_all_forum_discussions(
     client: MoodleClient,
     forum_id: int,
     *,
     perpage: int,
     filter_expired: bool,
 ) -> list[dict[str, Any]]:
+    """Fetch every forum page, deduplicating discussions across pages."""
     if perpage < 1:
         raise ValueError("perpage must be >= 1")
     page = 0
@@ -320,7 +321,7 @@ def get_course_announcements(
         ftype = str(forum.get("type") or "")
         cmid = int(forum.get("cmid") or 0)
         if all_pages:
-            discs = _get_discussions_for_archive(client, fid, perpage=perpage, filter_expired=filter_expired)
+            discs = _get_all_forum_discussions(client, fid, perpage=perpage, filter_expired=filter_expired)
         else:
             discs = get_forum_discussions(client, fid, perpage=perpage, filter_expired=filter_expired)
         for d in discs:
@@ -364,7 +365,7 @@ def get_site_news(
 ) -> list[dict[str, Any]]:
     """Fetch site-wide announcements (default ``forum_id=1`` on NYCU E3)."""
     if all_pages:
-        discussions = _get_discussions_for_archive(client, forum_id, perpage=perpage, filter_expired=filter_expired)
+        discussions = _get_all_forum_discussions(client, forum_id, perpage=perpage, filter_expired=filter_expired)
     else:
         discussions = get_forum_discussions(client, forum_id, perpage=perpage, filter_expired=filter_expired)
     if include_posts and discussions:
