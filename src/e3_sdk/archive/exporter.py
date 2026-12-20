@@ -172,10 +172,20 @@ class CourseArchiver:
         self._emit_event({"type": "download", **payload})
 
     def _state_path(self) -> Path:
-        return self.output_dir / STATE_FILENAME
+        return self.git.local_path("e3-archive-state.json") or self.output_dir / STATE_FILENAME
 
     def _load_state(self) -> dict[str, Any]:
         path = self._state_path()
+        legacy = self.output_dir / STATE_FILENAME
+        if not path.exists() and path != legacy and legacy.exists():
+            try:
+                data = json.loads(legacy.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("courses"), dict):
+                    self._save_state(data)
+                    legacy.unlink()
+                    return data
+            except (OSError, json.JSONDecodeError):
+                pass
         if not path.exists():
             return {"courses": {}, "last_run": 0}
         try:

@@ -4,7 +4,7 @@ High-level, strictly read-only course archiver that orchestrates `e3_sdk.core`, 
 
 ## Public API
 
-- `STATE_FILENAME = ".e3-archive-state.json"`: per-course `last_sync` state (never stores credentials or tokens).
+- `STATE_FILENAME = ".e3-archive-state.json"`: state filename for archives without Git. Git archives store state in the repository's Git directory as `e3-archive-state.json`. Legacy state is migrated on load.
 - `ArchiveOptions`: configures `output_dir`, `max_workers` (default `4`), `incremental`, `include_test_zone`, `include_site_news`, `include_quizzes`, `include_grades`, `include_mail`, `include_teaching`, `git_commit`, `skip_existing_files`, `course_ids`, `commit_locale` (`"zh"` or `"en"`), `progress_callback`, and `event_callback`.
 - `ArchiveReport`: counts processed/unchanged courses, downloaded/skipped/failed files, skipped `mod_supervideo` entries, created Git commit SHAs, and non-fatal warnings.
 - `CourseArchiver(client, options).run() -> ArchiveReport`: executes the archive sync and returns the report.
@@ -13,7 +13,7 @@ High-level, strictly read-only course archiver that orchestrates `e3_sdk.core`, 
 
 ```text
 <output_dir>/
-  .e3-archive-state.json
+  .git/e3-archive-state.json               # local synchronization state
   site_news/<discussion_id>_<subject>.md
   mail/inbox.json                          # index only; never opens messages
   <term>/<code_title>/
@@ -41,6 +41,7 @@ High-level, strictly read-only course archiver that orchestrates `e3_sdk.core`, 
 - Explicitly skips `mod_supervideo` and records skipped items in `materials/supervideos_skipped.md`.
 - Archives only the mail inbox **index** when `include_mail=True`, never calling `get_mail_message` automatically so unread state is preserved.
 - Groups Git commits by course and change type using `[course](type): msg`.
+- Synchronization watermarks and run timestamps remain local to Git archives and do not produce commits.
 
 ## Progress events
 

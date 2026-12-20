@@ -105,6 +105,13 @@ class GitArchive:
             self._run("init")
         return True
 
+    def local_path(self, name: str) -> Path | None:
+        """Resolve a path inside this repository's Git directory, if initialized."""
+        if not (self.repo_dir / ".git").exists():
+            return None
+        result = self._run("rev-parse", "--git-path", name)
+        return (self.repo_dir / result.stdout.strip()).resolve()
+
     def changed_paths(self) -> list[str]:
         """Return repository-relative paths with staged, unstaged, or untracked changes."""
         proc = subprocess.run(
