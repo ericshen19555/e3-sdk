@@ -49,3 +49,13 @@ def load_archive_config(path: Path | str) -> dict[str, Any]:
         output = Path(result["output_dir"]).expanduser()
         result["output_dir"] = output if output.is_absolute() else path.parent / output
     return result
+
+
+def load_local_exclusions(path: Path | None) -> list[int]:
+    """Load mandatory exclusions from an existing repository-local policy."""
+    if path is None or not path.exists():
+        return []
+    settings = load_archive_config(path)
+    if set(settings) != {"exclude_course_ids"}:
+        raise ValueError("Local archive policy must contain only exclude_course_ids")
+    return settings["exclude_course_ids"]

@@ -192,3 +192,47 @@ def test_course_metadata_is_committed_without_unrelated_files(tmp_path, monkeypa
     assert second.commits == []
     staged = subprocess.check_output(["git", "diff", "--cached", "--name-only"], cwd=tmp_path, text=True)
     assert staged.splitlines() == ["manual.md"]
+
+
+def test_repository_exclusions_cannot_be_overridden_by_allowlist(tmp_path, monkeypatch):
+    import json
+
+    from e3_sdk.archive.git_sync import GitArchive
+
+    repo = GitArchive(tmp_path)
+    repo.init_if_needed()
+    (tmp_path / ".git" / "e3-archive-policy.toml").write_text(
+        "[archive]\nexclude_course_ids = [1, 2]\n"
+    )
+    state_path = tmp_path / ".git" / "e3-archive-state.json"
+    state_path.write_text(json.dumps({"courses": {"1": {"last_sync": 10}, "3": {"last_sync": 20}}}))
+    monkeypatch.setattr(exporter, "get_enrolled_courses", lambda *a, **kw: [
+        {"id": 1, "shortname": "one", "fullname": "One"},
+        {"id": 2, "shortname": "two", "fullname": "Two"},
+    ])
+    events = []
+    result = CourseArchiver(object(), ArchiveOptions(
+        tmp_path, course_ids=[1, 2], include_site_news=False, git_commit=False,
+        event_callback=events.append,
+    )).run()
+    assert result.courses_processed == 0
+    assert not any(event["type"] == "course_start" for event in events)
+    assert json.loads(state_path.read_text())["courses"] == {"3": {"last_sync": 20}}
+
+
+def test_invalid_repository_policy_stops_before_fetching_courses(tmp_path, monkeypatch):
+    from e3_sdk.archive.git_sync import GitArchive
+
+    GitArchive(tmp_path).init_if_needed()
+    (tmp_path / ".git" / "e3-archive-policy.toml").write_text(
+        "[archive]\nexclude_course_ids = [false]\n"
+    )
+
+    def unexpected_fetch(*args, **kwargs):
+        pytest.fail("Course listing must not start with an invalid local policy")
+
+    monkeypatch.setattr(exporter, "get_enrolled_courses", unexpected_fetch)
+    with pytest.raises(ValueError):
+        CourseArchiver(object(), ArchiveOptions(
+            tmp_path, include_site_news=False, git_commit=False,
+        )).run()

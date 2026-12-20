@@ -125,3 +125,12 @@ Check upstream EM3 whitelist changes manually anytime:
 ```sh
 python3 scripts/sync_upstream.py --check --diff
 ```
+
+For a Git archive, a persistent local policy can be placed at `.git/e3-archive-policy.toml`:
+
+```toml
+[archive]
+exclude_course_ids = [27532, 7528]
+```
+
+These exclusions apply to every archive run for that repository, including SDK calls. They are stored locally and do not transfer when cloning the repository.

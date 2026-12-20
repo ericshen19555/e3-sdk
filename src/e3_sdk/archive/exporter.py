@@ -28,6 +28,7 @@ from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
 from .downloader import ConcurrentDownloader, DownloadTask
+from .config import load_local_exclusions
 from .git_sync import GitArchive, PendingCommit, localize_change_type
 from .html_md import extract_pluginfile_urls, html_to_markdown
 from .paths import build_archive_path
@@ -774,8 +775,11 @@ class CourseArchiver:
         if self.options.git_commit:
             self.git.init_if_needed()
 
+        local_exclusions = load_local_exclusions(self.git.local_path("e3-archive-policy.toml"))
         report = ArchiveReport(output_dir=self.output_dir)
         state = self._load_state()
+        for course_id in local_exclusions:
+            state["courses"].pop(str(course_id), None)
         now_ts = int(time.time())
         commits: list[PendingCommit] = []
         if self.options.git_commit and not had_gitignore and gitignore.exists():
@@ -787,7 +791,9 @@ class CourseArchiver:
             include_test_zone=self.options.include_test_zone,
             strip_images=True,
         )
-        raw_courses = select_courses(raw_courses, self.options.course_ids, self.options.exclude_course_ids)
+        raw_courses = select_courses(
+            raw_courses, self.options.course_ids, [*self.options.exclude_course_ids, *local_exclusions]
+        )
 
         self._emit_event({"type": "courses_listed", "total": len(raw_courses)})
         if self.options.include_site_news:
