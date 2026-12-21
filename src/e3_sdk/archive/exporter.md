@@ -33,6 +33,7 @@ High-level, strictly read-only course archiver that orchestrates `e3_sdk.core`, 
 - Material descriptions and intro files are saved alongside folders, resources, pages, and labels when provided by Moodle.
 - Material downloads use Moodle modification timestamps when available to refresh changed files, including files whose sizes remain unchanged.
 - Course and site announcements are paginated and include expired discussions for historical archives.
+- Course discussion headings show cleaned author names and use `Unknown` when no name is available.
 - Site announcement attachments and embedded files are downloaded and linked locally.
 - Moodle page bodies are saved as `content.md` with local embedded assets and content files.
 - Teacher archives include submission files, online text, and feedback under each assignment's `teaching/submissions` directory when available.

@@ -37,6 +37,7 @@ from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import E3Error
 from e3_sdk.core.files import deduplicate_filename, sanitize_filename
 from e3_sdk.domains.announcements import (
+    clean_author,
     flatten_thread,
     get_course_announcements,
     get_site_news,
@@ -436,7 +437,12 @@ class CourseArchiver:
                 for post in posts:
                     depth = int(post.get("depth", 0) or 0)
                     heading = "#" * min(6, 2 + depth)
-                    author = post.get("author") or post.get("userfullname") or "Unknown"
+                    raw_author = post.get("author")
+                    if isinstance(raw_author, dict):
+                        raw_author = raw_author.get("fullname")
+                    name = post.get("author_clean") or raw_author or post.get("userfullname")
+                    author = clean_author(name) if isinstance(name, str) else ""
+                    author = author or "Unknown"
                     created = _format_ts(post.get("created") or post.get("timecreated"))
                     lines.extend([f"{heading} {author} ({created})", ""])
                     msg_html = str(post.get("message") or "")
