@@ -37,8 +37,11 @@ uv sync --extra cookies      # 選用：安裝 browser-cookie3 讀取瀏覽器 c
 # 列出內建支援的學校站台
 uv run e3 sites
 
-# 帳密登入取得 Token
+# 互動式帳密登入，儲存 Token 供後續指令使用
 uv run e3 login --site nycu --username YOUR_ID
+
+# 輸出 Token 給 Shell pipeline，不儲存本機憑證
+uv run e3 login --site nycu --username YOUR_ID --print-token
 
 # SSO 登入流程（例如中正 eCourse2）
 uv run e3 sso --site ccu

@@ -37,8 +37,11 @@ Runtime dependencies are intentionally minimal: `requests` and `beautifulsoup4`.
 # List built-in university sites
 uv run e3 sites
 
-# Password login (prints token or writes nothing if piped)
+# Interactive login (saves token for later commands)
 uv run e3 login --site nycu --username YOUR_ID
+
+# Print a token for a shell pipeline without saving local credentials
+uv run e3 login --site nycu --username YOUR_ID --print-token
 
 # SSO login flow (e.g., CCU eCourse2)
 uv run e3 sso --site ccu

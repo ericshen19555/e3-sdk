@@ -6,8 +6,10 @@ Headless `argparse`-based CLI entrypoint installed as the `e3` command with opti
 
 - `e3 completion <bash|zsh|fish>`: prints a shell completion registration script.
 - `e3 sites`: lists built-in Taiwan university Moodle presets (`sso-only` and mail plugin flags).
-- `e3 login`: exchanges username/password via `/login/token.php` and prints the token (or JSON with user info). Pass `--save` to persist `E3_SITE`/`E3_URL` and `E3_TOKEN` (never `E3_PASSWORD`).
-- `e3 sso`: prints the SSO launch URL, verifies the returned callback URL (paste or `--listen`), and prints the token. Pass `--save` to persist `E3_SITE`/`E3_URL` and `E3_TOKEN`.
+- `e3 login`: exchanges username/password via `/login/token.php` and saves the token and site by default. Use `--no-save` for a one-off login or `--print-token` to print only the token for a shell pipeline.
+- `e3 sso`: completes the SSO callback flow and saves the token and site by default. Use `--no-save` or `--print-token` for one-off and shell use.
+- `e3 auth status`: shows the selected site, env-file path, and whether a token/password is saved without revealing credential values.
+- `e3 auth logout`: clears the saved token, username, and password while preserving site settings and unrelated env-file entries.
 - `e3 courses`: lists enrolled courses with parsed semester/code archive paths (`ICT.0112-NN` excluded unless `--include-test-zone`).
 - `e3 archive`: runs `CourseArchiver` with bounded concurrency (`--workers 4`), incremental `updates_since` state (`--full` to bypass), and batched `[course](type): msg` Git commits (`--no-git` to disable).
 - `e3 ws <wsfunction> [key=value ...]`: direct read-only Web Service caller (replaces `scripts/e3-ws.py` with `assert_read_only` protection).
@@ -41,7 +43,21 @@ Add the matching command to your shell startup file to enable it in future sessi
 
 All site/auth subcommands accept `--env-file <PATH>` and `--no-env-file`. Precedence is `CLI flags > os.environ > env file > default (nycu)`.
 
-When no explicit `--token` / `os.environ["E3_TOKEN"]` is set, the env file is enabled, the site is not `sso_only`, and both username and password are available, `e3` automatically calls `MoodleClient.login()` on a missing token or `AuthError`, atomically writes the refreshed `E3_TOKEN` back with mode `0600`, and retries once. See `_cli_env.md` for details.
+`e3 login` and `e3 sso` save `E3_TOKEN` and site selection by default. `--print-token` disables all persistence and writes only the token to stdout; `--no-save` authenticates without persisting. Use `e3 auth status` to inspect saved state and `e3 auth logout` to clear token, username, and password.
+
+When no explicit `--token` / `os.environ["E3_TOKEN"]` is set, the env file is enabled, the site is not `sso_only`, and both username and password are available, `e3` automatically calls `MoodleClient.login()` on a missing token or `AuthError`, atomically writes the refreshed `E3_TOKEN` back with mode `0600`, and retries once. A password typed interactively may be saved only after the user opts in; it is stored as plaintext. See `_cli_env.md` for details.
+
+Examples:
+
+```sh
+# Interactive login; save token for later commands
+e3 login --site nycu --username YOUR_ID
+e3 courses
+
+# Script-friendly token output with no local persistence
+token=$(e3 login --site nycu --username YOUR_ID --print-token)
+E3_TOKEN="$token" e3 courses --no-env-file
+```
 
 ## Safety
 

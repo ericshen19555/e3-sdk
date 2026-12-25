@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from e3_sdk import _cli_env
 from e3_sdk._cli_env import resolve_config, run_with_client, save_login_token
 from e3_sdk._cli_ui import (
     render_archive_summary,
@@ -59,9 +60,7 @@ def _cmd_sites(_args: argparse.Namespace) -> int:
 
 
 def _cmd_login(args: argparse.Namespace) -> int:
-    if args.save and args.no_env_file:
-        raise E3Error("Cannot use --save together with --no-env-file.")
-    config = resolve_config(args, require_explicit_exists=not args.save)
+    config = resolve_config(args, require_explicit_exists=False)
     base_url = config.base_url
     username = config.username
     if not username:
@@ -72,6 +71,7 @@ def _cmd_login(args: argparse.Namespace) -> int:
             )
         username = input(f"Username ({base_url}): ").strip()
     password = config.password if not args.prompt_password else None
+    password_entered_interactively = False
     if not password:
         if not sys.stdin.isatty():
             raise E3Error(
@@ -79,51 +79,107 @@ def _cmd_login(args: argparse.Namespace) -> int:
                 "Configure ~/.config/e3-sdk/env or set E3_PASSWORD."
             )
         password = getpass.getpass(f"Password for {username}: ")
+        password_entered_interactively = True
     with MoodleClient.login(base_url, username, password, service=args.service) as client:
         assert client.token is not None
-        if args.save:
+        if args.print_token:
+            if args.json:
+                raise E3Error("--print-token cannot be combined with --json.")
+            print(client.token)
+        elif not args.no_save:
             saved_path = save_login_token(args, config, client.token)
-            print(f"note: saved E3_TOKEN to {saved_path}", file=sys.stderr)
-        if args.json:
+            if args.json:
+                info = client.get_site_info()
+                _print_json(
+                    {
+                        "base_url": client.base_url,
+                        "userid": info.get("userid"),
+                        "fullname": info.get("fullname"),
+                        "saved_to": str(saved_path),
+                    }
+                )
+            else:
+                print(f"Login successful for {config.site_id or base_url}. Saved token to {saved_path}.")
+            if password_entered_interactively:
+                _cli_env.offer_password_save(
+                    config,
+                    username,
+                    password,
+                    interactive=True,
+                )
+        elif args.json:
             info = client.get_site_info()
             _print_json(
                 {
                     "base_url": client.base_url,
-                    "token": client.token,
                     "userid": info.get("userid"),
                     "fullname": info.get("fullname"),
                 }
             )
         else:
-            print(client.token)
+            print(f"Login successful for {config.site_id or base_url}. Token was not saved.")
     return 0
 
 
 def _cmd_sso(args: argparse.Namespace) -> int:
-    if args.save and args.no_env_file:
-        raise E3Error("Cannot use --save together with --no-env-file.")
-    config = resolve_config(args, require_explicit_exists=not args.save)
+    config = resolve_config(args, require_explicit_exists=False)
     base_url = config.base_url
     passport = generate_passport()
     launch_url = build_sso_launch_url(base_url, passport, service=args.service)
-    print("Open this URL in your browser to sign in via SSO:")
-    print(f"  {launch_url}")
+    output = sys.stderr if args.print_token else sys.stdout
+    print("Open this URL in your browser to sign in via SSO:", file=output)
+    print(f"  {launch_url}", file=output)
 
     if args.listen:
         with SsoCallbackServer(port=args.port) as server:
-            print(f"Listening locally on port {server.port} (timeout {args.timeout:.0f}s)...")
+            print(
+                f"Listening locally on port {server.port} (timeout {args.timeout:.0f}s)...",
+                file=output,
+            )
             callback_url = server.wait(timeout=args.timeout)
     else:
-        callback_url = input("Paste the redirect callback URL (moodlemobile://token=...): ").strip()
+        prompt = "Paste the redirect callback URL (moodlemobile://token=...): "
+        if args.print_token:
+            print(prompt, file=sys.stderr)
+        callback_url = input(prompt if not args.print_token else "").strip()
 
     creds = parse_sso_callback(callback_url, base_url, passport)
-    if args.save:
-        saved_path = save_login_token(args, config, creds["token"])
-        print(f"note: saved E3_TOKEN to {saved_path}", file=sys.stderr)
-    if args.json:
-        _print_json({"base_url": base_url, **creds})
-    else:
+    if args.print_token:
+        if args.json:
+            raise E3Error("--print-token cannot be combined with --json.")
         print(creds["token"])
+    elif not args.no_save:
+        saved_path = save_login_token(args, config, creds["token"])
+        if args.json:
+            _print_json({"base_url": base_url, "saved_to": str(saved_path)})
+        else:
+            print(f"Login successful for {config.site_id or base_url}. Saved token to {saved_path}.")
+    elif args.json:
+        _print_json({"base_url": base_url, "saved": False})
+    else:
+        print(f"Login successful for {config.site_id or base_url}. Token was not saved.")
+    return 0
+
+
+def _cmd_auth_status(args: argparse.Namespace) -> int:
+    config = resolve_config(args)
+    if not config.env_enabled:
+        print(f"Site: {config.site_id or config.base_url}\nLocal credential storage: disabled")
+        return 0
+    print(f"Site: {config.site_id or config.base_url}")
+    print(f"Config file: {config.env_path}")
+    print(f"Token: {'saved' if config.saved_token else 'not saved'}")
+    print(f"Password: {'saved' if config.saved_password else 'not saved'}")
+    return 0
+
+
+def _cmd_auth_logout(args: argparse.Namespace) -> int:
+    env_path, env_enabled = _cli_env.resolve_env_path(args, require_explicit_exists=False)
+    if not env_enabled or env_path is None:
+        print("Local credential storage is disabled; no saved credentials were changed.")
+        return 0
+    _cli_env.clear_saved_credentials(env_path)
+    print(f"Logged out. Cleared token, username, and password from {env_path}.")
     return 0
 
 
@@ -314,8 +370,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_login.add_argument("--username", help="Account username")
     p_login.add_argument("--service", default="moodle_mobile_app", help="Moodle WS service name")
     p_login.add_argument("--prompt-password", action="store_true", help="Ignore E3_PASSWORD and prompt")
-    p_login.add_argument("--save", action="store_true", help="Save E3_SITE/E3_URL and E3_TOKEN to env file")
-    p_login.add_argument("--json", action="store_true", help="Output JSON including site user info")
+    p_login.add_argument("--no-save", action="store_true", help="Do not persist token or site settings")
+    p_login.add_argument("--print-token", action="store_true", help="Print only the token and do not persist credentials")
+    p_login.add_argument("--json", action="store_true", help="Output JSON with site user info (without token)")
     p_login.set_defaults(func=_cmd_login)
 
     p_sso = sub.add_parser("sso", help="Authenticate via Moodle SSO launch flow")
@@ -324,9 +381,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_sso.add_argument("--listen", action="store_true", help="Wait for callback on localhost")
     p_sso.add_argument("--port", type=int, default=0, help="Local listener port (0 = ephemeral)")
     p_sso.add_argument("--timeout", type=float, default=180.0, help="Listener timeout in seconds")
-    p_sso.add_argument("--save", action="store_true", help="Save E3_SITE/E3_URL and E3_TOKEN to env file")
+    p_sso.add_argument("--no-save", action="store_true", help="Do not persist token or site settings")
+    p_sso.add_argument("--print-token", action="store_true", help="Print only the token and do not persist credentials")
     p_sso.add_argument("--json", action="store_true", help="Output JSON payload")
     p_sso.set_defaults(func=_cmd_sso)
+
+    p_auth = sub.add_parser("auth", help="Inspect or clear locally saved credentials")
+    auth_sub = p_auth.add_subparsers(dest="auth_command", required=True)
+    p_auth_status = auth_sub.add_parser("status", help="Show the active site and saved credential state")
+    _add_site_args(p_auth_status)
+    p_auth_status.set_defaults(func=_cmd_auth_status)
+    p_auth_logout = auth_sub.add_parser("logout", help="Clear the saved token, account, and password")
+    _add_site_args(p_auth_logout)
+    p_auth_logout.set_defaults(func=_cmd_auth_logout)
 
     p_courses = sub.add_parser("courses", help="List enrolled courses with parsed archive paths")
     _add_auth_args(p_courses)

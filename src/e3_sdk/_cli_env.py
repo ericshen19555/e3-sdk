@@ -45,6 +45,8 @@ class CliEnvConfig:
     site_id: str | None
     site_preset: SitePreset | None
     token: str | None
+    saved_token: bool
+    saved_password: bool
     explicit_token: bool
     username: str | None
     password: str | None
@@ -242,6 +244,8 @@ def resolve_config(
         site_id=site_id,
         site_preset=preset,
         token=token,
+        saved_token=bool(file_token),
+        saved_password=bool(file_password),
         explicit_token=explicit_token,
         username=username,
         password=password,
@@ -317,10 +321,89 @@ def update_env_file(path: Path, updates: Mapping[str, str]) -> None:
         raise
 
 
+def save_password(path: Path, password: str, username: str | None = None) -> None:
+    """Persist a password explicitly chosen by the user in plaintext."""
+    updates: dict[str, str] = {}
+    if username:
+        updates["E3_USERNAME"] = username
+    updates["E3_PASSWORD"] = password
+    update_env_file(path, updates)
+
+
+def offer_password_save(
+    config: CliEnvConfig,
+    username: str,
+    password: str,
+    *,
+    interactive: bool,
+) -> bool:
+    """Ask an interactive user before saving their password in plaintext."""
+    if not interactive or not config.env_enabled or config.env_path is None:
+        return False
+    print(
+        "warning: saving your password stores it as plaintext in the local env file. "
+        "The file is restricted to your OS user (0600), but processes running as you, "
+        "root, and exposed backups can still read it.",
+        file=sys.stderr,
+    )
+    try:
+        answer = input("Save password for automatic token refresh? [y/N] ").strip().lower()
+    except EOFError:
+        return False
+    if answer not in {"y", "yes"}:
+        return False
+    save_password(config.env_path, password, username)
+    print(f"note: saved E3_USERNAME and E3_PASSWORD to {config.env_path}", file=sys.stderr)
+    return True
+
+
+def clear_saved_credentials(path: Path) -> None:
+    """Remove saved token, username, and password while preserving other env lines."""
+    if not path.exists():
+        return
+    try:
+        existing_lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise E3Error(f"Failed to read env file {path}: {exc}") from exc
+
+    credential_keys = {"E3_TOKEN", "E3_USERNAME", "E3_PASSWORD"}
+    retained = [
+        line
+        for line in existing_lines
+        if "=" not in line or line.split("=", 1)[0].strip() not in credential_keys
+    ]
+    if len(retained) == len(existing_lines):
+        return
+
+    content = "\n".join(retained) + ("\n" if retained else "")
+    _ensure_private_parent(path.parent)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            try:
+                os.fchmod(fh.fileno(), 0o600)
+            except OSError:
+                pass
+            fh.write(content)
+            fh.flush()
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def save_login_token(args: argparse.Namespace, config: CliEnvConfig, token: str) -> Path:
     """Persist ``E3_TOKEN`` and ``E3_SITE``/``E3_URL`` (never ``E3_PASSWORD``)."""
     if not config.env_enabled or config.env_path is None:
-        raise E3Error("Cannot use --save together with --no-env-file.")
+        raise E3Error("Cannot persist credentials together with --no-env-file.")
     updates: dict[str, str] = {"E3_TOKEN": token}
     if getattr(args, "url", None) or (config.site_id is None):
         updates["E3_URL"] = config.base_url
@@ -340,7 +423,7 @@ def _is_auth_failure(exc: BaseException) -> bool:
 
 def _sso_hint_message(config: CliEnvConfig, detail: str) -> str:
     label = config.site_id or config.base_url
-    return f"{detail} Site {label!r} is SSO-only; run 'e3 sso --save' to refresh your token."
+    return f"{detail} Site {label!r} is SSO-only; run 'e3 sso' to refresh your token."
 
 
 def _login_and_persist(config: CliEnvConfig, *, reason: str) -> MoodleClient:
@@ -349,6 +432,16 @@ def _login_and_persist(config: CliEnvConfig, *, reason: str) -> MoodleClient:
     if config.env_path is not None and config.env_exists and client.token:
         update_env_file(config.env_path, {"E3_TOKEN": client.token})
         print(f"note: {reason}; refreshed E3_TOKEN in {config.env_path}", file=sys.stderr)
+    return client
+
+
+def _interactive_login(config: CliEnvConfig, username: str, password: str, *, reason: str) -> MoodleClient:
+    client = MoodleClient.login(config.base_url, username, password, read_only=True)
+    if config.env_enabled and config.env_path is not None:
+        if config.env_exists:
+            update_env_file(config.env_path, {"E3_TOKEN": client.token or ""})
+            print(f"note: {reason}; refreshed E3_TOKEN in {config.env_path}", file=sys.stderr)
+        offer_password_save(config, username, password, interactive=True)
     return client
 
 
@@ -371,6 +464,21 @@ def run_with_client(args: argparse.Namespace, fn: Callable[[MoodleClient], _T]) 
                     raw=exc.raw,
                 ) from exc
             if not config.auto_relogin_allowed:
+                if (
+                    config.env_enabled
+                    and not config.sso_only
+                    and config.username
+                    and not config.password
+                    and not config.explicit_token
+                    and sys.stdin.isatty()
+                ):
+                    password = getpass.getpass(
+                        f"Password for {config.username} ({config.base_url}): "
+                    )
+                    with _interactive_login(
+                        config, config.username, password, reason="token expired"
+                    ) as refreshed:
+                        return fn(refreshed)
                 raise
             with _login_and_persist(config, reason="token expired") as refreshed:
                 return fn(refreshed)
@@ -395,7 +503,9 @@ def run_with_client(args: argparse.Namespace, fn: Callable[[MoodleClient], _T]) 
                 "Configure ~/.config/e3-sdk/env or pass --token."
             )
         password = getpass.getpass(f"Password for {config.username} ({config.base_url}): ")
-        with MoodleClient.login(config.base_url, config.username, password, read_only=True) as client:
+        with _interactive_login(
+            config, config.username, password, reason="no cached E3_TOKEN"
+        ) as client:
             return fn(client)
 
     raise E3Error("Provide --token / E3_TOKEN or --username / E3_USERNAME (+ E3_PASSWORD).")
