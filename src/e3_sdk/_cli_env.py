@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
+from e3_sdk._cli_ui import render_message
 from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import AuthError, E3Error, MoodleError
 from e3_sdk.core.site import normalize_base_url
@@ -114,10 +115,10 @@ def _check_password_permissions(path: Path, values: Mapping[str, str]) -> None:
     except OSError:
         return
     if mode & 0o077:
-        print(
-            f"warning: {path} contains E3_PASSWORD with overly permissive mode "
+        render_message(
+            f"{path} contains E3_PASSWORD with overly permissive mode "
             f"({mode:04o}); run 'chmod 600 {path}'",
-            file=sys.stderr,
+            level="warning",
         )
 
 
@@ -340,11 +341,11 @@ def offer_password_save(
     """Ask an interactive user before saving their password in plaintext."""
     if not interactive or not config.env_enabled or config.env_path is None:
         return False
-    print(
-        "warning: saving your password stores it as plaintext in the local env file. "
+    render_message(
+        "saving your password stores it as plaintext in the local env file. "
         "The file is restricted to your OS user (0600), but processes running as you, "
         "root, and exposed backups can still read it.",
-        file=sys.stderr,
+        level="warning",
     )
     try:
         answer = input("Save password for automatic token refresh? [y/N] ").strip().lower()
@@ -353,7 +354,7 @@ def offer_password_save(
     if answer not in {"y", "yes"}:
         return False
     save_password(config.env_path, password, username)
-    print(f"note: saved E3_USERNAME and E3_PASSWORD to {config.env_path}", file=sys.stderr)
+    render_message(f"saved E3_USERNAME and E3_PASSWORD to {config.env_path}", level="note")
     return True
 
 
@@ -431,7 +432,7 @@ def _login_and_persist(config: CliEnvConfig, *, reason: str) -> MoodleClient:
     client = MoodleClient.login(config.base_url, config.username, config.password, read_only=True)
     if config.env_path is not None and config.env_exists and client.token:
         update_env_file(config.env_path, {"E3_TOKEN": client.token})
-        print(f"note: {reason}; refreshed E3_TOKEN in {config.env_path}", file=sys.stderr)
+        render_message(f"{reason}; refreshed E3_TOKEN in {config.env_path}", level="note")
     return client
 
 
@@ -440,7 +441,7 @@ def _interactive_login(config: CliEnvConfig, username: str, password: str, *, re
     if config.env_enabled and config.env_path is not None:
         if config.env_exists:
             update_env_file(config.env_path, {"E3_TOKEN": client.token or ""})
-            print(f"note: {reason}; refreshed E3_TOKEN in {config.env_path}", file=sys.stderr)
+            render_message(f"{reason}; refreshed E3_TOKEN in {config.env_path}", level="note")
         offer_password_save(config, username, password, interactive=True)
     return client
 

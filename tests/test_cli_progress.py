@@ -167,3 +167,59 @@ def test_rich_tables_and_live_progress_accept_brackets(tmp_path, monkeypatch):
     monkeypatch.setattr(exporter, "CourseArchiver", Archiver)
     client = type("Client", (), {"base_url": "https://example.com"})()
     assert _cli_ui.run_archive_with_ui(client, ArchiveOptions(tmp_path)).files_failed == 0
+
+
+def test_render_message_uses_rich_style_on_tty(monkeypatch):
+    import io
+
+    import pytest
+    from e3_sdk import _cli_ui
+
+    pytest.importorskip("rich")
+
+    class TtyBuffer(io.StringIO):
+        def isatty(self):
+            return True
+
+    stream = TtyBuffer()
+    monkeypatch.setattr(_cli_ui.sys, "stderr", stream)
+    monkeypatch.setattr(_cli_ui, "HAS_RICH", True)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    _cli_ui.render_message("check permissions", level="warning")
+    assert "check permissions" in stream.getvalue()
+    assert "\x1b[" in stream.getvalue()
+
+
+def test_render_message_keeps_plain_text_without_tty(monkeypatch):
+    from e3_sdk import _cli_ui
+
+    monkeypatch.setattr(_cli_ui.sys, "stderr", type("Stream", (), {
+        "isatty": lambda self: False,
+        "write": lambda self, value: writes.append(value),
+        "flush": lambda self: None,
+    })())
+    writes = []
+    _cli_ui.render_message("check permissions", level="warning")
+    assert "".join(writes) == "warning: check permissions\n"
+
+
+def test_render_message_honors_no_color(monkeypatch):
+    import io
+
+    import pytest
+    from e3_sdk import _cli_ui
+
+    pytest.importorskip("rich")
+
+    class TtyBuffer(io.StringIO):
+        def isatty(self):
+            return True
+
+    stream = TtyBuffer()
+    monkeypatch.setattr(_cli_ui.sys, "stderr", stream)
+    monkeypatch.setattr(_cli_ui, "HAS_RICH", True)
+    monkeypatch.setenv("NO_COLOR", "1")
+    _cli_ui.render_message("check permissions", level="warning")
+    assert "check permissions" in stream.getvalue()
+    assert "\x1b[" not in stream.getvalue()

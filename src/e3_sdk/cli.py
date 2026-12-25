@@ -31,6 +31,7 @@ from e3_sdk._cli_ui import (
     render_courses,
     render_json_pretty,
     render_mail,
+    render_message,
     render_sites,
     run_archive_with_ui,
 )
@@ -99,7 +100,10 @@ def _cmd_login(args: argparse.Namespace) -> int:
                     }
                 )
             else:
-                print(f"Login successful for {config.site_id or base_url}. Saved token to {saved_path}.")
+                render_message(
+                    f"Login successful for {config.site_id or base_url}. Saved token to {saved_path}.",
+                    level="success",
+                )
             if password_entered_interactively:
                 _cli_env.offer_password_save(
                     config,
@@ -117,7 +121,10 @@ def _cmd_login(args: argparse.Namespace) -> int:
                 }
             )
         else:
-            print(f"Login successful for {config.site_id or base_url}. Token was not saved.")
+            render_message(
+                f"Login successful for {config.site_id or base_url}. Token was not saved.",
+                level="success",
+            )
     return 0
 
 
@@ -153,11 +160,11 @@ def _cmd_sso(args: argparse.Namespace) -> int:
         if args.json:
             _print_json({"base_url": base_url, "saved_to": str(saved_path)})
         else:
-            print(f"Login successful for {config.site_id or base_url}. Saved token to {saved_path}.")
+            render_message(f"Login successful for {config.site_id or base_url}. Saved token to {saved_path}.", level="success")
     elif args.json:
         _print_json({"base_url": base_url, "saved": False})
     else:
-        print(f"Login successful for {config.site_id or base_url}. Token was not saved.")
+        render_message(f"Login successful for {config.site_id or base_url}. Token was not saved.", level="success")
     return 0
 
 
@@ -458,10 +465,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except E3Error as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        render_message(str(exc), level="error")
         return 1
     except KeyboardInterrupt:
-        print("aborted", file=sys.stderr)
+        render_message("aborted", level="warning")
         return 130
 
 

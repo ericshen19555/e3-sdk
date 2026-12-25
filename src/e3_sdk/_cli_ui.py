@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from e3_sdk.archive.exporter import ArchiveOptions, ArchiveReport
@@ -40,8 +41,42 @@ def _fmt_ts(ts: int | None) -> str:
     return datetime.fromtimestamp(int(ts), tz=_TAIPEI_TZ).strftime("%Y-%m-%d %H:%M")
 
 
+def _can_rich_stream(stream: Any) -> bool:
+    return HAS_RICH and bool(stream.isatty())
+
+
 def _can_rich_tty(*, stderr: bool = False) -> bool:
-    return HAS_RICH and bool((sys.stderr if stderr else sys.stdout).isatty())
+    return _can_rich_stream(sys.stderr if stderr else sys.stdout)
+
+
+def render_message(
+    message: str,
+    *,
+    level: Literal["success", "note", "warning", "error"] = "note",
+    file: Any | None = None,
+) -> None:
+    """Print a CLI status message, using color only on a Rich-capable TTY."""
+    stream = file if file is not None else (sys.stdout if level == "success" else sys.stderr)
+    styles = {
+        "success": "bold green",
+        "note": "cyan",
+        "warning": "bold yellow",
+        "error": "bold red",
+    }
+    prefix = f"{level}: "
+    if _can_rich_stream(stream):
+        color_system = (
+            None if "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb" else "standard"
+        )
+        Console(
+            file=stream,
+            markup=False,
+            highlight=False,
+            force_terminal=True,
+            color_system=color_system,
+        ).print(Text(prefix, style=styles[level]) + Text(message))
+    else:
+        print(prefix + message, file=stream)
 
 
 def _table(title: str, columns: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
@@ -210,4 +245,4 @@ def render_archive_summary(report: ArchiveReport) -> None:
         table.add_row("Git commits", Text(f"{len(report.commits)} " + ", ".join(report.commits[:5])))
         Console().print(Panel(table, title="Archive Summary", border_style="red" if report.files_failed else "green"))
     for warning in report.warnings:
-        print(f"warning: {warning}", file=sys.stderr)
+        render_message(warning, level="warning")
