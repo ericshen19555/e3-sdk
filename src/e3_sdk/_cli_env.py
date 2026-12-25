@@ -1,0 +1,401 @@
+# Copyright (c) 2026 e3-sdk Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""CLI-only env file loading, atomic token persistence, and AuthError relogin."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import os
+import stat
+import sys
+import tempfile
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TypeVar
+
+from e3_sdk.core.client import MoodleClient
+from e3_sdk.core.errors import AuthError, E3Error, MoodleError
+from e3_sdk.core.site import normalize_base_url
+from e3_sdk.core.sites import SitePreset, find_site_by_url, get_site_preset
+
+_T = TypeVar("_T")
+_RAW_VALUE_KEYS: frozenset[str] = frozenset({"E3_PASSWORD"})
+_RETRYABLE_ERRORCODES: frozenset[str] = frozenset({"notloggedin"})
+
+
+@dataclass(frozen=True)
+class CliEnvConfig:
+    """Resolved CLI site, credential, and env-file configuration."""
+
+    base_url: str
+    site_id: str | None
+    site_preset: SitePreset | None
+    token: str | None
+    explicit_token: bool
+    username: str | None
+    password: str | None
+    env_path: Path | None
+    env_enabled: bool
+    env_exists: bool
+    url_source: str  # "flag", "env", "file", or "default"
+
+    @property
+    def sso_only(self) -> bool:
+        return bool(self.site_preset and self.site_preset.sso_only)
+
+    @property
+    def auto_relogin_allowed(self) -> bool:
+        return (
+            not self.explicit_token
+            and self.env_enabled
+            and not self.sso_only
+            and bool(self.username)
+            and bool(self.password)
+        )
+
+
+def default_env_path() -> Path:
+    """Return the default CLI env file path (``~/.config/e3-sdk/env``)."""
+    return Path.home() / ".config" / "e3-sdk" / "env"
+
+
+def _strip_matching_quotes(value: str) -> str:
+    stripped = value.strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ("'", '"'):
+        return stripped[1:-1]
+    return stripped
+
+
+def parse_env_text(text: str) -> dict[str, str]:
+    """Parse ``KEY=VALUE`` lines without shell expansion.
+
+    ``E3_PASSWORD`` is preserved verbatim (quotes, ``$``, ``&``, and whitespace
+    are not stripped). Other keys strip outer whitespace and one matching pair
+    of quotes.
+    """
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        if "=" not in raw_line:
+            continue
+        key, raw_value = raw_line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        if key in _RAW_VALUE_KEYS:
+            values[key] = raw_value
+        else:
+            values[key] = _strip_matching_quotes(raw_value)
+    return values
+
+
+def _check_password_permissions(path: Path, values: Mapping[str, str]) -> None:
+    if not values.get("E3_PASSWORD"):
+        return
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return
+    if mode & 0o077:
+        print(
+            f"warning: {path} contains E3_PASSWORD with overly permissive mode "
+            f"({mode:04o}); run 'chmod 600 {path}'",
+            file=sys.stderr,
+        )
+
+
+def load_env_file(path: Path) -> dict[str, str]:
+    """Read and parse an env file, warning if ``E3_PASSWORD`` is group/world accessible."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise E3Error(f"Failed to read env file {path}: {exc}") from exc
+    values = parse_env_text(text)
+    _check_password_permissions(path, values)
+    return values
+
+
+def resolve_env_path(
+    args: argparse.Namespace,
+    *,
+    require_explicit_exists: bool = True,
+) -> tuple[Path | None, bool]:
+    """Return ``(env_path, env_enabled)`` for the given parsed CLI arguments."""
+    if getattr(args, "no_env_file", False):
+        return None, False
+
+    flag_path = getattr(args, "env_file", None)
+    if flag_path is not None:
+        path = Path(str(flag_path)).expanduser()
+        if require_explicit_exists and not path.exists():
+            raise E3Error(f"Env file not found: {path}")
+        return path, True
+
+    env_override = os.environ.get("E3_ENV_FILE")
+    if env_override:
+        path = Path(env_override).expanduser()
+        if require_explicit_exists and not path.exists():
+            raise E3Error(f"Env file not found: {path}")
+        return path, True
+
+    return default_env_path(), True
+
+
+def resolve_config(
+    args: argparse.Namespace,
+    *,
+    require_explicit_exists: bool = True,
+) -> CliEnvConfig:
+    """Resolve effective CLI configuration obeying strict precedence.
+
+    Precedence: CLI flags > process environment variables > env file > default (``nycu``).
+    """
+    env_path, env_enabled = resolve_env_path(args, require_explicit_exists=require_explicit_exists)
+    env_exists = bool(env_path is not None and env_path.exists())
+    file_values = load_env_file(env_path) if env_exists and env_path is not None else {}
+
+    flag_url = getattr(args, "url", None)
+    flag_site = getattr(args, "site", None)
+    proc_url = os.environ.get("E3_URL") or None
+    proc_site = os.environ.get("E3_SITE") or None
+    file_url = file_values.get("E3_URL") or None
+    file_site = file_values.get("E3_SITE") or None
+
+    site_id: str | None = None
+    preset: SitePreset | None = None
+    if flag_url:
+        base_url = normalize_base_url(flag_url)
+        preset = find_site_by_url(base_url)
+        site_id = preset.id if preset else None
+        url_source = "flag"
+    elif flag_site:
+        preset = get_site_preset(flag_site)
+        if preset is None:
+            raise E3Error(f"Unknown site preset {flag_site!r}. Run 'e3 sites' to list presets.")
+        base_url = normalize_base_url(preset.origin)
+        site_id = preset.id
+        url_source = "flag"
+    elif proc_url:
+        base_url = normalize_base_url(proc_url)
+        preset = find_site_by_url(base_url)
+        site_id = preset.id if preset else None
+        url_source = "env"
+    elif proc_site:
+        preset = get_site_preset(proc_site)
+        if preset is None:
+            raise E3Error(f"Unknown site preset {proc_site!r}. Run 'e3 sites' to list presets.")
+        base_url = normalize_base_url(preset.origin)
+        site_id = preset.id
+        url_source = "env"
+    elif file_url:
+        base_url = normalize_base_url(file_url)
+        preset = find_site_by_url(base_url)
+        site_id = preset.id if preset else None
+        url_source = "file"
+    elif file_site:
+        preset = get_site_preset(file_site)
+        if preset is None:
+            raise E3Error(f"Unknown site preset {file_site!r}. Run 'e3 sites' to list presets.")
+        base_url = normalize_base_url(preset.origin)
+        site_id = preset.id
+        url_source = "file"
+    else:
+        preset = get_site_preset("nycu")
+        assert preset is not None
+        base_url = normalize_base_url(preset.origin)
+        site_id = preset.id
+        url_source = "default"
+
+    flag_token = getattr(args, "token", None)
+    proc_token = os.environ.get("E3_TOKEN") or None
+    file_token = file_values.get("E3_TOKEN") or None
+
+    explicit_token = bool(flag_token or proc_token)
+    token = flag_token or proc_token or file_token or None
+
+    flag_username = getattr(args, "username", None)
+    proc_username = os.environ.get("E3_USERNAME") or None
+    file_username = file_values.get("E3_USERNAME") or None
+    username = flag_username or proc_username or file_username or None
+
+    proc_password = os.environ.get("E3_PASSWORD")
+    file_password = file_values.get("E3_PASSWORD")
+    password = proc_password if proc_password else (file_password if file_password else None)
+
+    return CliEnvConfig(
+        base_url=base_url,
+        site_id=site_id,
+        site_preset=preset,
+        token=token,
+        explicit_token=explicit_token,
+        username=username,
+        password=password,
+        env_path=env_path,
+        env_enabled=env_enabled,
+        env_exists=env_exists,
+        url_source=url_source,
+    )
+
+
+def _ensure_private_parent(parent: Path) -> None:
+    if parent.exists():
+        return
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+
+
+def update_env_file(path: Path, updates: Mapping[str, str]) -> None:
+    """Atomically update ``KEY=VALUE`` entries in ``path`` with mode ``0600``.
+
+    Preserves comments, blank lines, and ordering of untouched keys.
+    Never modifies ``path`` on failure.
+    """
+    _ensure_private_parent(path.parent)
+    existing_lines: list[str] = []
+    if path.exists():
+        try:
+            existing_lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError as exc:
+            raise E3Error(f"Failed to read env file {path}: {exc}") from exc
+
+    remaining = dict(updates)
+    new_lines: list[str] = []
+    for line in existing_lines:
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
+            new_lines.append(line)
+            continue
+        key, _ = line.split("=", 1)
+        clean_key = key.strip()
+        if clean_key in remaining:
+            new_lines.append(f"{clean_key}={remaining.pop(clean_key)}")
+        else:
+            new_lines.append(line)
+
+    for key, value in remaining.items():
+        new_lines.append(f"{key}={value}")
+
+    content = "\n".join(new_lines) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            try:
+                os.fchmod(fh.fileno(), 0o600)
+            except OSError:
+                pass
+            fh.write(content)
+            fh.flush()
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def save_login_token(args: argparse.Namespace, config: CliEnvConfig, token: str) -> Path:
+    """Persist ``E3_TOKEN`` and ``E3_SITE``/``E3_URL`` (never ``E3_PASSWORD``)."""
+    if not config.env_enabled or config.env_path is None:
+        raise E3Error("Cannot use --save together with --no-env-file.")
+    updates: dict[str, str] = {"E3_TOKEN": token}
+    if getattr(args, "url", None) or (config.site_id is None):
+        updates["E3_URL"] = config.base_url
+    elif config.site_id:
+        updates["E3_SITE"] = config.site_id
+    else:
+        updates["E3_URL"] = config.base_url
+    update_env_file(config.env_path, updates)
+    return config.env_path
+
+
+def _is_auth_failure(exc: BaseException) -> bool:
+    return isinstance(exc, AuthError) or (
+        isinstance(exc, MoodleError) and exc.errorcode in _RETRYABLE_ERRORCODES
+    )
+
+
+def _sso_hint_message(config: CliEnvConfig, detail: str) -> str:
+    label = config.site_id or config.base_url
+    return f"{detail} Site {label!r} is SSO-only; run 'e3 sso --save' to refresh your token."
+
+
+def _login_and_persist(config: CliEnvConfig, *, reason: str) -> MoodleClient:
+    assert config.username and config.password
+    client = MoodleClient.login(config.base_url, config.username, config.password, read_only=True)
+    if config.env_path is not None and config.env_exists and client.token:
+        update_env_file(config.env_path, {"E3_TOKEN": client.token})
+        print(f"note: {reason}; refreshed E3_TOKEN in {config.env_path}", file=sys.stderr)
+    return client
+
+
+def run_with_client(args: argparse.Namespace, fn: Callable[[MoodleClient], _T]) -> _T:
+    """Execute ``fn(client)`` with env-file resolution and optional AuthError relogin."""
+    config = resolve_config(args)
+
+    if config.token:
+        try:
+            with MoodleClient(config.base_url, config.token, read_only=True) as client:
+                return fn(client)
+        except MoodleError as exc:
+            if not _is_auth_failure(exc):
+                raise
+            if config.sso_only:
+                raise AuthError(
+                    _sso_hint_message(config, str(exc)),
+                    errorcode=exc.errorcode,
+                    exception=exc.exception,
+                    raw=exc.raw,
+                ) from exc
+            if not config.auto_relogin_allowed:
+                raise
+            with _login_and_persist(config, reason="token expired") as refreshed:
+                return fn(refreshed)
+
+    if config.sso_only:
+        raise E3Error(_sso_hint_message(config, "No E3_TOKEN available."))
+
+    if config.auto_relogin_allowed:
+        with _login_and_persist(config, reason="no cached E3_TOKEN") as client:
+            return fn(client)
+
+    if config.username and config.password:
+        with MoodleClient.login(
+            config.base_url, config.username, config.password, read_only=True
+        ) as client:
+            return fn(client)
+
+    if config.username:
+        if not sys.stdin.isatty():
+            raise E3Error(
+                "No E3_TOKEN or E3_PASSWORD available in non-interactive mode. "
+                "Configure ~/.config/e3-sdk/env or pass --token."
+            )
+        password = getpass.getpass(f"Password for {config.username} ({config.base_url}): ")
+        with MoodleClient.login(config.base_url, config.username, password, read_only=True) as client:
+            return fn(client)
+
+    raise E3Error("Provide --token / E3_TOKEN or --username / E3_USERNAME (+ E3_PASSWORD).")

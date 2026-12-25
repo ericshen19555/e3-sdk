@@ -1,0 +1,366 @@
+"""Tests for CLI env file loading, permissions, and AuthError automatic relogin."""
+
+from __future__ import annotations
+
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from e3_sdk import _cli_env, cli
+from e3_sdk.core.client import MoodleClient
+from e3_sdk.core.errors import AuthError, E3Error, MoodleError
+
+
+class _FakeClient:
+    def __init__(self, base_url: str, token: str | None = None, **kwargs):
+        self.base_url = base_url
+        self.token = token
+        self.kwargs = kwargs
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.closed = True
+
+    def get_site_info(self):
+        return {"userid": 1, "fullname": "Test User"}
+
+
+@pytest.fixture
+def isolated_env(monkeypatch, tmp_path):
+    """Clear E3_* variables and isolate HOME inside tmp_path."""
+    for key in list(os.environ):
+        if key.startswith("E3_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    return tmp_path
+
+
+def _write_env(path: Path, content: str, mode: int = 0o600) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    os.chmod(path, mode)
+    return path
+
+
+def test_parse_env_text_preserves_raw_password_and_strips_other_quotes():
+    text = (
+        "# comment line\n"
+        "\n"
+        "E3_SITE = 'nycu'\n"
+        'E3_USERNAME="alice"\n'
+        "E3_TOKEN = 'tok123' \n"
+        "E3_PASSWORD='p$w&d with \"quotes\" '\n"
+        "INVALID_LINE\n"
+    )
+    parsed = _cli_env.parse_env_text(text)
+    assert parsed["E3_SITE"] == "nycu"
+    assert parsed["E3_USERNAME"] == "alice"
+    assert parsed["E3_TOKEN"] == "tok123"
+    assert parsed["E3_PASSWORD"] == "'p$w&d with \"quotes\" '"
+
+
+def test_precedence_cli_over_env_over_file_over_default(isolated_env, monkeypatch):
+    env_file = _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_SITE=ncku\nE3_USERNAME=file_user\nE3_TOKEN=file_tok\nE3_PASSWORD=file_pw\n",
+    )
+    parser = cli.build_parser()
+
+    # File values win over default
+    cfg = _cli_env.resolve_config(parser.parse_args(["courses"]))
+    assert cfg.site_id == "ncku"
+    assert cfg.username == "file_user"
+    assert cfg.token == "file_tok"
+    assert cfg.env_path == env_file
+    assert not cfg.explicit_token
+
+    # Process env wins over file
+    monkeypatch.setenv("E3_SITE", "ntnu")
+    monkeypatch.setenv("E3_USERNAME", "env_user")
+    monkeypatch.setenv("E3_TOKEN", "env_tok")
+    cfg = _cli_env.resolve_config(parser.parse_args(["courses"]))
+    assert cfg.site_id == "ntnu"
+    assert cfg.username == "env_user"
+    assert cfg.token == "env_tok"
+    assert cfg.explicit_token
+
+    # CLI flags win over process env
+    cfg = _cli_env.resolve_config(
+        parser.parse_args(["courses", "--site", "nccu", "--username", "cli_user", "--token", "cli_tok"])
+    )
+    assert cfg.site_id == "nccu"
+    assert cfg.username == "cli_user"
+    assert cfg.token == "cli_tok"
+    assert cfg.explicit_token
+
+
+def test_missing_default_is_skipped_and_missing_explicit_raises(isolated_env, monkeypatch):
+    parser = cli.build_parser()
+    cfg = _cli_env.resolve_config(parser.parse_args(["courses"]))
+    assert cfg.site_id == "nycu"
+    assert not cfg.env_exists
+
+    with pytest.raises(E3Error, match="not found"):
+        _cli_env.resolve_config(parser.parse_args(["courses", "--env-file", str(isolated_env / "nope")]))
+
+    monkeypatch.setenv("E3_ENV_FILE", str(isolated_env / "nope_env"))
+    with pytest.raises(E3Error, match="not found"):
+        _cli_env.resolve_config(parser.parse_args(["courses"]))
+
+
+def test_no_env_file_ignores_config(isolated_env):
+    _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_SITE=ncku\nE3_TOKEN=file_tok\n",
+    )
+    parser = cli.build_parser()
+    cfg = _cli_env.resolve_config(parser.parse_args(["courses", "--no-env-file"]))
+    assert cfg.site_id == "nycu"
+    assert cfg.token is None
+    assert not cfg.env_enabled
+
+
+def test_permissive_password_file_warns_to_stderr(isolated_env, capsys):
+    env_file = _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_USERNAME=alice\nE3_PASSWORD=secret\n",
+        mode=0o644,
+    )
+    _cli_env.load_env_file(env_file)
+    err = capsys.readouterr().err
+    assert "chmod 600" in err
+    assert "E3_PASSWORD" in err
+
+    os.chmod(env_file, 0o600)
+    _cli_env.load_env_file(env_file)
+    assert capsys.readouterr().err == ""
+
+
+def test_update_env_file_preserves_comments_and_sets_0600(isolated_env):
+    env_file = isolated_env / ".config" / "e3-sdk" / "env"
+    _write_env(
+        env_file,
+        "# header\nE3_SITE=nycu\n\nE3_TOKEN=old\nE3_PASSWORD=p$w\n",
+        mode=0o644,
+    )
+    _cli_env.update_env_file(env_file, {"E3_TOKEN": "new_tok", "EXTRA": "1"})
+    lines = env_file.read_text(encoding="utf-8").splitlines()
+    assert lines == ["# header", "E3_SITE=nycu", "", "E3_TOKEN=new_tok", "E3_PASSWORD=p$w", "EXTRA=1"]
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+def test_run_with_client_uses_cached_token_without_login(isolated_env, monkeypatch):
+    _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_SITE=nycu\nE3_USERNAME=alice\nE3_PASSWORD=pw\nE3_TOKEN=cached\n",
+    )
+    monkeypatch.setattr(_cli_env, "MoodleClient", _FakeClient)
+    seen = []
+    result = _cli_env.run_with_client(
+        cli.build_parser().parse_args(["courses"]),
+        lambda client: seen.append(client.token) or "ok",
+    )
+    assert result == "ok"
+    assert seen == ["cached"]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        AuthError("bad token", errorcode="invalidtoken"),
+        AuthError("login required", errorcode="requireloginerror"),
+        MoodleError("not logged in", errorcode="notloggedin"),
+    ],
+)
+def test_run_with_client_relogins_persists_token_and_retries_once(isolated_env, monkeypatch, capsys, exc):
+    env_file = _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_SITE=nycu\nE3_USERNAME=alice\nE3_PASSWORD=pw$1\nE3_TOKEN=stale\n",
+    )
+    login_calls = []
+
+    class FakeMoodle(_FakeClient):
+        @classmethod
+        def login(cls, base_url, username, password, **kwargs):
+            login_calls.append((base_url, username, password, kwargs.get("read_only")))
+            return cls(base_url, token="fresh_tok", **kwargs)
+
+    monkeypatch.setattr(_cli_env, "MoodleClient", FakeMoodle)
+    attempts = []
+
+    def op(client):
+        attempts.append(client.token)
+        if len(attempts) == 1:
+            raise exc
+        return "recovered"
+
+    result = _cli_env.run_with_client(cli.build_parser().parse_args(["courses"]), op)
+    assert result == "recovered"
+    assert attempts == ["stale", "fresh_tok"]
+    assert len(login_calls) == 1
+    assert login_calls[0][1:] == ("alice", "pw$1", True)
+    assert "E3_TOKEN=fresh_tok" in env_file.read_text(encoding="utf-8")
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert "refreshed E3_TOKEN" in capsys.readouterr().err
+
+
+def test_run_with_client_does_not_loop_when_retry_also_fails(isolated_env, monkeypatch):
+    _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_SITE=nycu\nE3_USERNAME=alice\nE3_PASSWORD=pw\nE3_TOKEN=stale\n",
+    )
+    login_calls = 0
+
+    class FakeMoodle(_FakeClient):
+        @classmethod
+        def login(cls, base_url, username, password, **kwargs):
+            nonlocal login_calls
+            login_calls += 1
+            return cls(base_url, token="fresh_tok", **kwargs)
+
+    monkeypatch.setattr(_cli_env, "MoodleClient", FakeMoodle)
+    with pytest.raises(AuthError):
+        _cli_env.run_with_client(
+            cli.build_parser().parse_args(["courses"]),
+            lambda client: (_ for _ in ()).throw(AuthError("still bad", errorcode="invalidtoken")),
+        )
+    assert login_calls == 1
+
+
+def test_run_with_client_missing_token_logs_in_and_saves(isolated_env, monkeypatch):
+    env_file = _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_SITE=nycu\nE3_USERNAME=alice\nE3_PASSWORD=pw\nE3_TOKEN=\n",
+    )
+
+    class FakeMoodle(_FakeClient):
+        @classmethod
+        def login(cls, base_url, username, password, **kwargs):
+            return cls(base_url, token="new_tok", **kwargs)
+
+    monkeypatch.setattr(_cli_env, "MoodleClient", FakeMoodle)
+    token = _cli_env.run_with_client(
+        cli.build_parser().parse_args(["courses"]),
+        lambda client: client.token,
+    )
+    assert token == "new_tok"
+    assert "E3_TOKEN=new_tok" in env_file.read_text(encoding="utf-8")
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+def test_run_with_client_non_auth_error_keeps_token(isolated_env, monkeypatch):
+    env_file = _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_SITE=nycu\nE3_USERNAME=alice\nE3_PASSWORD=pw\nE3_TOKEN=keep_me\n",
+    )
+    monkeypatch.setattr(_cli_env, "MoodleClient", _FakeClient)
+    with pytest.raises(MoodleError, match="network boom"):
+        _cli_env.run_with_client(
+            cli.build_parser().parse_args(["courses"]),
+            lambda client: (_ for _ in ()).throw(MoodleError("network boom", errorcode="network")),
+        )
+    assert "E3_TOKEN=keep_me" in env_file.read_text(encoding="utf-8")
+
+
+def test_explicit_token_disables_relogin_and_never_modifies_file(isolated_env, monkeypatch):
+    env_file = _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_SITE=nycu\nE3_USERNAME=alice\nE3_PASSWORD=pw\nE3_TOKEN=file_tok\n",
+    )
+    monkeypatch.setattr(_cli_env, "MoodleClient", _FakeClient)
+    with pytest.raises(AuthError):
+        _cli_env.run_with_client(
+            cli.build_parser().parse_args(["courses", "--token", "override_tok"]),
+            lambda client: (_ for _ in ()).throw(AuthError("expired", errorcode="invalidtoken")),
+        )
+    assert "E3_TOKEN=file_tok" in env_file.read_text(encoding="utf-8")
+
+    monkeypatch.setenv("E3_TOKEN", "env_override_tok")
+    with pytest.raises(AuthError):
+        _cli_env.run_with_client(
+            cli.build_parser().parse_args(["courses"]),
+            lambda client: (_ for _ in ()).throw(AuthError("expired", errorcode="invalidtoken")),
+        )
+    assert "E3_TOKEN=file_tok" in env_file.read_text(encoding="utf-8")
+
+
+def test_sso_only_site_never_attempts_password_login(isolated_env, monkeypatch):
+    _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_SITE=ccu\nE3_USERNAME=alice\nE3_PASSWORD=pw\nE3_TOKEN=stale\n",
+    )
+    monkeypatch.setattr(_cli_env, "MoodleClient", _FakeClient)
+    with pytest.raises(AuthError, match="e3 sso --save"):
+        _cli_env.run_with_client(
+            cli.build_parser().parse_args(["courses"]),
+            lambda client: (_ for _ in ()).throw(AuthError("expired", errorcode="invalidtoken")),
+        )
+
+    _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_SITE=ccu\nE3_USERNAME=alice\nE3_PASSWORD=pw\nE3_TOKEN=\n",
+    )
+    with pytest.raises(E3Error, match="e3 sso --save"):
+        _cli_env.run_with_client(cli.build_parser().parse_args(["courses"]), lambda client: None)
+
+
+def test_non_tty_without_token_or_password_fails_immediately(isolated_env, monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    monkeypatch.setattr(
+        "getpass.getpass",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("getpass must not be called")),
+    )
+    assert cli.main(["courses", "--username", "alice"]) == 1
+    assert "non-interactive" in capsys.readouterr().err
+
+
+def test_login_save_writes_only_site_and_token_never_password(isolated_env, monkeypatch, capsys):
+    class FakeMoodle(_FakeClient):
+        @classmethod
+        def login(cls, base_url, username, password, **kwargs):
+            return cls(base_url, token="saved_tok", **kwargs)
+
+    monkeypatch.setattr(MoodleClient, "login", FakeMoodle.login)
+    monkeypatch.setenv("E3_USERNAME", "alice")
+    monkeypatch.setenv("E3_PASSWORD", "super_secret")
+
+    target = isolated_env / ".config" / "e3-sdk" / "env"
+    rc = cli.main(["login", "--site", "nycu", "--save"])
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "saved_tok"
+    content = target.read_text(encoding="utf-8")
+    assert "E3_SITE=nycu" in content
+    assert "E3_TOKEN=saved_tok" in content
+    assert "E3_PASSWORD" not in content
+    assert "super_secret" not in content
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert stat.S_IMODE(target.parent.stat().st_mode) == 0o700
+
+
+def test_login_and_sso_reject_save_with_no_env_file(isolated_env, capsys):
+    assert cli.main(["login", "--save", "--no-env-file"]) == 1
+    assert "--no-env-file" in capsys.readouterr().err
+    assert cli.main(["sso", "--save", "--no-env-file"]) == 1
+    assert "--no-env-file" in capsys.readouterr().err
+
+
+def test_sso_save_persists_url_and_token(isolated_env, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "generate_passport", lambda: "pass")
+    monkeypatch.setattr(cli, "build_sso_launch_url", lambda *a, **kw: "https://example.com/launch")
+    monkeypatch.setattr(cli, "parse_sso_callback", lambda *a, **kw: {"token": "sso_tok"})
+    monkeypatch.setattr("builtins.input", lambda *a: "moodlemobile://token=abc")
+
+    target = isolated_env / "custom.env"
+    rc = cli.main(["sso", "--url", "https://moodle.example.edu", "--env-file", str(target), "--save"])
+    assert rc == 0
+    assert "sso_tok" in capsys.readouterr().out
+    content = target.read_text(encoding="utf-8")
+    assert "E3_URL=https://moodle.example.edu" in content
+    assert "E3_TOKEN=sso_tok" in content
+    assert "E3_PASSWORD" not in content
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600

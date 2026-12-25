@@ -19,11 +19,11 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
 
+from e3_sdk._cli_env import resolve_config, run_with_client, save_login_token
 from e3_sdk._cli_ui import (
     render_archive_summary,
     render_calendar,
@@ -37,8 +37,7 @@ from e3_sdk.completion import SHELLS, candidates, shell_script
 from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import E3Error
 from e3_sdk.core.guard import assert_read_only
-from e3_sdk.core.site import normalize_base_url
-from e3_sdk.core.sites import BUILTIN_SITES, DEFAULT_MOODLE_URL, get_site_preset
+from e3_sdk.core.sites import BUILTIN_SITES, DEFAULT_MOODLE_URL
 from e3_sdk.core.sso import (
     SsoCallbackServer,
     build_sso_launch_url,
@@ -48,32 +47,6 @@ from e3_sdk.core.sso import (
 from e3_sdk.domains.courses import get_enrolled_courses, parse_course
 from e3_sdk.domains.mail import list_mail
 from e3_sdk.domains.notifications import get_action_events, get_upcoming_events
-
-
-def _resolve_base_url(args: argparse.Namespace) -> str:
-    if getattr(args, "url", None):
-        return normalize_base_url(args.url)
-    site_id = getattr(args, "site", None) or os.environ.get("E3_SITE") or "nycu"
-    preset = get_site_preset(site_id)
-    if preset is None:
-        raise E3Error(f"Unknown site preset {site_id!r}. Run 'e3 sites' to list presets.")
-    return normalize_base_url(preset.origin)
-
-
-def _resolve_client(args: argparse.Namespace) -> MoodleClient:
-    base_url = _resolve_base_url(args)
-    token = getattr(args, "token", None) or os.environ.get("E3_TOKEN")
-    if token:
-        return MoodleClient(base_url, token, read_only=True)
-
-    username = getattr(args, "username", None) or os.environ.get("E3_USERNAME")
-    password = os.environ.get("E3_PASSWORD")
-    if username and password:
-        return MoodleClient.login(base_url, username, password)
-    if username:
-        pw = getpass.getpass(f"Password for {username} ({base_url}): ")
-        return MoodleClient.login(base_url, username, pw)
-    raise E3Error("Provide --token / E3_TOKEN or --username / E3_USERNAME (+ E3_PASSWORD).")
 
 
 def _print_json(data: Any) -> None:
@@ -86,31 +59,51 @@ def _cmd_sites(_args: argparse.Namespace) -> int:
 
 
 def _cmd_login(args: argparse.Namespace) -> int:
-    base_url = _resolve_base_url(args)
-    username = args.username or os.environ.get("E3_USERNAME")
+    if args.save and args.no_env_file:
+        raise E3Error("Cannot use --save together with --no-env-file.")
+    config = resolve_config(args, require_explicit_exists=not args.save)
+    base_url = config.base_url
+    username = config.username
     if not username:
+        if not sys.stdin.isatty():
+            raise E3Error(
+                "No username available in non-interactive mode. "
+                "Pass --username or set E3_USERNAME."
+            )
         username = input(f"Username ({base_url}): ").strip()
-    password = os.environ.get("E3_PASSWORD") if not args.prompt_password else None
+    password = config.password if not args.prompt_password else None
     if not password:
+        if not sys.stdin.isatty():
+            raise E3Error(
+                "No password available in non-interactive mode. "
+                "Configure ~/.config/e3-sdk/env or set E3_PASSWORD."
+            )
         password = getpass.getpass(f"Password for {username}: ")
-    client = MoodleClient.login(base_url, username, password, service=args.service)
-    if args.json:
-        info = client.get_site_info()
-        _print_json(
-            {
-                "base_url": client.base_url,
-                "token": client.token,
-                "userid": info.get("userid"),
-                "fullname": info.get("fullname"),
-            }
-        )
-    else:
-        print(client.token)
+    with MoodleClient.login(base_url, username, password, service=args.service) as client:
+        assert client.token is not None
+        if args.save:
+            saved_path = save_login_token(args, config, client.token)
+            print(f"note: saved E3_TOKEN to {saved_path}", file=sys.stderr)
+        if args.json:
+            info = client.get_site_info()
+            _print_json(
+                {
+                    "base_url": client.base_url,
+                    "token": client.token,
+                    "userid": info.get("userid"),
+                    "fullname": info.get("fullname"),
+                }
+            )
+        else:
+            print(client.token)
     return 0
 
 
 def _cmd_sso(args: argparse.Namespace) -> int:
-    base_url = _resolve_base_url(args)
+    if args.save and args.no_env_file:
+        raise E3Error("Cannot use --save together with --no-env-file.")
+    config = resolve_config(args, require_explicit_exists=not args.save)
+    base_url = config.base_url
     passport = generate_passport()
     launch_url = build_sso_launch_url(base_url, passport, service=args.service)
     print("Open this URL in your browser to sign in via SSO:")
@@ -124,6 +117,9 @@ def _cmd_sso(args: argparse.Namespace) -> int:
         callback_url = input("Paste the redirect callback URL (moodlemobile://token=...): ").strip()
 
     creds = parse_sso_callback(callback_url, base_url, passport)
+    if args.save:
+        saved_path = save_login_token(args, config, creds["token"])
+        print(f"note: saved E3_TOKEN to {saved_path}", file=sys.stderr)
     if args.json:
         _print_json({"base_url": base_url, **creds})
     else:
@@ -132,30 +128,32 @@ def _cmd_sso(args: argparse.Namespace) -> int:
 
 
 def _cmd_courses(args: argparse.Namespace) -> int:
-    with _resolve_client(args) as client:
-        raw = get_enrolled_courses(
+    raw = run_with_client(
+        args,
+        lambda client: get_enrolled_courses(
             client,
             include_test_zone=args.include_test_zone,
             strip_images=True,
+        ),
+    )
+    parsed = [parse_course(c) for c in raw]
+    if args.json:
+        _print_json(
+            [
+                {
+                    "id": c.id,
+                    "shortname": c.shortname,
+                    "term": c.term,
+                    "code": c.code,
+                    "display_title": c.display_title,
+                    "archive_path": c.archive_path,
+                    "is_test_zone": c.is_test_zone,
+                }
+                for c in parsed
+            ]
         )
-        parsed = [parse_course(c) for c in raw]
-        if args.json:
-            _print_json(
-                [
-                    {
-                        "id": c.id,
-                        "shortname": c.shortname,
-                        "term": c.term,
-                        "code": c.code,
-                        "display_title": c.display_title,
-                        "archive_path": c.archive_path,
-                        "is_test_zone": c.is_test_zone,
-                    }
-                    for c in parsed
-                ]
-            )
-        else:
-            render_courses(parsed)
+    else:
+        render_courses(parsed)
     return 0
 
 
@@ -202,8 +200,10 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         exclude_course_ids=exclude_ids,
         progress_callback=None if args.quiet else lambda msg: print(msg, file=sys.stderr),
     )
-    with _resolve_client(args) as client:
-        report = run_archive_with_ui(client, options, quiet=args.quiet, json_output=args.json)
+    report = run_with_client(
+        args,
+        lambda client: run_archive_with_ui(client, options, quiet=args.quiet, json_output=args.json),
+    )
 
     if args.json:
         _print_json(
@@ -232,15 +232,16 @@ def _cmd_ws(args: argparse.Namespace) -> int:
             raise E3Error(f"Expected key=value parameter, got {pair!r}")
         key, value = pair.split("=", 1)
         params[key] = value
-    with _resolve_client(args) as client:
-        result = client.call(args.wsfunction, params)
+    result = run_with_client(args, lambda client: client.call(args.wsfunction, params))
     render_json_pretty(result)
     return 0
 
 
 def _cmd_mail(args: argparse.Namespace) -> int:
-    with _resolve_client(args) as client:
-        result = list_mail(client, folder=args.folder, limit=args.limit, plugin=args.plugin)
+    result = run_with_client(
+        args,
+        lambda client: list_mail(client, folder=args.folder, limit=args.limit, plugin=args.plugin),
+    )
     serializable = {
         **result,
         "messages": [m.to_dict() if hasattr(m, "to_dict") else m for m in result.get("messages", [])],
@@ -253,11 +254,14 @@ def _cmd_mail(args: argparse.Namespace) -> int:
 
 
 def _cmd_calendar(args: argparse.Namespace) -> int:
-    with _resolve_client(args) as client:
-        if args.upcoming:
-            data = get_upcoming_events(client, strip_course_images=True)
-        else:
-            data = get_action_events(client, limit=args.limit)
+    data = run_with_client(
+        args,
+        lambda client: (
+            get_upcoming_events(client, strip_course_images=True)
+            if args.upcoming
+            else get_action_events(client, limit=args.limit)
+        ),
+    )
     if args.json:
         _print_json(data)
     else:
@@ -268,6 +272,16 @@ def _cmd_calendar(args: argparse.Namespace) -> int:
 def _add_site_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--site", help="Built-in site ID (default: nycu or E3_SITE)")
     parser.add_argument("--url", help=f"Custom HTTPS Moodle base URL (e.g. {DEFAULT_MOODLE_URL})")
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        help="Path to env config file (default: ~/.config/e3-sdk/env or E3_ENV_FILE)",
+    )
+    parser.add_argument(
+        "--no-env-file",
+        action="store_true",
+        help="Ignore local env config file",
+    )
 
 
 def _add_auth_args(parser: argparse.ArgumentParser) -> None:
@@ -300,6 +314,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_login.add_argument("--username", help="Account username")
     p_login.add_argument("--service", default="moodle_mobile_app", help="Moodle WS service name")
     p_login.add_argument("--prompt-password", action="store_true", help="Ignore E3_PASSWORD and prompt")
+    p_login.add_argument("--save", action="store_true", help="Save E3_SITE/E3_URL and E3_TOKEN to env file")
     p_login.add_argument("--json", action="store_true", help="Output JSON including site user info")
     p_login.set_defaults(func=_cmd_login)
 
@@ -309,6 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sso.add_argument("--listen", action="store_true", help="Wait for callback on localhost")
     p_sso.add_argument("--port", type=int, default=0, help="Local listener port (0 = ephemeral)")
     p_sso.add_argument("--timeout", type=float, default=180.0, help="Listener timeout in seconds")
+    p_sso.add_argument("--save", action="store_true", help="Save E3_SITE/E3_URL and E3_TOKEN to env file")
     p_sso.add_argument("--json", action="store_true", help="Output JSON payload")
     p_sso.set_defaults(func=_cmd_sso)
 

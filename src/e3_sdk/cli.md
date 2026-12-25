@@ -6,8 +6,8 @@ Headless `argparse`-based CLI entrypoint installed as the `e3` command with opti
 
 - `e3 completion <bash|zsh|fish>`: prints a shell completion registration script.
 - `e3 sites`: lists built-in Taiwan university Moodle presets (`sso-only` and mail plugin flags).
-- `e3 login`: exchanges username/password via `/login/token.php` and prints the token (or JSON with user info).
-- `e3 sso`: prints the SSO launch URL, verifies the returned callback URL (paste or `--listen`), and prints the token.
+- `e3 login`: exchanges username/password via `/login/token.php` and prints the token (or JSON with user info). Pass `--save` to persist `E3_SITE`/`E3_URL` and `E3_TOKEN` (never `E3_PASSWORD`).
+- `e3 sso`: prints the SSO launch URL, verifies the returned callback URL (paste or `--listen`), and prints the token. Pass `--save` to persist `E3_SITE`/`E3_URL` and `E3_TOKEN`.
 - `e3 courses`: lists enrolled courses with parsed semester/code archive paths (`ICT.0112-NN` excluded unless `--include-test-zone`).
 - `e3 archive`: runs `CourseArchiver` with bounded concurrency (`--workers 4`), incremental `updates_since` state (`--full` to bypass), and batched `[course](type): msg` Git commits (`--no-git` to disable).
 - `e3 ws <wsfunction> [key=value ...]`: direct read-only Web Service caller (replaces `scripts/e3-ws.py` with `assert_read_only` protection).
@@ -31,11 +31,17 @@ e3 completion fish | source
 
 Add the matching command to your shell startup file to enable it in future sessions. Completion covers commands, options, site IDs, mail folders and plugins, option choices, and archive output directories. It runs locally without credentials or network access.
 
-## Environment Variables
+## Environment Variables & Config File
 
+- `E3_ENV_FILE`: override the env config file path (default: `~/.config/e3-sdk/env`; overridden by `--env-file`).
 - `E3_SITE`: default site preset ID (fallback: `nycu`).
+- `E3_URL`: custom HTTPS Moodle base URL.
 - `E3_TOKEN`: Moodle mobile token (preferred over passwords).
-- `E3_USERNAME` / `E3_PASSWORD`: credentials for `login` or automatic token exchange.
+- `E3_USERNAME` / `E3_PASSWORD`: credentials for `login` or automatic token refresh.
+
+All site/auth subcommands accept `--env-file <PATH>` and `--no-env-file`. Precedence is `CLI flags > os.environ > env file > default (nycu)`.
+
+When no explicit `--token` / `os.environ["E3_TOKEN"]` is set, the env file is enabled, the site is not `sso_only`, and both username and password are available, `e3` automatically calls `MoodleClient.login()` on a missing token or `AuthError`, atomically writes the refreshed `E3_TOKEN` back with mode `0600`, and retries once. See `_cli_env.md` for details.
 
 ## Safety
 

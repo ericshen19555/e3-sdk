@@ -51,8 +51,6 @@ def test_sdk_core_import_does_not_load_archive():
 
 
 def test_config_and_cli_selection_precedence(tmp_path, monkeypatch):
-    from contextlib import nullcontext
-
     from e3_sdk import cli
     from e3_sdk.archive import ArchiveReport
 
@@ -62,7 +60,7 @@ def test_config_and_cli_selection_precedence(tmp_path, monkeypatch):
         'include_course_ids = [1, 2]\nexclude_course_ids = [2]\ninclude_grades = false\n'
     )
     captured = []
-    monkeypatch.setattr(cli, "_resolve_client", lambda args: nullcontext(object()))
+    monkeypatch.setattr(cli, "run_with_client", lambda args, fn: fn(object()))
 
     def run(client, options, **kwargs):
         captured.append(options)
