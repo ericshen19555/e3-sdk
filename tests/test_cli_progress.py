@@ -70,8 +70,8 @@ def test_mail_and_calendar_accept_json_flags():
     from e3_sdk.cli import build_parser
 
     parser = build_parser()
-    assert parser.parse_args(["mail", "--json"]).json
-    assert parser.parse_args(["calendar", "--json"]).json
+    assert parser.parse_args(["get", "mail", "--json"]).json
+    assert parser.parse_args(["get", "calendar", "--json"]).json
 
 
 def test_plain_summary(tmp_path, capsys):

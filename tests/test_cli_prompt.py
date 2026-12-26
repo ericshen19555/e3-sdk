@@ -84,13 +84,13 @@ def test_resolve_course_id_fast_path_and_non_interactive(monkeypatch):
 def test_is_interactive_respects_no_input_and_env(monkeypatch):
     monkeypatch.delenv("E3_NO_INPUT", raising=False)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    args = cli.build_parser().parse_args(["assignments"])
+    args = cli.build_parser().parse_args(["get", "assignments"])
     assert prompt.is_interactive(args) is True
 
-    args_no_input = cli.build_parser().parse_args(["assignments", "--no-input"])
+    args_no_input = cli.build_parser().parse_args(["get", "assignments", "--no-input"])
     assert prompt.is_interactive(args_no_input) is False
 
-    args_json = cli.build_parser().parse_args(["assignments", "--json"])
+    args_json = cli.build_parser().parse_args(["get", "assignments", "--json"])
     assert prompt.is_interactive(args_json) is False
 
     monkeypatch.setenv("E3_NO_INPUT", "1")
@@ -112,5 +112,5 @@ def test_login_no_input_refuses_prompt_even_on_tty(monkeypatch, capsys):
 def test_assignments_no_input_without_course_errors(monkeypatch, capsys):
     monkeypatch.setattr(cli, "run_with_client", lambda args, fn: fn(object()))
     monkeypatch.setattr(prompt, "get_enrolled_courses", lambda client, **kw: [{"id": 101, "shortname": "CS101", "fullname": "CS101"}])
-    assert cli.main(["assignments", "--no-input"]) == 1
+    assert cli.main(["get", "assignments", "--no-input"]) == 1
     assert "--no-input" in capsys.readouterr().err

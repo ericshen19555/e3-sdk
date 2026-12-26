@@ -72,7 +72,7 @@ def test_precedence_cli_over_env_over_file_over_default(isolated_env, monkeypatc
     parser = cli.build_parser()
 
     # File values win over default
-    cfg = _cli_env.resolve_config(parser.parse_args(["courses"]))
+    cfg = _cli_env.resolve_config(parser.parse_args(["get", "courses"]))
     assert cfg.site_id == "ncku"
     assert cfg.username == "file_user"
     assert cfg.token == "file_tok"
@@ -83,7 +83,7 @@ def test_precedence_cli_over_env_over_file_over_default(isolated_env, monkeypatc
     monkeypatch.setenv("E3_SITE", "ntnu")
     monkeypatch.setenv("E3_USERNAME", "env_user")
     monkeypatch.setenv("E3_TOKEN", "env_tok")
-    cfg = _cli_env.resolve_config(parser.parse_args(["courses"]))
+    cfg = _cli_env.resolve_config(parser.parse_args(["get", "courses"]))
     assert cfg.site_id == "ntnu"
     assert cfg.username == "env_user"
     assert cfg.token == "env_tok"
@@ -91,7 +91,7 @@ def test_precedence_cli_over_env_over_file_over_default(isolated_env, monkeypatc
 
     # CLI flags win over process env
     cfg = _cli_env.resolve_config(
-        parser.parse_args(["courses", "--site", "nccu", "--username", "cli_user", "--token", "cli_tok"])
+        parser.parse_args(["get", "courses", "--site", "nccu", "--username", "cli_user", "--token", "cli_tok"])
     )
     assert cfg.site_id == "nccu"
     assert cfg.username == "cli_user"
@@ -101,16 +101,16 @@ def test_precedence_cli_over_env_over_file_over_default(isolated_env, monkeypatc
 
 def test_missing_default_is_skipped_and_missing_explicit_raises(isolated_env, monkeypatch):
     parser = cli.build_parser()
-    cfg = _cli_env.resolve_config(parser.parse_args(["courses"]))
+    cfg = _cli_env.resolve_config(parser.parse_args(["get", "courses"]))
     assert cfg.site_id == "nycu"
     assert not cfg.env_exists
 
     with pytest.raises(E3Error, match="not found"):
-        _cli_env.resolve_config(parser.parse_args(["courses", "--env-file", str(isolated_env / "nope")]))
+        _cli_env.resolve_config(parser.parse_args(["get", "courses", "--env-file", str(isolated_env / "nope")]))
 
     monkeypatch.setenv("E3_ENV_FILE", str(isolated_env / "nope_env"))
     with pytest.raises(E3Error, match="not found"):
-        _cli_env.resolve_config(parser.parse_args(["courses"]))
+        _cli_env.resolve_config(parser.parse_args(["get", "courses"]))
 
 
 def test_no_env_file_ignores_config(isolated_env):
@@ -119,7 +119,7 @@ def test_no_env_file_ignores_config(isolated_env):
         "E3_SITE=ncku\nE3_TOKEN=file_tok\n",
     )
     parser = cli.build_parser()
-    cfg = _cli_env.resolve_config(parser.parse_args(["courses", "--no-env-file"]))
+    cfg = _cli_env.resolve_config(parser.parse_args(["get", "courses", "--no-env-file"]))
     assert cfg.site_id == "nycu"
     assert cfg.token is None
     assert not cfg.env_enabled
@@ -216,7 +216,7 @@ def test_run_with_client_prompts_for_password_to_refresh_stale_token(isolated_en
             raise AuthError("expired", errorcode="invalidtoken")
         return "ok"
 
-    result = _cli_env.run_with_client(cli.build_parser().parse_args(["courses"]), op)
+    result = _cli_env.run_with_client(cli.build_parser().parse_args(["get", "courses"]), op)
     content = env_file.read_text(encoding="utf-8")
     assert result == "ok"
     assert attempts == ["stale", "fresh"]
@@ -240,7 +240,7 @@ def test_run_with_client_does_not_prompt_for_password_noninteractive(isolated_en
     monkeypatch.setattr(_cli_env, "MoodleClient", _FakeClient)
     with pytest.raises(AuthError):
         _cli_env.run_with_client(
-            cli.build_parser().parse_args(["courses"]),
+            cli.build_parser().parse_args(["get", "courses"]),
             lambda client: (_ for _ in ()).throw(AuthError("expired", errorcode="invalidtoken")),
         )
 
@@ -253,7 +253,7 @@ def test_run_with_client_uses_cached_token_without_login(isolated_env, monkeypat
     monkeypatch.setattr(_cli_env, "MoodleClient", _FakeClient)
     seen = []
     result = _cli_env.run_with_client(
-        cli.build_parser().parse_args(["courses"]),
+        cli.build_parser().parse_args(["get", "courses"]),
         lambda client: seen.append(client.token) or "ok",
     )
     assert result == "ok"
@@ -290,7 +290,7 @@ def test_run_with_client_relogins_persists_token_and_retries_once(isolated_env, 
             raise exc
         return "recovered"
 
-    result = _cli_env.run_with_client(cli.build_parser().parse_args(["courses"]), op)
+    result = _cli_env.run_with_client(cli.build_parser().parse_args(["get", "courses"]), op)
     assert result == "recovered"
     assert attempts == ["stale", "fresh_tok"]
     assert len(login_calls) == 1
@@ -317,7 +317,7 @@ def test_run_with_client_does_not_loop_when_retry_also_fails(isolated_env, monke
     monkeypatch.setattr(_cli_env, "MoodleClient", FakeMoodle)
     with pytest.raises(AuthError):
         _cli_env.run_with_client(
-            cli.build_parser().parse_args(["courses"]),
+            cli.build_parser().parse_args(["get", "courses"]),
             lambda client: (_ for _ in ()).throw(AuthError("still bad", errorcode="invalidtoken")),
         )
     assert login_calls == 1
@@ -336,7 +336,7 @@ def test_run_with_client_missing_token_logs_in_and_saves(isolated_env, monkeypat
 
     monkeypatch.setattr(_cli_env, "MoodleClient", FakeMoodle)
     token = _cli_env.run_with_client(
-        cli.build_parser().parse_args(["courses"]),
+        cli.build_parser().parse_args(["get", "courses"]),
         lambda client: client.token,
     )
     assert token == "new_tok"
@@ -352,7 +352,7 @@ def test_run_with_client_non_auth_error_keeps_token(isolated_env, monkeypatch):
     monkeypatch.setattr(_cli_env, "MoodleClient", _FakeClient)
     with pytest.raises(MoodleError, match="network boom"):
         _cli_env.run_with_client(
-            cli.build_parser().parse_args(["courses"]),
+            cli.build_parser().parse_args(["get", "courses"]),
             lambda client: (_ for _ in ()).throw(MoodleError("network boom", errorcode="network")),
         )
     assert "E3_TOKEN=keep_me" in env_file.read_text(encoding="utf-8")
@@ -366,7 +366,7 @@ def test_explicit_token_disables_relogin_and_never_modifies_file(isolated_env, m
     monkeypatch.setattr(_cli_env, "MoodleClient", _FakeClient)
     with pytest.raises(AuthError):
         _cli_env.run_with_client(
-            cli.build_parser().parse_args(["courses", "--token", "override_tok"]),
+            cli.build_parser().parse_args(["get", "courses", "--token", "override_tok"]),
             lambda client: (_ for _ in ()).throw(AuthError("expired", errorcode="invalidtoken")),
         )
     assert "E3_TOKEN=file_tok" in env_file.read_text(encoding="utf-8")
@@ -374,7 +374,7 @@ def test_explicit_token_disables_relogin_and_never_modifies_file(isolated_env, m
     monkeypatch.setenv("E3_TOKEN", "env_override_tok")
     with pytest.raises(AuthError):
         _cli_env.run_with_client(
-            cli.build_parser().parse_args(["courses"]),
+            cli.build_parser().parse_args(["get", "courses"]),
             lambda client: (_ for _ in ()).throw(AuthError("expired", errorcode="invalidtoken")),
         )
     assert "E3_TOKEN=file_tok" in env_file.read_text(encoding="utf-8")
@@ -388,7 +388,7 @@ def test_sso_only_site_never_attempts_password_login(isolated_env, monkeypatch):
     monkeypatch.setattr(_cli_env, "MoodleClient", _FakeClient)
     with pytest.raises(AuthError, match="run 'e3 sso' to refresh"):
         _cli_env.run_with_client(
-            cli.build_parser().parse_args(["courses"]),
+            cli.build_parser().parse_args(["get", "courses"]),
             lambda client: (_ for _ in ()).throw(AuthError("expired", errorcode="invalidtoken")),
         )
 
@@ -397,7 +397,7 @@ def test_sso_only_site_never_attempts_password_login(isolated_env, monkeypatch):
         "E3_SITE=ccu\nE3_USERNAME=alice\nE3_PASSWORD=pw\nE3_TOKEN=\n",
     )
     with pytest.raises(E3Error, match="run 'e3 sso' to refresh"):
-        _cli_env.run_with_client(cli.build_parser().parse_args(["courses"]), lambda client: None)
+        _cli_env.run_with_client(cli.build_parser().parse_args(["get", "courses"]), lambda client: None)
 
 
 def test_non_tty_without_token_or_password_fails_immediately(isolated_env, monkeypatch, capsys):
@@ -406,7 +406,7 @@ def test_non_tty_without_token_or_password_fails_immediately(isolated_env, monke
         "getpass.getpass",
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("getpass must not be called")),
     )
-    assert cli.main(["courses", "--username", "alice"]) == 1
+    assert cli.main(["get", "courses", "--username", "alice"]) == 1
     assert "non-interactive" in capsys.readouterr().err
 
 

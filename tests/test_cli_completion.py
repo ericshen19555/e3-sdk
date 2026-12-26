@@ -18,28 +18,30 @@ def complete(capsys, *words):
 def test_completes_commands_and_options(capsys):
     assert complete(capsys, "arc") == ["archive"]
     assert complete(capsys, "archive", "--no-g") == ["--no-git", "--no-grades"]
-    assert complete(capsys, "teaching", "r") == ["roster"]
-    assert complete(capsys, "teaching", "roster", "--j") == ["--json"]
+    assert complete(capsys, "g") == ["get"]
+    assert complete(capsys, "get", "t") == ["teaching"]
+    assert complete(capsys, "get", "teaching", "r") == ["roster"]
+    assert complete(capsys, "get", "teaching", "roster", "--j") == ["--json"]
     assert complete(capsys, "auth", "s") == ["status"]
 
 
 def test_completes_option_values(capsys):
-    assert complete(capsys, "courses", "--site", "cc") == ["ccu"]
+    assert complete(capsys, "get", "courses", "--site", "cc") == ["ccu"]
     assert complete(capsys, "archive", "--commit-locale", "e") == ["en"]
-    assert complete(capsys, "mail", "--plugin", "local") == ["local_mail"]
+    assert complete(capsys, "get", "mail", "--plugin", "local") == ["local_mail"]
 
 
 def test_completes_inline_option_values(capsys):
-    assert complete(capsys, "courses", "--site=cc") == ["--site=ccu"]
+    assert complete(capsys, "get", "courses", "--site=cc") == ["--site=ccu"]
 
 
 def test_completes_shell_names_and_mail_folders(capsys):
     assert complete(capsys, "completion", "z") == ["zsh"]
-    assert complete(capsys, "mail", "--folder", "st") == ["starred"]
+    assert complete(capsys, "get", "mail", "--folder", "st") == ["starred"]
 
 
 def test_empty_prefix_offers_options_after_command(capsys):
-    assert "--site" in complete(capsys, "courses", "")
+    assert "--site" in complete(capsys, "get", "courses", "")
     assert complete(capsys, "unknown", "--") == []
 
 
@@ -78,8 +80,8 @@ def test_bash_completes_split_equals_arguments(tmp_path):
         [
             bash,
             "-c",
-            'source "$1"; COMP_WORDS=(e3 courses --site = cc); '
-            'COMP_CWORD=4; _e3_complete; printf "%s\\n" "${COMPREPLY[@]}"',
+            'source "$1"; COMP_WORDS=(e3 get courses --site = cc); '
+            'COMP_CWORD=5; _e3_complete; printf "%s\\n" "${COMPREPLY[@]}"',
             "bash",
             str(script),
         ],

@@ -21,7 +21,7 @@ Built on protocol knowledge and pure logic adapted from [EM3](https://github.com
   - `teaching`: teacher/TA detection, roster merge with real student IDs via `core_grades_get_gradable_users`, assignment bundles, and UTF-8 BOM/Big5 CSV & ZIP helpers.
   - `timetable` & `notifications`: NYCU/CCU period tables, public NYCU syllabus API, calendar action/upcoming events, and read-only popup notifications.
 - **Archiver & Git Sync (`e3_sdk.archive`)**: HTML-to-Markdown conversion with local asset path rewriting, bounded concurrent streaming downloads (default 4 workers), incremental state tracking, and batched Git commits formatted `[course](type): msg`.
-- **Interactive CLI Browser & Local Cache (`e3 browse`, `e3 cache`)**: Non-blocking dual-pane TUI with loading indicators, Moodle `call_many_safe` batching, pause-debounced (`250ms`) windowed batch preload, and a CLI-only two-tier read-only cache (L1 session memory + L2 SQLite `0600` with zlib compression, tiered TTL, and TUI stale-while-revalidate; pass `--no-cache` to bypass). Real read-only NYCU E3 timings (20 courses, 21 forums, 59 discussions):
+- **Interactive CLI Browser & Local Cache (`e3`, `e3 browse`, `e3 cache`)**: Bare `e3` opens the non-blocking dual-pane TUI on a TTY (or prints help on non-TTY); headless domain queries live under `e3 get ...` (static output or `--json`). Includes loading indicators, Moodle `call_many_safe` batching, pause-debounced (`250ms`) windowed batch preload, and a CLI-only two-tier read-only cache (L1 session memory + L2 SQLite `0600` with zlib compression, tiered TTL, and TUI stale-while-revalidate; pass `--no-cache` to bypass). Real read-only NYCU E3 timings (20 courses, 21 forums, 59 discussions):
 
   | Operation | Before | After Batching / Inline | Cached (L2 SQLite / L1) |
   | :--- | ---: | ---: | ---: |
@@ -57,6 +57,13 @@ uv run e3 login --site nycu --username YOUR_ID --print-token
 
 # SSO login flow (e.g., CCU eCourse2)
 uv run e3 sso --site ccu
+
+# Open interactive TUI browser (or `uv run e3 browse [COURSE]`)
+uv run e3
+
+# Headless domain queries (static output or --json)
+uv run e3 get grades --json
+uv run e3 get announcements --short
 
 # Archive all enrolled courses into a Git repository
 uv run e3 archive --site nycu --output ./my-e3-archive

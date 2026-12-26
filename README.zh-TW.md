@@ -21,7 +21,7 @@
   - `teaching`：教師 / 助教權限判定、透過 `core_grades_get_gradable_users` 補齊真實學號與失效選課名單、全班繳交打包與 UTF-8 BOM / Big5 CSV 處理。
   - `timetable` 與 `notifications`：交大 / 中正節次表與解析、交大公開課綱 API、行事曆待辦與近期事件、唯讀彈出通知查詢。
 - **歸檔與 Git 同步層（`e3_sdk.archive`）**：HTML 清理與轉 Markdown（含裸網址補連結與本地資產相對路徑改寫）、限制併發數的串流大檔下載（預設 4 執行緒）、增量同步狀態紀錄，以及依 `[course](type): msg` 格式分批產生的 Git commit。
-- **互動式 CLI 瀏覽器與本地快取（`e3 browse`、`e3 cache`）**：按鍵零阻塞的雙欄 TUI（附 spinner / loading 狀態）、Moodle `call_many_safe` 原生 batching、游標暫停 `250ms` 後才觸發的單槽視窗 batch 預載，以及僅限 CLI 層的兩層唯讀快取（L1 記憶體 + L2 SQLite `0600` + zlib 壓縮 + 分級 TTL + TUI SWR；可加 `--no-cache` 跳過）。實測 NYCU E3（唯讀，20 門課、21 個論壇、59 則討論）：
+- **互動式 CLI 瀏覽器與本地快取（`e3`、`e3 browse`、`e3 cache`）**：在 TTY 下直接執行 `e3` 會開啟按鍵零阻塞的雙欄 TUI（非 TTY 則印出說明），無頭領域查詢統一收斂於 `e3 get ...`（純靜態輸出或 `--json`）。附 spinner / loading 狀態、Moodle `call_many_safe` 原生 batching、游標暫停 `250ms` 後才觸發的單槽視窗 batch 預載，以及僅限 CLI 層的兩層唯讀快取（L1 記憶體 + L2 SQLite `0600` + zlib 壓縮 + 分級 TTL + TUI SWR；可加 `--no-cache` 跳過）。實測 NYCU E3（唯讀，20 門課、21 個論壇、59 則討論）：
 
   | 項目 | 優化前 | Batching / Inline 後 | 快取命中（L2 SQLite / L1） |
   | :--- | ---: | ---: | ---: |
@@ -57,6 +57,13 @@ uv run e3 login --site nycu --username YOUR_ID --print-token
 
 # SSO 登入流程（例如中正 eCourse2）
 uv run e3 sso --site ccu
+
+# 開啟互動式 TUI 瀏覽器（亦可指定課程 `uv run e3 browse [COURSE]`）
+uv run e3
+
+# 無頭領域查詢（靜態輸出或 --json）
+uv run e3 get grades --json
+uv run e3 get announcements --short
 
 # 一鍵備份所有課程並納入 Git 版本控制
 uv run e3 archive --site nycu --output ./my-e3-archive

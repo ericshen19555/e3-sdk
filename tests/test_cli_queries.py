@@ -41,13 +41,13 @@ def test_news_json_and_plain(monkeypatch, capsys):
         ]
 
     monkeypatch.setattr(cli, "get_site_news", fake_site_news)
-    assert cli.main(["news", "--limit", "5", "--posts", "--include-expired", "--json"]) == 0
+    assert cli.main(["get", "news", "--limit", "5", "--posts", "--include-expired", "--json"]) == 0
     assert seen["perpage"] == 5
     assert seen["include_posts"] is True
     assert seen["filter_expired"] is False
     assert json.loads(capsys.readouterr().out)[0]["subject"] == "System Maintenance"
 
-    assert cli.main(["news", "--posts"]) == 0
+    assert cli.main(["get", "news", "--posts"]) == 0
     out = capsys.readouterr().out
     assert "System Maintenance" in out
     assert "Downtime" in out
@@ -144,12 +144,12 @@ def test_materials_json_and_plain(monkeypatch, capsys):
         lambda client, cids: [{"name": "Syllabus", "coursemodule": 103, "content": "<p>Hello</p>"}],
     )
 
-    assert cli.main(["materials", "42", "--pages", "--json"]) == 0
+    assert cli.main(["get", "materials", "42", "--pages", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["course_id"] == 42
     assert payload["page_contents"][0]["name"] == "Syllabus"
 
-    assert cli.main(["materials", "42", "--pages"]) == 0
+    assert cli.main(["get", "materials", "42", "--pages"]) == 0
     out = capsys.readouterr().out
     assert "Week 1 Slides" in out
     assert "skipped:" in out
@@ -188,15 +188,15 @@ def test_announcements_list_and_single_discussion(monkeypatch, capsys):
         ],
     )
 
-    assert cli.main(["announcements", "42", "--qa"]) == 0
+    assert cli.main(["get", "announcements", "42", "--qa"]) == 0
     assert "Homework 1 question" in capsys.readouterr().out
 
-    assert cli.main(["announcements", "--discussion-id", "7"]) == 0
+    assert cli.main(["get", "announcements", "--discussion-id", "7"]) == 0
     out = capsys.readouterr().out
     assert "TA" in out
     assert "See slide 5." in out
 
-    assert cli.main(["announcements", "42", "--topic", "hw1"]) == 0
+    assert cli.main(["get", "announcements", "42", "--topic", "hw1"]) == 0
     out = capsys.readouterr().out
     assert "TA" in out
     assert "See slide 5." in out
@@ -227,24 +227,24 @@ def test_announcements_list_and_single_discussion(monkeypatch, capsys):
             },
         ],
     )
-    assert cli.main(["announcements"]) == 0
+    assert cli.main(["get", "announcements"]) == 0
     out = capsys.readouterr().out
     assert "Algorithms" in out
     assert "Final exam info" in out
     assert "Operating Systems" in out
     assert out.index("Final exam info") < out.index("Homework 1 question")
 
-    assert cli.main(["announcements", "--short"]) == 0
+    assert cli.main(["get", "announcements", "--short"]) == 0
     lines = capsys.readouterr().out.strip().splitlines()
     assert len(lines) == 2
     assert lines[0] == "2023-11-15 [Algorithms] Final exam info (Prof. Lin)"
     assert lines[1] == "2023-11-15 [Operating Systems] Homework 1 question (Student)"
 
-    assert cli.main(["announcements", "--json"]) == 0
+    assert cli.main(["get", "announcements", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert [item["discussion"] for item in payload] == [12, 7]
 
-    assert cli.main(["announcements", "--topic", "hw1"]) == 0
+    assert cli.main(["get", "announcements", "--topic", "hw1"]) == 0
     out = capsys.readouterr().out
     assert "TA" in out
     assert "See slide 5." in out
@@ -324,7 +324,7 @@ def test_assignments_and_quizzes(monkeypatch, capsys):
             }
         ],
     )
-    assert cli.main(["assignments", "42"]) == 0
+    assert cli.main(["get", "assignments", "42"]) == 0
     out = capsys.readouterr().out
     assert "Lab 1" in out
     assert "todo" in out
@@ -346,7 +346,7 @@ def test_assignments_and_quizzes(monkeypatch, capsys):
             }
         ],
     )
-    assert cli.main(["quizzes", "42", "--attempts"]) == 0
+    assert cli.main(["get", "quizzes", "42", "--attempts"]) == 0
     out = capsys.readouterr().out
     assert "Midterm Quiz" in out
     assert "#1 state=finished" in out
@@ -361,12 +361,12 @@ def test_assignments_and_quizzes(monkeypatch, capsys):
             "questions": [{"slot": 1, "type": "multichoice", "status": "Correct", "mark": "1.00"}],
         },
     )
-    assert cli.main(["quizzes", "--review", "500"]) == 0
+    assert cli.main(["get", "quizzes", "--review", "500"]) == 0
     out = capsys.readouterr().out
     assert "Quiz attempt 500" in out
     assert "Correct" in out
 
-    assert cli.main(["quizzes", "42", "--review", "midterm"]) == 0
+    assert cli.main(["get", "quizzes", "42", "--review", "midterm"]) == 0
     out = capsys.readouterr().out
     assert "Quiz attempt 500" in out
     assert "Correct" in out
@@ -378,7 +378,7 @@ def test_grades_overview_and_course(monkeypatch, capsys):
         "get_overview_grades",
         lambda client: [{"courseid": 42, "grade_decoded": "95.00", "is_graded": True, "rank": 1}],
     )
-    assert cli.main(["grades"]) == 0
+    assert cli.main(["get", "grades"]) == 0
     out = capsys.readouterr().out
     assert "Algorithms" in out
     assert "95.00" in out
@@ -397,7 +397,7 @@ def test_grades_overview_and_course(monkeypatch, capsys):
             }
         ],
     )
-    assert cli.main(["grades", "42", "--no-hidden"]) == 0
+    assert cli.main(["get", "grades", "42", "--no-hidden"]) == 0
     out = capsys.readouterr().out
     assert "Exam" in out
     assert "88" in out
@@ -414,7 +414,7 @@ def test_teaching_subcommands(monkeypatch, capsys):
         "get_teaching_courses",
         lambda client, cids: {42: {"can_manage": True}},
     )
-    assert cli.main(["teaching", "courses"]) == 0
+    assert cli.main(["get", "teaching", "courses"]) == 0
     out = capsys.readouterr().out
     assert "CS101 Algorithms" in out
     assert "42" not in out
@@ -432,7 +432,7 @@ def test_teaching_subcommands(monkeypatch, capsys):
             }
         ],
     )
-    assert cli.main(["teaching", "roster", "42"]) == 0
+    assert cli.main(["get", "teaching", "roster", "42"]) == 0
     out = capsys.readouterr().out
     assert "1140001" in out
     assert "Alice" in out
@@ -461,13 +461,13 @@ def test_teaching_subcommands(monkeypatch, capsys):
         "get_course_assignments",
         lambda client, cid, **kw: [{"id": 5, "name": "Homework 1"}],
     )
-    assert cli.main(["teaching", "submissions", "42", "5", "--with-statuses"]) == 0
+    assert cli.main(["get", "teaching", "submissions", "42", "5", "--with-statuses"]) == 0
     out = capsys.readouterr().out
     assert "1140001" in out
     assert "95" in out
     assert "\n7 " not in out
 
-    assert cli.main(["teaching", "submissions", "42", "homew", "--with-statuses"]) == 0
+    assert cli.main(["get", "teaching", "submissions", "42", "homew", "--with-statuses"]) == 0
     out = capsys.readouterr().out
     assert "1140001" in out
     assert "95" in out

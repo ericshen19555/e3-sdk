@@ -317,7 +317,7 @@ def test_browser_state_navigation_filter_and_selection():
     assert state.breadcrumbs == "root"
 
 
-def test_cli_tui_dispatch_and_no_tui_bypass(monkeypatch, tmp_path: Path):
+def test_cli_tui_dispatch_and_get_headless(monkeypatch, tmp_path: Path, capsys):
     seen: list[tuple[str, Path | None]] = []
 
     monkeypatch.setattr(cli, "run_with_client", lambda args, fn: fn(_FakeClient()))
@@ -331,42 +331,51 @@ def test_cli_tui_dispatch_and_no_tui_bypass(monkeypatch, tmp_path: Path):
         "get_enrolled_courses",
         lambda client, **kw: [{"id": 42, "shortname": "1141.CS101", "fullname": "1141.CS101.Algorithms"}],
     )
-    monkeypatch.setattr(cli, "_should_use_tui", lambda args: not getattr(args, "no_tui", False) and not getattr(args, "json", False))
     monkeypatch.setattr(cli, "is_interactive", lambda args: not getattr(args, "no_input", False))
+    monkeypatch.setattr(cli, "is_no_input", lambda: False)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
 
+    # Bare `e3` on a TTY launches the TUI
+    assert cli.main([]) == 0
+    assert seen == [("e3", None)]
+
+    # Explicit `e3 browse` with -o and with course query
+    seen.clear()
     assert cli.main(["browse", "-o", str(tmp_path)]) == 0
-    assert cli.main(["grades", "-o", str(tmp_path)]) == 0
-    assert cli.main(["announcements"]) == 0
-    assert cli.main(["materials"]) == 0
-    assert cli.main(["materials", "42"]) == 0
-    assert cli.main(["assignments"]) == 0
-    assert cli.main(["quizzes"]) == 0
-    assert cli.main(["teaching", "roster"]) == 0
-    assert cli.main(["teaching", "submissions"]) == 0
-    assert [label for label, _ in seen] == [
-        "e3",
-        "grades",
-        "announcements",
-        "materials",
-        "Algorithms / materials",
-        "assignments",
-        "quizzes",
-        "roster",
-        "submissions",
-    ]
+    assert cli.main(["browse", "42"]) == 0
+    assert [label for label, _ in seen] == ["e3", "Algorithms"]
     assert seen[0][1] == tmp_path
+
+    # Bare `e3` on non-TTY prints help and does not launch TUI
+    seen.clear()
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: False)
+    assert cli.main([]) == 0
+    assert seen == []
+    assert "usage: e3" in capsys.readouterr().out
+
+    # Bare `e3` with E3_NO_INPUT prints help even on TTY
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(cli, "is_no_input", lambda: True)
+    assert cli.main([]) == 0
+    assert seen == []
+    assert "usage: e3" in capsys.readouterr().out
 
     # Default download directory is ~/Downloads
     from e3_sdk import _cli_browser
 
     assert _cli_browser._DEFAULT_DOWNLOAD_DIR == Path.home() / "Downloads"
 
-    # --no-tui falls back to static renderer
+    # `e3 get ...` is strictly headless even on a TTY
+    monkeypatch.setattr(cli, "is_no_input", lambda: False)
     monkeypatch.setattr(cli, "get_overview_grades", lambda client: [{"courseid": 42, "grade_decoded": "95.00", "is_graded": True}])
     seen.clear()
-    assert cli.main(["grades", "--no-tui"]) == 0
+    assert cli.main(["get", "grades"]) == 0
     assert seen == []
+
+    # `--no-tui` flag is removed
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["get", "grades", "--no-tui"])
 
 
 def _apply_ansi_to_grid(
@@ -791,7 +800,7 @@ def test_cli_cache_commands_and_no_cache_flag(monkeypatch, tmp_path: Path, capsy
     monkeypatch.setattr(_cli_cache, "default_cache_path", lambda: db_path)
 
     parser = cli.build_parser()
-    parsed = parser.parse_args(["announcements", "--no-cache"])
+    parsed = parser.parse_args(["get", "announcements", "--no-cache"])
     assert parsed.no_cache is True
 
     store = _cli_cache.DiskCacheStore(db_path)
