@@ -97,8 +97,19 @@ def check_upstream(
                 changed_data.append(rel)
             else:
                 changed_adapted.append(rel)
+        elif diff_stat.returncode != 0:
+            detail = diff_stat.stderr.strip() or f"exit {diff_stat.returncode}"
+            print(
+                f"[sync-upstream] error: git diff failed for {rel}: {detail}",
+                file=sys.stderr,
+            )
+            return 1
 
     log_proc = run_git(repo, "log", "--oneline", f"{pinned}..{head}", "--", *all_paths)
+    if log_proc.returncode != 0:
+        detail = log_proc.stderr.strip() or f"exit {log_proc.returncode}"
+        print(f"[sync-upstream] error: git log failed: {detail}", file=sys.stderr)
+        return 1
     commits = [line for line in log_proc.stdout.splitlines() if line.strip()]
 
     if not changed_data and not changed_adapted:
