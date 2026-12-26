@@ -106,7 +106,7 @@ def _parse_grade_row(row: dict[str, Any]) -> dict[str, Any]:
     if raw_grade not in (None, ""):
         try:
             parsed = float(raw_grade)
-            if parsed != -1.0:
+            if math.isfinite(parsed) and parsed != -1.0:
                 numeric = parsed
         except (TypeError, ValueError):
             numeric = None

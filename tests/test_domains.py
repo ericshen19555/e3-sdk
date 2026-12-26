@@ -32,7 +32,13 @@ from e3_sdk.domains.mail import detect_mail_plugin, list_mail
 from e3_sdk.domains.materials import SUPERVIDEO_SKIPPED_REASON, build_course_materials, get_courses_materials_batch
 from e3_sdk.domains.notifications import extract_cmid_from_event, normalize_event_name
 from e3_sdk.domains.quizzes import parse_review_html
-from e3_sdk.domains.teaching import decode_csv_bytes, format_grades_csv, grades_from_csv, is_teacher_role
+from e3_sdk.domains.teaching import (
+    _parse_grade_row,
+    decode_csv_bytes,
+    format_grades_csv,
+    grades_from_csv,
+    is_teacher_role,
+)
 from e3_sdk.domains.timetable import parse_ccu_schedule, parse_nycu_schedule
 
 
@@ -393,3 +399,20 @@ def test_grade_normalization_and_csv_reject_non_finite() -> None:
     assert rows[3]["grade"] == 0.0 and "error" not in rows[3]
     assert rows[4]["grade"] == 95.5 and "error" not in rows[4]
     assert rows[5]["grade"] == 120.0 and "out of range" in rows[5]["error"]
+
+
+def test_parse_grade_row_rejects_non_finite() -> None:
+    for raw_val in ("nan", "inf", "-inf"):
+        parsed = _parse_grade_row({"userid": 10, "grade": raw_val, "grader": 2})
+        assert parsed["numeric_grade"] is None
+        assert parsed["is_graded"] is False
+
+    for raw_val, expected in (("0", 0.0), ("88.5", 88.5)):
+        parsed = _parse_grade_row({"userid": 10, "grade": raw_val, "grader": 2})
+        assert parsed["numeric_grade"] == expected
+        assert parsed["is_graded"] is True
+
+    for grader in (2, -1):
+        parsed = _parse_grade_row({"userid": 10, "grade": "-1.00000", "grader": grader})
+        assert parsed["numeric_grade"] is None
+        assert parsed["is_graded"] is False
