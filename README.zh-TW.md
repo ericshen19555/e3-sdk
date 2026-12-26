@@ -36,8 +36,22 @@
 
 ## 安裝
 
+一鍵安裝腳本（macOS / Linux；若尚未安裝 `uv` 會自動安裝）：
+
 ```sh
-uv sync --extra dev          # 安裝核心 SDK、CLI 與 pytest
+curl -LsSf https://raw.githubusercontent.com/ericshen19555/e3-sdk/main/install.sh | sh
+```
+
+或直接使用 `uv` 全域安裝：
+
+```sh
+uv tool install --upgrade "e3-sdk[cli] @ git+https://github.com/ericshen19555/e3-sdk.git"
+```
+
+開發者 / 貢獻者本地環境：
+
+```sh
+uv sync --extra dev          # 安裝核心 SDK、CLI、pytest 與 mypy
 uv sync --extra cookies      # 選用：安裝 browser-cookie3 讀取瀏覽器 cookie
 ```
 
@@ -65,8 +79,17 @@ uv run e3
 uv run e3 get grades --json
 uv run e3 get announcements --short
 
-# 一鍵備份所有課程並納入 Git 版本控制
-uv run e3 archive --site nycu --output ./my-e3-archive
+# 互動式歸檔設定精靈（建立 ~/.config/e3-sdk/archive.toml 與登入設定）
+e3 archive init
+
+# 執行課程歸檔（預設讀取 ~/.config/e3-sdk/archive.toml，TTY 下會詢問 [y/N]，
+# 內建 <output_dir>/.e3-archive.lock 防重入鎖；加 -y/--yes 可略過確認）
+e3 archive
+
+# 安裝跨平台背景定時同步（systemd / launchd / Task Scheduler）
+e3 schedule install --every 30m
+e3 schedule status
+e3 schedule uninstall
 
 # 直接呼叫唯讀 Moodle Web Service 函式
 uv run e3 ws core_course_get_contents courseid=25283
@@ -108,6 +131,10 @@ print(f"下載 {report.files_downloaded} 個檔案，建立 {len(report.commits)
 - 不會儲存個人偏好設定、不星號 / 隱藏課程、不標記通知或公告已讀、不提交作業或開啟測驗作答。
 - 主動封鎖看似讀取實則會改變作答頁面的 `mod_quiz_get_attempt_data`。
 - 明確略過 `mod_supervideo`（未提供來源網址且現有 API 皆會寫入觀看進度）。
+
+### TODO / 規劃中
+
+- 提供 GitHub Actions 定時同步範本（適合同步至私有 repo）。
 
 ## 上游追蹤與授權
 

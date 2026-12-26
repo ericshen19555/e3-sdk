@@ -36,8 +36,22 @@ Built on protocol knowledge and pure logic adapted from [EM3](https://github.com
 
 ## Installation
 
+One-line installer (macOS / Linux; installs `uv` automatically if needed):
+
 ```sh
-uv sync --extra dev          # core SDK + CLI + pytest
+curl -LsSf https://raw.githubusercontent.com/ericshen19555/e3-sdk/main/install.sh | sh
+```
+
+Or install globally directly with `uv`:
+
+```sh
+uv tool install --upgrade "e3-sdk[cli] @ git+https://github.com/ericshen19555/e3-sdk.git"
+```
+
+For development / contributors:
+
+```sh
+uv sync --extra dev          # core SDK + CLI + pytest + mypy
 uv sync --extra cookies      # optional browser-cookie3 support
 ```
 
@@ -65,8 +79,17 @@ uv run e3
 uv run e3 get grades --json
 uv run e3 get announcements --short
 
-# Archive all enrolled courses into a Git repository
-uv run e3 archive --site nycu --output ./my-e3-archive
+# Guided archive setup (saves ~/.config/e3-sdk/archive.toml and credentials)
+e3 archive init
+
+# Run archive (reads ~/.config/e3-sdk/archive.toml by default, asks [y/N] on TTY,
+# guards output_dir with .e3-archive.lock; pass -y/--yes to skip confirmation)
+e3 archive
+
+# Set up automatic periodic background sync (systemd / launchd / Task Scheduler)
+e3 schedule install --every 30m
+e3 schedule status
+e3 schedule uninstall
 
 # Inspect a read-only Moodle Web Service function directly
 uv run e3 ws core_course_get_contents courseid=25283
@@ -74,7 +97,7 @@ uv run e3 ws core_course_get_contents courseid=25283
 
 ### Archive selection
 
-Create a local `archive.toml` to customize synchronization.
+Create a local `archive.toml` (or run `e3 archive init` to generate `~/.config/e3-sdk/archive.toml`) to customize synchronization.
 
 ```toml
 [archive]
@@ -86,9 +109,15 @@ include_grades = false
 ```
 
 ```sh
-uv run e3 archive --site nycu --config archive.toml
-uv run e3 archive --site nycu --exclude-course-id 27532 --exclude-course-id 7528
+e3 archive --site nycu --config archive.toml
+e3 archive --site nycu --exclude-course-id 27532 --exclude-course-id 7528
 ```
+
+When `--config`, `--output`, and `--no-env-file` are omitted, `e3 archive` loads `~/.config/e3-sdk/archive.toml` automatically if it exists, and locks `<output_dir>/.e3-archive.lock` so overlapping runs skip cleanly. In interactive terminals it shows a summary and asks `Proceed with archive? [y/N]` unless `-y` / `--yes` is passed.
+
+### Roadmap / TODO
+
+- GitHub Actions workflow template for serverless scheduled syncing to a private repository.
 
 Without an allowlist, all enrolled courses are eligible. Exclusions take precedence. CLI `--course-id` values replace the configured allowlist, and `--exclude-course-id` values extend the configured exclusions. Excluded courses and their existing files are left untouched. Site news and mail have separate options.
 
