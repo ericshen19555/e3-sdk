@@ -88,13 +88,15 @@ def extract_assign_rules(raw_assign: dict[str, Any]) -> dict[str, Any]:
     word_limit = int(word_limit_raw) if word_limit_raw and word_limit_raw.isdigit() and int(word_limit_raw) > 0 else None
     max_files_raw = _get_config(raw_assign, "assignsubmission", "file", "maxfilesubmissions")
     max_bytes_raw = _get_config(raw_assign, "assignsubmission", "file", "maxsubmissionsizebytes")
+    max_files = int(max_files_raw) if max_files_raw and max_files_raw.isdigit() else 20
+    max_bytes = int(max_bytes_raw) if max_bytes_raw and max_bytes_raw.isdigit() else 0
 
     return {
         "file_enabled": _get_config(raw_assign, "assignsubmission", "file", "enabled") == "1",
         "text_enabled": _get_config(raw_assign, "assignsubmission", "onlinetext", "enabled") == "1",
         "comments_enabled": _get_config(raw_assign, "assignsubmission", "comments", "enabled") == "1",
-        "max_files": int(max_files_raw) if max_files_raw is not None else 20,
-        "max_bytes": int(max_bytes_raw) if max_bytes_raw is not None else 0,
+        "max_files": max_files,
+        "max_bytes": max_bytes,
         "allowed_filetypes": expand_filetypes(raw_filetypes),
         "word_limit": word_limit,
     }
@@ -187,6 +189,23 @@ def _extract_feedback(
     return normalized, grade_for_display, editpdf_files
 
 
+def _has_meaningful_feedback(feedback: dict[str, Any] | None) -> bool:
+    """Return True if normalized feedback contains a grade, comment, or file."""
+    if not feedback:
+        return False
+    grade = feedback.get("grade")
+    has_grade = grade is not None and (not isinstance(grade, str) or bool(grade.strip()))
+    grade_for_display = feedback.get("grade_for_display")
+    comments = feedback.get("comments")
+    return bool(
+        has_grade
+        or (isinstance(grade_for_display, str) and grade_for_display.strip())
+        or (isinstance(comments, str) and comments.strip())
+        or feedback.get("files")
+        or feedback.get("editpdf_files")
+    )
+
+
 def compute_task_state(
     raw_assign: dict[str, Any],
     status: dict[str, Any] | None = None,
@@ -198,7 +217,8 @@ def compute_task_state(
     lastattempt = (status or {}).get("lastattempt") or {}
     sub = _active_submission(status)
 
-    if (status or {}).get("feedback") or lastattempt.get("graded"):
+    feedback, _, _ = _extract_feedback(status)
+    if _has_meaningful_feedback(feedback) or lastattempt.get("graded"):
         return "graded"
     if sub and sub.get("status") == "submitted":
         return "submitted"
@@ -284,7 +304,7 @@ def normalize_assignment(
         "allowed_filetypes": rules["allowed_filetypes"],
         "rules": rules,
         "state": compute_task_state(raw_assign, status, now=current_ts),
-        "graded": bool(feedback or lastattempt.get("graded")),
+        "graded": bool(_has_meaningful_feedback(feedback) or lastattempt.get("graded")),
         "raw": raw_assign,
         "raw_status": status,
     }

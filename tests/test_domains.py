@@ -19,7 +19,13 @@ from __future__ import annotations
 from typing import Any
 
 from e3_sdk.domains.announcements import clean_author, extract_internal_links, flatten_thread, reconstruct_threads
-from e3_sdk.domains.assignments import expand_filetypes, is_due_midnight, normalize_assignment
+from e3_sdk.domains.assignments import (
+    compute_task_state,
+    expand_filetypes,
+    extract_assign_rules,
+    is_due_midnight,
+    normalize_assignment,
+)
 from e3_sdk.domains.courses import get_current_term, is_test_zone_course, parse_course, strip_course_images
 from e3_sdk.domains.grades import get_course_grade_items, get_overview_grades
 from e3_sdk.domains.mail import detect_mail_plugin, list_mail
@@ -138,6 +144,103 @@ def test_assignments_and_announcements() -> None:
     assert flat[0]["depth"] == 0 and flat[1]["depth"] == 1
     links = extract_internal_links('<a href="https://e3p.nycu.edu.tw/mod/folder/view.php?id=55">f</a>')
     assert links and links[0]["kind"] == "folder"
+
+
+def test_assignment_rules_empty_numeric_strings() -> None:
+    rules = extract_assign_rules(
+        {
+            "configs": [
+                {"subtype": "assignsubmission", "plugin": "file", "name": "maxfilesubmissions", "value": ""},
+                {"subtype": "assignsubmission", "plugin": "file", "name": "maxsubmissionsizebytes", "value": ""},
+            ]
+        }
+    )
+    assert rules["max_files"] == 20
+    assert rules["max_bytes"] == 0
+
+    non_numeric = extract_assign_rules(
+        {
+            "configs": [
+                {"subtype": "assignsubmission", "plugin": "file", "name": "maxfilesubmissions", "value": "abc"},
+                {"subtype": "assignsubmission", "plugin": "file", "name": "maxsubmissionsizebytes", "value": "-1"},
+            ]
+        }
+    )
+    assert non_numeric["max_files"] == 20
+    assert non_numeric["max_bytes"] == 0
+
+    explicit_zero = extract_assign_rules(
+        {
+            "configs": [
+                {"subtype": "assignsubmission", "plugin": "file", "name": "maxfilesubmissions", "value": "0"},
+                {"subtype": "assignsubmission", "plugin": "file", "name": "maxsubmissionsizebytes", "value": "1024"},
+            ]
+        }
+    )
+    assert explicit_zero["max_files"] == 0
+    assert explicit_zero["max_bytes"] == 1024
+
+
+def test_assignment_task_state_empty_and_real_feedback() -> None:
+    raw = {"id": 10, "name": "HW1", "duedate": 0}
+    empty_status = {"feedback": {"plugins": []}}
+    assert compute_task_state(raw, empty_status, now=100) == "todo"
+    norm_empty = normalize_assignment(raw, empty_status, now=100)
+    assert norm_empty["state"] == "todo"
+    assert norm_empty["graded"] is False
+
+    submitted_empty_fb = {
+        "lastattempt": {"submission": {"status": "submitted"}},
+        "feedback": {"plugins": []},
+    }
+    assert compute_task_state(raw, submitted_empty_fb, now=100) == "submitted"
+
+    blank_strings_status = {"feedback": {"grade": "", "gradefordisplay": "   ", "plugins": []}}
+    assert compute_task_state(raw, blank_strings_status, now=100) == "todo"
+
+    assert compute_task_state(raw, {"feedback": {"grade": 0, "plugins": []}}, now=100) == "graded"
+    assert compute_task_state(raw, {"feedback": {"grade": "0.00", "plugins": []}}, now=100) == "graded"
+    assert (
+        compute_task_state(raw, {"feedback": {"gradefordisplay": "0&nbsp;/&nbsp;100", "plugins": []}}, now=100)
+        == "graded"
+    )
+    assert (
+        compute_task_state(
+            raw,
+            {"feedback": {"plugins": [{"type": "comments", "editorfields": [{"text": "Nice work"}]}]}},
+            now=100,
+        )
+        == "graded"
+    )
+    assert (
+        compute_task_state(
+            raw,
+            {"feedback": {"plugins": [{"type": "file", "fileareas": [{"files": [{"filename": "f.pdf"}]}]}]}},
+            now=100,
+        )
+        == "graded"
+    )
+    assert (
+        compute_task_state(
+            raw,
+            {
+                "feedback": {
+                    "plugins": [
+                        {
+                            "type": "editpdf",
+                            "fileareas": [{"area": "download", "files": [{"filename": "ann.pdf"}]}],
+                        }
+                    ]
+                }
+            },
+            now=100,
+        )
+        == "graded"
+    )
+    assert compute_task_state(raw, {"lastattempt": {"graded": True}, "feedback": {"plugins": []}}, now=100) == "graded"
+    norm_zero = normalize_assignment(raw, {"feedback": {"grade": 0, "plugins": []}}, now=100)
+    assert norm_zero["state"] == "graded"
+    assert norm_zero["graded"] is True
 
 
 def test_grades_quizzes_mail_teaching_timetable_notifications() -> None:

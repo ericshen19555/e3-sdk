@@ -25,5 +25,6 @@ Removes `useSubmitAssignment`, draft uploads, `mod_assign_save_submission`, and 
 - Some assignments exist solely as grade items (`nosubmissions=1` or comments plugin only) and are flagged `is_grade_only=True`.
 - `filetypeslist` mixes Moodle group names (`document`, `archive`, `presentation`) with raw extensions; `expand_filetypes` normalizes both.
 - Deadlines at `00:00` UTC+8 are common and flagged via `due_is_midnight`.
-- `feedback` appears only after grading; `gradefordisplay` contains HTML (e.g. `&nbsp;/&nbsp;`).
+- `feedback` may be an empty shell (e.g. `{"plugins": []}`) before grading; `"graded"` state and `graded` require `lastattempt.graded` or non-empty feedback content (grade, `grade_for_display`, comments, `files`, or `editpdf_files`). `gradefordisplay` contains HTML (e.g. `&nbsp;/&nbsp;`).
+- `maxfilesubmissions` and `maxsubmissionsizebytes` configs may be empty or non-numeric strings rather than `null`, so `extract_assign_rules` checks `.isdigit()` and falls back to `20` and `0`.
 - `editpdf` annotated files reside in the `download`, `partial` (`combined.pdf`), and `pages` file areas.
