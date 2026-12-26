@@ -1,0 +1,904 @@
+# Copyright (c) 2026 e3-sdk Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Superfile-inspired dual-pane interactive CLI browser for E3 virtual filesystems."""
+
+from __future__ import annotations
+
+import os
+import select
+import shutil
+import signal
+import sys
+import termios
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from e3_sdk._cli_prompt import is_subsequence
+from e3_sdk._cli_ui import HAS_RICH, render_message
+from e3_sdk._cli_vfs import (
+    ExportResult,
+    VfsNode,
+    collect_export_plan,
+    execute_export_plan,
+)
+from e3_sdk.core.client import MoodleClient
+from e3_sdk.core.errors import E3Error
+
+if HAS_RICH:
+    from rich.cells import cell_len, set_cell_size
+    from rich.console import Console, Group
+    from rich.layout import Layout
+    from rich.live import Live
+    from rich.panel import Panel
+    from rich.progress import (
+        BarColumn,
+        DownloadColumn,
+        MofNCompleteColumn,
+        Progress,
+        SpinnerColumn,
+        TextColumn,
+        TimeElapsedColumn,
+        TimeRemainingColumn,
+        TransferSpeedColumn,
+    )
+    from rich.table import Table
+    from rich.text import Text
+
+_TAIPEI_TZ = timezone(timedelta(hours=8))
+_DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads"
+
+
+def _fmt_short_date(ts: int | None) -> str:
+    if not ts or ts <= 0:
+        return ""
+    return datetime.fromtimestamp(int(ts), tz=_TAIPEI_TZ).strftime("%m-%d")
+
+
+def _fmt_size(size: int | None) -> str:
+    if not size:
+        return ""
+    value = float(size)
+    for unit in ("B", "K", "M", "G"):
+        if value < 1024 or unit == "G":
+            return f"{int(value)}{unit}" if unit == "B" else f"{value:.1f}{unit}"
+        value /= 1024
+    return f"{size}B"
+
+
+def _node_icon(node: VfsNode) -> str:
+    if node.kind == "supervideo":
+        return "⊘"
+    if node.kind == "course":
+        return "▣"
+    if node.is_dir:
+        return "▸"
+    if node.kind == "url":
+        return "↗"
+    if node.kind == "page":
+        return "▤"
+    if node.kind == "discussion":
+        return "✦"
+    if node.kind == "assignment":
+        return "✎"
+    if node.kind in ("quiz", "attempt"):
+        return "?"
+    if node.kind == "grade":
+        return "%"
+    if node.kind == "mail":
+        return "@"
+    if node.kind == "event":
+        return "◷"
+    if node.kind == "roster":
+        return "●"
+    return "·"
+
+
+@dataclass
+class _Frame:
+    node: VfsNode
+    cursor: int = 0
+    scroll: int = 0
+    filter_query: str = ""
+
+
+@dataclass
+class BrowserState:
+    """Pure, testable navigation and selection state for the interactive browser."""
+
+    root: VfsNode
+    output_dir: Path = field(default_factory=lambda: _DEFAULT_DOWNLOAD_DIR)
+    stack: list[_Frame] = field(default_factory=list)
+    selected: dict[str, VfsNode] = field(default_factory=dict)
+    filtering: bool = False
+    preview_scroll: int = 0
+    wide_preview: bool = False
+    show_help: bool = False
+    status: str = ""
+    pending_action: str | None = None
+    _entries_cache: dict[str, list[VfsNode]] = field(default_factory=dict, repr=False)
+    _errors: dict[str, str] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.stack:
+            self.stack.append(_Frame(node=self.root))
+
+    @property
+    def frame(self) -> _Frame:
+        return self.stack[-1]
+
+    @property
+    def current_node(self) -> VfsNode:
+        return self.frame.node
+
+    @property
+    def breadcrumbs(self) -> str:
+        return " / ".join(f.node.label for f in self.stack)
+
+    def raw_entries(self, *, refresh: bool = False) -> list[VfsNode]:
+        node = self.current_node
+        if refresh or node.id not in self._entries_cache:
+            self._errors.pop(node.id, None)
+            try:
+                entries = node.load_children(refresh=refresh)
+            except E3Error as exc:
+                self._errors[node.id] = str(exc)
+                entries = []
+            self._entries_cache[node.id] = entries
+        return self._entries_cache[node.id]
+
+    @property
+    def current_error(self) -> str | None:
+        return self._errors.get(self.current_node.id)
+
+    def current_entries(self) -> list[VfsNode]:
+        items = self.raw_entries()
+        q = self.frame.filter_query.strip()
+        if not q:
+            return items
+        return [it for it in items if is_subsequence(q, f"{it.label} {it.badge}")]
+
+    def clamp_cursor(self) -> None:
+        entries = self.current_entries()
+        if not entries:
+            self.frame.cursor = 0
+            self.frame.scroll = 0
+            return
+        self.frame.cursor = max(0, min(self.frame.cursor, len(entries) - 1))
+
+    @property
+    def highlighted(self) -> VfsNode | None:
+        entries = self.current_entries()
+        if not entries:
+            return None
+        self.clamp_cursor()
+        return entries[self.frame.cursor]
+
+    def move(self, delta: int) -> None:
+        entries = self.current_entries()
+        if not entries:
+            return
+        new_cursor = max(0, min(len(entries) - 1, self.frame.cursor + delta))
+        if new_cursor != self.frame.cursor:
+            self.frame.cursor = new_cursor
+            self.preview_scroll = 0
+
+    def jump_top(self) -> None:
+        if self.frame.cursor != 0:
+            self.frame.cursor = 0
+            self.frame.scroll = 0
+            self.preview_scroll = 0
+
+    def jump_bottom(self) -> None:
+        entries = self.current_entries()
+        if entries:
+            self.frame.cursor = len(entries) - 1
+            self.preview_scroll = 0
+
+    def enter(self) -> None:
+        target = self.highlighted
+        if target is None:
+            return
+        if target.is_dir and target.children_loader is not None:
+            self.stack.append(_Frame(node=target))
+            self.preview_scroll = 0
+            self.status = ""
+        else:
+            # Toggle wide preview for leaf items on Enter/right
+            self.wide_preview = not self.wide_preview
+
+    def back(self) -> None:
+        if self.wide_preview:
+            self.wide_preview = False
+            return
+        if len(self.stack) > 1:
+            self.stack.pop()
+            self.preview_scroll = 0
+            self.status = ""
+
+    def refresh(self) -> None:
+        self.current_node.clear_cache()
+        self.raw_entries(refresh=True)
+        self.clamp_cursor()
+        self.preview_scroll = 0
+        self.status = "Refreshed."
+
+    def toggle_select(self) -> None:
+        target = self.highlighted
+        if target is None:
+            return
+        if not target.downloadable:
+            reason = target.meta.get("skipped_reason") or "not downloadable"
+            self.status = f"Cannot select: {reason}"
+            return
+        if target.id in self.selected:
+            del self.selected[target.id]
+            self.status = f"Unselected ({len(self.selected)} selected)."
+        else:
+            self.selected[target.id] = target
+            self.status = f"Selected ({len(self.selected)} selected)."
+        self.move(1)
+
+    def select_all_toggle(self) -> None:
+        downloadable = [n for n in self.current_entries() if n.downloadable]
+        if not downloadable:
+            self.status = "No downloadable items in this folder."
+            return
+        all_selected = all(n.id in self.selected for n in downloadable)
+        if all_selected:
+            for n in downloadable:
+                self.selected.pop(n.id, None)
+            self.status = f"Cleared folder selection ({len(self.selected)} selected)."
+        else:
+            for n in downloadable:
+                self.selected[n.id] = n
+            self.status = f"Selected {len(downloadable)} items ({len(self.selected)} total)."
+
+    def clear_selection(self) -> None:
+        self.selected.clear()
+        self.status = "Cleared all selections."
+
+    def scroll_preview(self, delta: int) -> None:
+        self.preview_scroll = max(0, self.preview_scroll + delta)
+
+    def current_preview_text(self) -> str:
+        target = self.highlighted or self.current_node
+        try:
+            return target.load_preview()
+        except E3Error as exc:
+            return f"Preview unavailable: {exc}"
+
+    def handle_key(self, key: str) -> str | None:
+        """Process one decoded key token; return an action name when external I/O is needed."""
+        if self.show_help:
+            self.show_help = False
+            return None
+
+        if self.filtering:
+            if key in ("ENTER", "\r", "\n"):
+                self.filtering = False
+                self.clamp_cursor()
+                return None
+            if key == "ESC":
+                self.filtering = False
+                self.frame.filter_query = ""
+                self.clamp_cursor()
+                return None
+            if key == "BACKSPACE":
+                self.frame.filter_query = self.frame.filter_query[:-1]
+                self.frame.cursor = 0
+                return None
+            if len(key) == 1 and key.isprintable():
+                self.frame.filter_query += key
+                self.frame.cursor = 0
+                return None
+            return None
+
+        if key in ("q", "CTRL_C"):
+            return "quit"
+        if key == "?":
+            self.show_help = True
+            return None
+        if key == "/":
+            self.filtering = True
+            return None
+        if key == "ESC":
+            if self.frame.filter_query:
+                self.frame.filter_query = ""
+                self.clamp_cursor()
+            elif self.wide_preview:
+                self.wide_preview = False
+            return None
+        if key in ("UP", "k"):
+            self.move(-1)
+            return None
+        if key in ("DOWN", "j"):
+            self.move(1)
+            return None
+        if key == "g":
+            self.jump_top()
+            return None
+        if key == "G":
+            self.jump_bottom()
+            return None
+        if key in ("RIGHT", "l", "ENTER"):
+            self.enter()
+            return None
+        if key in ("LEFT", "h", "BACKSPACE"):
+            self.back()
+            return None
+        if key == "TAB":
+            self.wide_preview = not self.wide_preview
+            return None
+        if key in ("PGDN", "J"):
+            self.scroll_preview(8)
+            return None
+        if key in ("PGUP", "K"):
+            self.scroll_preview(-8)
+            return None
+        if key == " ":
+            self.toggle_select()
+            return None
+        if key == "a":
+            self.select_all_toggle()
+            return None
+        if key == "c":
+            self.clear_selection()
+            return None
+        if key == "r":
+            self.refresh()
+            return None
+        if key == "d":
+            return "download_current"
+        if key == "D":
+            return "download_batch"
+        return None
+
+
+def _read_key(fd: int, *, timeout: float | None = 0.1) -> str | None:
+    """Read a single key or ANSI escape sequence from a raw POSIX tty fd.
+
+    Returns ``None`` when *timeout* expires or a signal (such as ``SIGWINCH``)
+    interrupts the wait so the caller can redraw after terminal resizes.
+    """
+    try:
+        ready, _, _ = select.select([fd], [], [], timeout)
+    except InterruptedError:
+        return None
+    if not ready:
+        return None
+    try:
+        raw = os.read(fd, 1)
+    except InterruptedError:
+        return None
+    if not raw:
+        return "EOF"
+    ch = raw.decode("utf-8", errors="replace")
+    if ch == "\x03":
+        return "CTRL_C"
+    if ch in ("\r", "\n"):
+        return "ENTER"
+    if ch in ("\x7f", "\x08"):
+        return "BACKSPACE"
+    if ch == "\t":
+        return "TAB"
+    if ch == "\x1b":
+        seq = ""
+        while select.select([fd], [], [], 0.03)[0]:
+            nxt = os.read(fd, 1).decode("utf-8", errors="replace")
+            seq += nxt
+            if nxt.isalpha() or nxt == "~":
+                break
+        mapping = {
+            "[A": "UP",
+            "[B": "DOWN",
+            "[C": "RIGHT",
+            "[D": "LEFT",
+            "[5~": "PGUP",
+            "[6~": "PGDN",
+            "[H": "HOME",
+            "[F": "END",
+            "OH": "HOME",
+            "OF": "END",
+        }
+        return mapping.get(seq, "ESC")
+    # Multi-byte UTF-8 character
+    b0 = raw[0]
+    if b0 >= 0xC0:
+        needed = 3 if b0 >= 0xF0 else (2 if b0 >= 0xE0 else 1)
+        buf = bytearray(raw)
+        for _ in range(needed):
+            if select.select([fd], [], [], 0.02)[0]:
+                buf.extend(os.read(fd, 1))
+        return buf.decode("utf-8", errors="replace")
+    return ch
+
+
+def _help_text() -> str:
+    return (
+        "Navigation\n"
+        "  ↑/↓ or j/k        Move cursor\n"
+        "  →/l or Enter      Open folder / toggle wide preview\n"
+        "  ←/h or Backspace  Go to parent folder\n"
+        "  g / G             Jump to top / bottom\n"
+        "  J/K or PgDn/PgUp  Scroll preview pane\n"
+        "  Tab               Toggle wide preview\n"
+        "\n"
+        "Search & Selection\n"
+        "  /                 Filter current folder (subsequence)\n"
+        "  Esc               Clear filter / close wide preview\n"
+        "  Space             Toggle selection on highlighted item\n"
+        "  a                 Toggle select all downloadable in folder\n"
+        "  c                 Clear all selections\n"
+        "\n"
+        "Actions\n"
+        "  d                 Download highlighted item\n"
+        "  D                 Batch download selected items (or current folder)\n"
+        "  r                 Refresh current folder\n"
+        "  ?                 Toggle this help\n"
+        "  q / Ctrl-C        Quit\n"
+    )
+
+
+def _wrap_visual_lines(text: str, width: int) -> list[str]:
+    """Wrap *text* into lines guaranteed to fit within *width* terminal cells."""
+    max_w = max(8, width)
+    out: list[str] = []
+    for raw_line in text.splitlines() or [""]:
+        if not raw_line:
+            out.append("")
+            continue
+        expanded = raw_line.expandtabs(4)
+        cur = ""
+        cur_w = 0
+        for ch in expanded:
+            ch_w = cell_len(ch)
+            if ch_w <= 0:
+                cur += ch
+                continue
+            if cur_w + ch_w > max_w:
+                out.append(cur)
+                cur = ch
+                cur_w = ch_w
+            else:
+                cur += ch
+                cur_w += ch_w
+        out.append(cur)
+    return out
+
+
+def _truncate_cells(text: str, width: int) -> str:
+    """Truncate *text* to fit strictly within *width* terminal cells."""
+    if width <= 0:
+        return ""
+    if cell_len(text) <= width:
+        return text
+    if width == 1:
+        return "…"
+    return set_cell_size(text, width - 1) + "…"
+
+
+def _format_list_row(node: VfsNode, *, is_sel: bool, inner_width: int) -> tuple[str, str, str]:
+    """Format one left-pane row so mark + name + info fit strictly in *inner_width*."""
+    chk = "[x]" if is_sel else (" · " if not node.downloadable else "[ ]")
+    icon = _node_icon(node)
+    info_parts = []
+    if node.badge:
+        info_parts.append(node.badge)
+    sz = _fmt_size(node.size)
+    if sz:
+        info_parts.append(sz)
+    dt = _fmt_short_date(node.timestamp)
+    if dt:
+        info_parts.append(dt)
+    info = " ".join(info_parts)
+
+    # Reserve: mark (3) + gap (1) + optional gap before info (1) + info
+    mark_w = 3
+    avail = max(4, inner_width - mark_w - 1)
+    max_info_w = max(0, min(cell_len(info), avail // 2))
+    info_str = _truncate_cells(info, max_info_w) if max_info_w >= 3 else ""
+    info_w = cell_len(info_str)
+    name_w = max(2, avail - (info_w + 1 if info_w else 0))
+    name_str = _truncate_cells(f"{icon} {node.label}", name_w)
+    return chk, name_str, info_str
+
+
+def _render_rich(state: BrowserState, console: Console) -> Layout:
+    size = shutil.get_terminal_size((console.size.width, console.size.height))
+    term_w = max(24, size.columns)
+    term_h = max(12, size.lines)
+    header_h = 3
+    footer_h = 3
+    body_h = max(6, term_h - header_h - footer_h)
+    inner_h = max(4, body_h - 2)  # top + bottom panel border
+
+    # Split body width explicitly so neither pane can overflow.
+    if state.wide_preview or state.show_help or term_w < 56:
+        left_w = 0
+        right_w = term_w
+    else:
+        left_w = max(24, int(term_w * 0.45))
+        right_w = term_w - left_w
+
+    layout = Layout()
+    layout.split_column(
+        Layout(name="header", size=header_h),
+        Layout(name="body", size=body_h),
+        Layout(name="footer", size=footer_h),
+    )
+
+    sel_count = len(state.selected)
+    header_prefix = "e3:// "
+    header_suffix_parts = []
+    if state.frame.filter_query or state.filtering:
+        header_suffix_parts.append(f"[/{state.frame.filter_query}{'_' if state.filtering else ''}]")
+    if sel_count:
+        header_suffix_parts.append(f"[{sel_count} selected]")
+    header_suffix = ("  " + "  ".join(header_suffix_parts)) if header_suffix_parts else ""
+    header_inner_w = max(10, term_w - 4)  # borders + padding(0, 1)
+    crumbs_budget = max(4, header_inner_w - cell_len(header_prefix) - cell_len(header_suffix))
+    header_text = Text(no_wrap=True, overflow="ellipsis")
+    header_text.append(header_prefix, style="bold cyan")
+    header_text.append(_truncate_cells(state.breadcrumbs, crumbs_budget), style="bold white")
+    if header_suffix:
+        header_text.append(header_suffix, style="bold green" if sel_count else "bold yellow")
+    layout["header"].update(Panel(header_text, border_style="cyan", padding=(0, 1), height=header_h))
+
+    if state.show_help:
+        help_lines = _wrap_visual_lines(_help_text(), max(10, term_w - 6))[:inner_h]
+        layout["body"].update(
+            Panel(
+                Text("\n".join(help_lines), no_wrap=True),
+                title=_truncate_cells("Keybindings (press any key to close)", max(10, term_w - 6)),
+                border_style="magenta",
+                padding=(0, 1),
+                height=body_h,
+            )
+        )
+    else:
+        right_inner_w = max(8, right_w - 4)  # panel borders + padding(0, 1)
+        preview_lines = _wrap_visual_lines(state.current_preview_text(), right_inner_w)
+        max_scroll = max(0, len(preview_lines) - inner_h)
+        if state.preview_scroll > max_scroll:
+            state.preview_scroll = max_scroll
+        visible_preview = preview_lines[state.preview_scroll : state.preview_scroll + inner_h]
+        target = state.highlighted or state.current_node
+        raw_preview_title = f"Preview: {target.label}"
+        if max_scroll > 0:
+            raw_preview_title += f" ({state.preview_scroll + 1}/{len(preview_lines)})"
+        preview_title = _truncate_cells(raw_preview_title, max(8, right_w - 6))
+        preview_panel = Panel(
+            Text("\n".join(visible_preview), no_wrap=True),
+            title=preview_title,
+            border_style="blue",
+            padding=(0, 1),
+            height=body_h,
+        )
+
+        if left_w == 0:
+            layout["body"].update(preview_panel)
+        else:
+            left_inner_w = max(12, left_w - 4)  # borders + left/right padding
+            entries = state.current_entries()
+            state.clamp_cursor()
+            if state.frame.cursor < state.frame.scroll:
+                state.frame.scroll = state.frame.cursor
+            elif state.frame.cursor >= state.frame.scroll + inner_h:
+                state.frame.scroll = state.frame.cursor - inner_h + 1
+            window = entries[state.frame.scroll : state.frame.scroll + inner_h]
+
+            list_lines: list[Text] = []
+            if state.current_error:
+                msg = _truncate_cells(f"Error: {state.current_error}", left_inner_w)
+                list_lines.append(Text(msg, style="bold red", no_wrap=True))
+            elif not entries:
+                empty_msg = "(no matches)" if state.frame.filter_query else "(empty)"
+                list_lines.append(Text(empty_msg, style="dim", no_wrap=True))
+            else:
+                for offset, node in enumerate(window):
+                    idx = state.frame.scroll + offset
+                    is_cur = idx == state.frame.cursor
+                    is_sel = node.id in state.selected
+                    chk, name_str, info_str = _format_list_row(
+                        node, is_sel=is_sel, inner_width=left_inner_w
+                    )
+                    gap_count = max(
+                        1, left_inner_w - cell_len(chk) - 1 - cell_len(name_str) - cell_len(info_str)
+                    ) if info_str else 0
+                    row_style = (
+                        "reverse bold cyan"
+                        if is_cur
+                        else ("green" if is_sel else ("dim" if not node.downloadable else ""))
+                    )
+                    line = Text(no_wrap=True)
+                    line.append(
+                        chk,
+                        style=(
+                            "reverse bold cyan"
+                            if is_cur
+                            else ("bold green" if is_sel else ("dim" if not node.downloadable else ""))
+                        ),
+                    )
+                    line.append(" ", style=row_style if is_cur else "")
+                    line.append(name_str, style=row_style)
+                    if info_str:
+                        line.append(" " * gap_count, style=row_style if is_cur else "")
+                        line.append(info_str, style=row_style if is_cur else "dim")
+                    list_lines.append(line)
+
+            list_body = Text("\n").join(list_lines) if list_lines else Text("")
+            list_title = _truncate_cells(
+                f"{state.current_node.label} ({len(entries)})", max(8, left_w - 6)
+            )
+            layout["body"].split_row(
+                Layout(
+                    Panel(
+                        list_body,
+                        title=list_title,
+                        border_style="cyan",
+                        padding=(0, 1),
+                        height=body_h,
+                    ),
+                    size=left_w,
+                ),
+                Layout(preview_panel, size=right_w),
+            )
+
+    footer_inner_w = max(10, term_w - 4)
+    if state.status:
+        footer_text = Text(_truncate_cells(state.status, footer_inner_w), style="bold yellow", no_wrap=True)
+    else:
+        hints = "↑/↓ move · →/Enter open · ←/h back · Space sel · a all · d dl · D batch · / filter · ? help · q quit"
+        footer_text = Text(_truncate_cells(hints, footer_inner_w), style="dim", no_wrap=True)
+    layout["footer"].update(Panel(footer_text, border_style="dim", padding=(0, 1), height=footer_h))
+    return layout
+
+
+def _prompt_output_dir(default_dir: Path, input_fn: Callable[[str], str] = input) -> Path | None:
+    try:
+        raw = input_fn(f"Download directory [{default_dir}] (empty=default, q=cancel): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if raw.casefold() in ("q", "quit", "cancel"):
+        return None
+    return Path(raw).expanduser() if raw else default_dir
+
+
+def _run_download_action(
+    client: MoodleClient,
+    state: BrowserState,
+    *,
+    batch: bool,
+    console: Console,
+) -> None:
+    if batch:
+        targets = list(state.selected.values()) if state.selected else [state.current_node]
+        label = f"{len(targets)} selected item(s)" if state.selected else state.current_node.label
+    else:
+        target = state.highlighted or state.current_node
+        targets = [target]
+        label = target.label
+
+    out_dir = _prompt_output_dir(state.output_dir)
+    if out_dir is None:
+        state.status = "Download cancelled."
+        return
+    state.output_dir = out_dir
+
+    console.print(f"[cyan]Planning download for {label}...[/cyan]")
+    plan = collect_export_plan(targets, out_dir)
+    if not plan.downloads and not plan.generated:
+        msg = "Nothing downloadable selected."
+        if plan.skipped:
+            msg += f" Skipped: {len(plan.skipped)}"
+        render_message(msg, level="warning")
+        state.status = msg
+        return
+
+    console.print(
+        f"Prepared {len(plan.generated)} text file(s) and {len(plan.downloads)} remote download(s) → {out_dir}"
+    )
+
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}", markup=False),
+        BarColumn(bar_width=24),
+        DownloadColumn(),
+        TransferSpeedColumn(),
+        TimeRemainingColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+    )
+    lock = threading.Lock()
+    dl_tasks: dict[int, Any] = {}
+
+    def on_progress(ev: dict[str, Any]) -> None:
+        with lock:
+            phase, idx = ev.get("phase"), ev["index"]
+            if phase == "start":
+                task = ev["task"]
+                dl_tasks[idx] = progress.add_task(task.dest_path.name, total=task.expected_size or None)
+            elif phase == "bytes" and idx in dl_tasks:
+                tid = dl_tasks[idx]
+                if ev.get("total_bytes") is not None:
+                    progress.update(tid, total=ev["total_bytes"])
+                progress.advance(tid, ev["delta"])
+            elif phase == "retry" and idx in dl_tasks:
+                progress.reset(dl_tasks[idx])
+            elif phase == "done" and idx in dl_tasks:
+                progress.remove_task(dl_tasks.pop(idx))
+
+    with Live(Group(progress), console=console, refresh_per_second=10):
+        res: ExportResult = execute_export_plan(client, plan, out_dir, progress_callback=on_progress)
+
+    summary = (
+        f"Done: {res.downloaded} downloaded, {res.written_files} text written, "
+        f"{res.skipped_existing} skipped (existing), {res.failed} failed"
+    )
+    if res.skipped_items:
+        summary += f", {len(res.skipped_items)} unsupported skipped"
+    level = "error" if res.failed else "success"
+    render_message(summary, level=level, file=sys.stdout)
+    for err in res.errors[:5]:
+        render_message(err, level="warning")
+    state.status = summary
+    if batch and res.failed == 0 and state.selected:
+        state.selected.clear()
+    try:
+        input("\nPress Enter to return to browser...")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
+    """Simple line-based interactive fallback when Rich is unavailable."""
+    while True:
+        entries = state.current_entries()
+        print(f"\n=== e3:// {state.breadcrumbs} ({len(state.selected)} selected) ===")
+        for idx, node in enumerate(entries, start=1):
+            mark = "*" if node.id in state.selected else " "
+            tag = f"[{node.badge}]" if node.badge else ""
+            print(f"  {mark} [{idx}] {node.label} {tag}")
+        if state.status:
+            print(f"  ({state.status})")
+            state.status = ""
+        try:
+            cmd = input("cmd (# open, s# select, p# preview, d# dl, D batch, b back, q quit): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return 0
+        if not cmd or cmd in ("q", "quit", "exit"):
+            return 0
+        if cmd in ("b", "back", ".."):
+            state.back()
+        elif cmd == "D":
+            targets = list(state.selected.values()) if state.selected else [state.current_node]
+            out_dir = _prompt_output_dir(state.output_dir)
+            if out_dir is None:
+                continue
+            plan = collect_export_plan(targets, out_dir)
+            res = execute_export_plan(client, plan, out_dir)
+            print(f"Done: {res.downloaded} downloaded, {res.written_files} written, {res.failed} failed")
+        elif cmd.isdigit():
+            idx = int(cmd) - 1
+            if 0 <= idx < len(entries):
+                node = entries[idx]
+                if node.is_dir and node.children_loader is not None:
+                    state.stack.append(_Frame(node=node))
+                else:
+                    print("\n" + node.load_preview())
+        elif len(cmd) > 1 and cmd[0] in ("s", "p", "d") and cmd[1:].isdigit():
+            idx = int(cmd[1:]) - 1
+            if not (0 <= idx < len(entries)):
+                continue
+            node = entries[idx]
+            if cmd[0] == "p":
+                print("\n" + node.load_preview())
+            elif cmd[0] == "s":
+                if not node.downloadable:
+                    print(f"Cannot select: {node.meta.get('skipped_reason') or 'not downloadable'}")
+                elif node.id in state.selected:
+                    del state.selected[node.id]
+                else:
+                    state.selected[node.id] = node
+            elif cmd[0] == "d":
+                out_dir = _prompt_output_dir(state.output_dir)
+                if out_dir is None:
+                    continue
+                plan = collect_export_plan([node], out_dir)
+                res = execute_export_plan(client, plan, out_dir)
+                print(f"Done: {res.downloaded} downloaded, {res.written_files} written, {res.failed} failed")
+
+
+def _set_input_raw_keep_opost(fd: int) -> None:
+    """Switch *fd* to raw-like input while keeping ``OPOST``/``ONLCR`` output enabled.
+
+    ``tty.setraw`` clears ``OPOST``/``ONLCR``, which stops ``\\n`` from being
+    translated to ``\\r\\n`` and causes Rich's ``Live`` screen output to
+    staircase to the right and scroll the top half off-screen.
+    """
+    attrs = termios.tcgetattr(fd)
+    attrs[0] &= ~(termios.ICRNL | termios.IXON)
+    attrs[1] |= termios.OPOST | termios.ONLCR
+    attrs[3] &= ~(termios.ICANON | termios.ECHO | termios.IEXTEN | termios.ISIG)
+    attrs[6][termios.VMIN] = 1
+    attrs[6][termios.VTIME] = 0
+    termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+
+
+def run_browser(
+    client: MoodleClient,
+    root: VfsNode,
+    *,
+    output_dir: Path | None = None,
+) -> int:
+    """Launch the interactive filesystem browser rooted at *root*."""
+    state = BrowserState(root=root, output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR)
+    if not HAS_RICH:
+        return _run_plain_browser(client, state)
+
+    console = Console(markup=False, highlight=False)
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    resized = threading.Event()
+    old_sigwinch = signal.getsignal(signal.SIGWINCH)
+
+    def _on_sigwinch(_signum: int, _frame: Any) -> None:
+        resized.set()
+
+    signal.signal(signal.SIGWINCH, _on_sigwinch)
+    try:
+        while True:
+            action: str | None = None
+            last_size = shutil.get_terminal_size((console.size.width, console.size.height))
+            _set_input_raw_keep_opost(fd)
+            with Live(
+                _render_rich(state, console),
+                console=console,
+                screen=True,
+                auto_refresh=False,
+                refresh_per_second=15,
+            ) as live:
+                live.update(_render_rich(state, console), refresh=True)
+                while True:
+                    key = _read_key(fd, timeout=0.1)
+                    cur_size = shutil.get_terminal_size((console.size.width, console.size.height))
+                    if resized.is_set() or cur_size != last_size:
+                        resized.clear()
+                        last_size = cur_size
+                        console.clear()
+                        live.update(_render_rich(state, console), refresh=True)
+                    if key is None:
+                        continue
+                    if key == "EOF":
+                        return 0
+                    action = state.handle_key(key)
+                    if action is not None:
+                        break
+                    live.update(_render_rich(state, console), refresh=True)
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+            if action == "quit":
+                return 0
+            if action == "download_current":
+                _run_download_action(client, state, batch=False, console=console)
+            elif action == "download_batch":
+                _run_download_action(client, state, batch=True, console=console)
+    finally:
+        signal.signal(signal.SIGWINCH, old_sigwinch)
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)

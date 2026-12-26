@@ -24,8 +24,28 @@ from pathlib import Path
 from typing import Any
 
 from e3_sdk import _cli_env
+from e3_sdk._cli_browser import run_browser
 from e3_sdk._cli_env import resolve_config, run_with_client, save_login_token
 from e3_sdk._cli_prompt import is_interactive, is_no_input, resolve_course_id, resolve_item
+from e3_sdk._cli_vfs import (
+    build_announcements_root,
+    build_assignments_root,
+    build_calendar_root,
+    build_course_grades_root,
+    build_course_root,
+    build_courses_root,
+    build_domain_courses_root,
+    build_grades_overview_root,
+    build_mail_root,
+    build_materials_root,
+    build_quizzes_root,
+    build_roster_root,
+    build_site_news_root,
+    build_teaching_assignments_root,
+    build_teaching_courses_root,
+    build_teaching_submissions_root,
+    build_workspace_root,
+)
 from e3_sdk._cli_ui import (
     render_archive_summary,
     render_assignments,
@@ -81,6 +101,43 @@ from e3_sdk.domains.teaching import (
 
 def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def _should_use_tui(args: argparse.Namespace) -> bool:
+    return (
+        is_interactive(args)
+        and bool(sys.stdout.isatty())
+        and not getattr(args, "no_tui", False)
+    )
+
+
+def _browser_output_dir(args: argparse.Namespace) -> Path | None:
+    raw = getattr(args, "output", None)
+    return Path(raw) if raw else None
+
+
+def _cmd_browse(args: argparse.Namespace) -> int:
+    if not is_interactive(args) or not sys.stdout.isatty():
+        raise E3Error("Interactive browser requires a TTY (and cannot be used with --no-input or --json).")
+
+    def _run(client: MoodleClient) -> int:
+        if args.course:
+            course_id = resolve_course_id(
+                client,
+                args.course,
+                interactive=True,
+                include_test_zone=args.include_test_zone,
+            )
+            raw = get_enrolled_courses(client, include_test_zone=True, strip_images=True)
+            match = next((parse_course(c) for c in raw if int(c.get("id") or 0) == course_id), None)
+            if match is None:
+                raise E3Error(f"Course {course_id} not found.")
+            root = build_course_root(client, match)
+        else:
+            root = build_workspace_root(client, include_test_zone=args.include_test_zone)
+        return run_browser(client, root, output_dir=_browser_output_dir(args))
+
+    return run_with_client(args, _run)
 
 
 def _course_name_map(client: MoodleClient) -> dict[int, str]:
@@ -240,6 +297,15 @@ def _cmd_auth_logout(args: argparse.Namespace) -> int:
 
 
 def _cmd_courses(args: argparse.Namespace) -> int:
+    if _should_use_tui(args):
+        return run_with_client(
+            args,
+            lambda client: run_browser(
+                client,
+                build_courses_root(client, include_test_zone=args.include_test_zone),
+                output_dir=_browser_output_dir(args),
+            ),
+        )
     raw = run_with_client(
         args,
         lambda client: get_enrolled_courses(
@@ -383,6 +449,15 @@ def _cmd_ws(args: argparse.Namespace) -> int:
 
 
 def _cmd_mail(args: argparse.Namespace) -> int:
+    if _should_use_tui(args):
+        return run_with_client(
+            args,
+            lambda client: run_browser(
+                client,
+                build_mail_root(client, folder=args.folder, limit=args.limit, plugin=args.plugin),
+                output_dir=_browser_output_dir(args),
+            ),
+        )
     result = run_with_client(
         args,
         lambda client: list_mail(client, folder=args.folder, limit=args.limit, plugin=args.plugin),
@@ -399,6 +474,15 @@ def _cmd_mail(args: argparse.Namespace) -> int:
 
 
 def _cmd_calendar(args: argparse.Namespace) -> int:
+    if _should_use_tui(args):
+        return run_with_client(
+            args,
+            lambda client: run_browser(
+                client,
+                build_calendar_root(client, upcoming=args.upcoming, limit=args.limit),
+                output_dir=_browser_output_dir(args),
+            ),
+        )
     data = run_with_client(
         args,
         lambda client: (
@@ -418,6 +502,20 @@ def _cmd_news(args: argparse.Namespace) -> int:
     if args.limit < 1:
         raise E3Error("Limit must be a positive integer.")
     perpage = max(args.limit, 50) if args.all_pages else args.limit
+    if _should_use_tui(args):
+        return run_with_client(
+            args,
+            lambda client: run_browser(
+                client,
+                build_site_news_root(
+                    client,
+                    perpage=perpage,
+                    filter_expired=not args.include_expired,
+                    all_pages=args.all_pages,
+                ),
+                output_dir=_browser_output_dir(args),
+            ),
+        )
     discussions = run_with_client(
         args,
         lambda client: get_site_news(
@@ -438,6 +536,17 @@ def _cmd_news(args: argparse.Namespace) -> int:
 
 def _cmd_materials(args: argparse.Namespace) -> int:
     interactive = is_interactive(args)
+    if _should_use_tui(args):
+        def _browse(client: MoodleClient) -> int:
+            if args.course is None:
+                root = build_domain_courses_root(client, domain="materials")
+            else:
+                course_id = resolve_course_id(client, args.course, interactive=True)
+                course_name = _course_display_name(client, course_id) or str(course_id)
+                root = build_materials_root(client, course_id, label=f"{course_name} / materials")
+            return run_browser(client, root, output_dir=_browser_output_dir(args))
+
+        return run_with_client(args, _browse)
 
     def _fetch(client: MoodleClient) -> tuple[Any, list[dict[str, Any]] | None, str | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
@@ -467,6 +576,31 @@ def _cmd_announcements(args: argparse.Namespace) -> int:
         else:
             render_discussion_posts(posts, discussion_id=args.discussion_id)
         return 0
+    if _should_use_tui(args) and args.topic is None and not args.short:
+        def _browse(client: MoodleClient) -> int:
+            if args.course is None:
+                root = build_announcements_root(
+                    client,
+                    course_id=None,
+                    include_qa=args.qa,
+                    filter_expired=not args.include_expired,
+                    all_pages=args.all_pages,
+                    label="announcements",
+                )
+            else:
+                course_id = resolve_course_id(client, args.course, interactive=True)
+                course_name = _course_display_name(client, course_id) or str(course_id)
+                root = build_announcements_root(
+                    client,
+                    course_id=course_id,
+                    include_qa=args.qa,
+                    filter_expired=not args.include_expired,
+                    all_pages=args.all_pages,
+                    label=f"{course_name} / announcements",
+                )
+            return run_browser(client, root, output_dir=_browser_output_dir(args))
+
+        return run_with_client(args, _browse)
     interactive = is_interactive(args)
 
     if args.course is None:
@@ -565,6 +699,26 @@ def _cmd_announcements(args: argparse.Namespace) -> int:
 
 def _cmd_assignments(args: argparse.Namespace) -> int:
     interactive = is_interactive(args)
+    if _should_use_tui(args):
+        def _browse(client: MoodleClient) -> int:
+            if args.course is None:
+                root = build_domain_courses_root(
+                    client,
+                    domain="assignments",
+                    include_status=not args.no_status,
+                )
+            else:
+                course_id = resolve_course_id(client, args.course, interactive=True)
+                course_name = _course_display_name(client, course_id) or str(course_id)
+                root = build_assignments_root(
+                    client,
+                    course_id,
+                    include_status=not args.no_status,
+                    label=f"{course_name} / assignments",
+                )
+            return run_browser(client, root, output_dir=_browser_output_dir(args))
+
+        return run_with_client(args, _browse)
 
     def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]], str | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
@@ -589,6 +743,17 @@ def _cmd_quizzes(args: argparse.Namespace) -> int:
         else:
             render_quiz_review(review, attempt_id=attempt_id)
         return 0
+    if _should_use_tui(args) and args.review is None:
+        def _browse(client: MoodleClient) -> int:
+            if args.course is None:
+                root = build_domain_courses_root(client, domain="quizzes")
+            else:
+                course_id = resolve_course_id(client, args.course, interactive=True)
+                course_name = _course_display_name(client, course_id) or str(course_id)
+                root = build_quizzes_root(client, course_id, label=f"{course_name} / quizzes")
+            return run_browser(client, root, output_dir=_browser_output_dir(args))
+
+        return run_with_client(args, _browse)
     interactive = is_interactive(args)
 
     def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]], str | None, int | None, dict[str, Any] | None]:
@@ -637,6 +802,28 @@ def _cmd_quizzes(args: argparse.Namespace) -> int:
 
 
 def _cmd_grades(args: argparse.Namespace) -> int:
+    if _should_use_tui(args):
+        def _browse(client: MoodleClient) -> int:
+            if args.course is None:
+                root = build_grades_overview_root(
+                    client,
+                    include_hidden=not args.no_hidden,
+                    include_categories=args.include_categories,
+                )
+            else:
+                course_id = resolve_course_id(client, args.course, interactive=True)
+                course_name = _course_display_name(client, course_id) or str(course_id)
+                root = build_course_grades_root(
+                    client,
+                    course_id,
+                    course_name=course_name,
+                    include_hidden=not args.no_hidden,
+                    include_categories=args.include_categories,
+                    label=f"{course_name} / grades",
+                )
+            return run_browser(client, root, output_dir=_browser_output_dir(args))
+
+        return run_with_client(args, _browse)
     if args.course is None:
         def _fetch_overview(client: MoodleClient) -> tuple[list[dict[str, Any]], dict[int, str]]:
             grades = get_overview_grades(client)
@@ -671,6 +858,16 @@ def _cmd_grades(args: argparse.Namespace) -> int:
 
 
 def _cmd_teaching_courses(args: argparse.Namespace) -> int:
+    if _should_use_tui(args):
+        return run_with_client(
+            args,
+            lambda client: run_browser(
+                client,
+                build_teaching_courses_root(client, include_test_zone=args.include_test_zone),
+                output_dir=_browser_output_dir(args),
+            ),
+        )
+
     def _fetch(client: MoodleClient) -> list[dict[str, Any]]:
         raw = get_enrolled_courses(client, include_test_zone=args.include_test_zone, strip_images=True)
         parsed = [parse_course(c) for c in raw]
@@ -700,6 +897,21 @@ def _cmd_teaching_courses(args: argparse.Namespace) -> int:
 
 def _cmd_teaching_roster(args: argparse.Namespace) -> int:
     interactive = is_interactive(args)
+    if _should_use_tui(args):
+        def _browse(client: MoodleClient) -> int:
+            if args.course is None:
+                root = build_domain_courses_root(
+                    client,
+                    domain="roster",
+                    teaching_only=True,
+                )
+            else:
+                course_id = resolve_course_id(client, args.course, interactive=True)
+                course_name = _course_display_name(client, course_id) or str(course_id)
+                root = build_roster_root(client, course_id, label=f"{course_name} / roster")
+            return run_browser(client, root, output_dir=_browser_output_dir(args))
+
+        return run_with_client(args, _browse)
 
     def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]], str | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
@@ -717,6 +929,58 @@ def _cmd_teaching_roster(args: argparse.Namespace) -> int:
 
 def _cmd_teaching_submissions(args: argparse.Namespace) -> int:
     interactive = is_interactive(args)
+    if _should_use_tui(args):
+        def _browse(client: MoodleClient) -> int:
+            if args.course is None:
+                root = build_domain_courses_root(
+                    client,
+                    domain="submissions",
+                    teaching_only=True,
+                    fetch_statuses=args.with_statuses,
+                )
+            else:
+                course_id = resolve_course_id(client, args.course, interactive=True)
+                course_name = _course_display_name(client, course_id) or str(course_id)
+                raw_assignment = args.assignment
+                if raw_assignment is None:
+                    root = build_teaching_assignments_root(
+                        client,
+                        course_id,
+                        fetch_statuses=args.with_statuses,
+                        label=f"{course_name} / submissions",
+                    )
+                elif raw_assignment.strip().isdigit():
+                    assign_id = int(raw_assignment.strip())
+                    root = build_teaching_submissions_root(
+                        client,
+                        course_id,
+                        assign_id,
+                        fetch_statuses=args.with_statuses,
+                        label=f"{course_name} / {assign_id}",
+                    )
+                else:
+                    assignments = get_course_assignments(client, course_id, include_status=False)
+                    selected = resolve_item(
+                        assignments,
+                        raw_assignment,
+                        interactive=True,
+                        title=f"Select an assignment ({course_name})",
+                        label_fn=lambda a: str(a.get("name") or a.get("id") or "-"),
+                        id_fn=lambda a: a.get("id"),
+                        kind="assignment",
+                    )
+                    assign_id = int(selected["id"])
+                    assign_name = str(selected.get("name") or assign_id)
+                    root = build_teaching_submissions_root(
+                        client,
+                        course_id,
+                        assign_id,
+                        fetch_statuses=args.with_statuses,
+                        label=f"{course_name} / {assign_name}",
+                    )
+            return run_browser(client, root, output_dir=_browser_output_dir(args))
+
+        return run_with_client(args, _browse)
 
     def _fetch(client: MoodleClient) -> tuple[dict[str, Any], str | None, str | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
@@ -788,6 +1052,19 @@ def _add_auth_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--username", help="Username for token login (or E3_USERNAME env)")
 
 
+def _add_browser_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--no-tui",
+        action="store_true",
+        help="Disable interactive filesystem browser and print static output",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        help="Default download directory for the interactive browser (default: ~/Downloads)",
+    )
+
+
 def _cmd_completion(args: argparse.Namespace) -> int:
     print(shell_script(args.shell), end="")
     return 0
@@ -837,8 +1114,16 @@ def build_parser() -> argparse.ArgumentParser:
     _add_site_args(p_auth_logout)
     p_auth_logout.set_defaults(func=_cmd_auth_logout)
 
+    p_browse = sub.add_parser("browse", help="Open interactive Superfile-style browser over all E3 content")
+    _add_auth_args(p_browse)
+    p_browse.add_argument("course", nargs="?", metavar="COURSE", help="Optional course ID or query to open directly")
+    p_browse.add_argument("--include-test-zone", action="store_true", help="Include ICT.0112-NN test zone")
+    p_browse.add_argument("-o", "--output", help="Default download directory (default: ~/Downloads)")
+    p_browse.set_defaults(func=_cmd_browse)
+
     p_courses = sub.add_parser("courses", help="List enrolled courses with parsed archive paths")
     _add_auth_args(p_courses)
+    _add_browser_args(p_courses)
     p_courses.add_argument("--include-test-zone", action="store_true", help="Include ICT.0112-NN test zone")
     p_courses.add_argument("--json", action="store_true", help="Output JSON")
     p_courses.set_defaults(func=_cmd_courses)
@@ -874,6 +1159,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mail = sub.add_parser("mail", help="List internal mail index (does not open messages)")
     _add_auth_args(p_mail)
+    _add_browser_args(p_mail)
     p_mail.add_argument("--folder", default="inbox", help="Mail folder (inbox, sent, starred, ...)")
     p_mail.add_argument("--limit", type=int, default=30, help="Max messages to list")
     p_mail.add_argument("--plugin", help="Override mail plugin (dcpcmail or local_mail)")
@@ -882,6 +1168,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cal = sub.add_parser("calendar", help="List action or upcoming calendar events")
     _add_auth_args(p_cal)
+    _add_browser_args(p_cal)
     p_cal.add_argument("--upcoming", action="store_true", help="Fetch upcoming view instead of action events")
     p_cal.add_argument("--limit", type=int, default=50, help="Max action events to return")
     p_cal.add_argument("--json", action="store_true", help="Output JSON")
@@ -889,6 +1176,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_news = sub.add_parser("news", help="List site-wide announcements (forumid=1)")
     _add_auth_args(p_news)
+    _add_browser_args(p_news)
     p_news.add_argument("--limit", type=int, default=20, help="Max announcements per page")
     p_news.add_argument("--posts", action="store_true", help="Include post contents")
     p_news.add_argument("--include-expired", action="store_true", help="Include expired announcements")
@@ -898,6 +1186,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_materials = sub.add_parser("materials", help="List course materials, links, pages, and skipped videos")
     _add_auth_args(p_materials)
+    _add_browser_args(p_materials)
     p_materials.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
     p_materials.add_argument("--pages", action="store_true", help="Fetch Moodle page bodies")
     p_materials.add_argument("--json", action="store_true", help="Output JSON")
@@ -905,6 +1194,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ann = sub.add_parser("announcements", help="List announcements across all courses or a single course")
     _add_auth_args(p_ann)
+    _add_browser_args(p_ann)
     p_ann.add_argument("course", nargs="?", metavar="COURSE", help="Optional course ID or subsequence query (omit for all courses)")
     p_ann.add_argument("--qa", action="store_true", help="Include general and Q&A forums")
     p_ann.add_argument("--posts", action="store_true", help="Include post contents")
@@ -918,6 +1208,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_assign = sub.add_parser("assignments", help="List course assignments and submission status")
     _add_auth_args(p_assign)
+    _add_browser_args(p_assign)
     p_assign.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
     p_assign.add_argument("--no-status", action="store_true", help="Skip fetching submission statuses")
     p_assign.add_argument("--json", action="store_true", help="Output JSON")
@@ -925,6 +1216,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_quiz = sub.add_parser("quizzes", help="List course quizzes, attempts, or review an attempt")
     _add_auth_args(p_quiz)
+    _add_browser_args(p_quiz)
     p_quiz.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
     p_quiz.add_argument("--attempts", action="store_true", help="Show attempt list per quiz")
     p_quiz.add_argument("--review", nargs="?", const="", metavar="ATTEMPT_ID_OR_QUIZ", help="Read-only review by attempt ID, quiz name, or interactive selection")
@@ -933,6 +1225,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_grades = sub.add_parser("grades", help="Show grade overview or single-course grade items")
     _add_auth_args(p_grades)
+    _add_browser_args(p_grades)
     p_grades.add_argument("course", nargs="?", metavar="COURSE", help="Optional course ID or subsequence query")
     p_grades.add_argument("--no-hidden", action="store_true", help="Exclude hidden grade items")
     p_grades.add_argument("--include-categories", action="store_true", help="Include category rows")
@@ -944,18 +1237,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_t_courses = teaching_sub.add_parser("courses", help="List courses where you have teaching permissions")
     _add_auth_args(p_t_courses)
+    _add_browser_args(p_t_courses)
     p_t_courses.add_argument("--include-test-zone", action="store_true", help="Include ICT.0112-NN test zone")
     p_t_courses.add_argument("--json", action="store_true", help="Output JSON")
     p_t_courses.set_defaults(func=_cmd_teaching_courses)
 
     p_t_roster = teaching_sub.add_parser("roster", help="List enrolled course roster (teacher/TA)")
     _add_auth_args(p_t_roster)
+    _add_browser_args(p_t_roster)
     p_t_roster.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
     p_t_roster.add_argument("--json", action="store_true", help="Output JSON")
     p_t_roster.set_defaults(func=_cmd_teaching_roster)
 
     p_t_subs = teaching_sub.add_parser("submissions", help="List assignment submission bundle (teacher/TA)")
     _add_auth_args(p_t_subs)
+    _add_browser_args(p_t_subs)
     p_t_subs.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
     p_t_subs.add_argument("assignment", nargs="?", metavar="ASSIGNMENT", help="Assignment ID or name query")
     p_t_subs.add_argument("--with-statuses", action="store_true", help="Fetch per-student submission status details")

@@ -1,0 +1,429 @@
+"""Tests for the Superfile-style interactive browser, VFS nodes, and CLI dispatch."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from e3_sdk import _cli_vfs, cli
+from e3_sdk._cli_browser import BrowserState
+from e3_sdk._cli_vfs import (
+    VfsNode,
+    build_announcements_root,
+    build_assignments_root,
+    build_course_grades_root,
+    build_grades_overview_root,
+    build_mail_root,
+    build_materials_root,
+    build_quizzes_root,
+    build_workspace_root,
+    collect_export_plan,
+    execute_export_plan,
+)
+from e3_sdk.domains.materials import CourseMaterials, MaterialFile, MaterialItem
+
+
+class _FakeClient:
+    base_url = "https://e3.example"
+
+    def __init__(self) -> None:
+        self.downloaded: list[tuple[str, Path]] = []
+
+    def download_stream(self, url: str, dest: Path, chunk_size: int = 1024, **kw: Any) -> int:
+        content = f"bytes:{url}".encode("utf-8")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(content)
+        self.downloaded.append((url, dest))
+        return len(content)
+
+
+def _sample_materials() -> CourseMaterials:
+    slide = MaterialFile(
+        key="k1",
+        filename="week1.pdf",
+        filepath="/",
+        url="https://e3.example/webservice/pluginfile.php/1/week1.pdf",
+        size=100,
+        ext="pdf",
+        kind="pdf",
+        is_video=False,
+        timemodified=1700000000,
+    )
+    return CourseMaterials(
+        course_id=42,
+        sections=[],
+        items=[
+            MaterialItem(
+                cmid=101,
+                instance=1,
+                modname="resource",
+                kind="resource",
+                title="Week 1 Slides",
+                section_id=1,
+                section_name="Week 1",
+                visible=True,
+                description="<p>Intro slides</p>",
+                afterlink="",
+                url=None,
+                href=None,
+                files=[slide],
+                intro_files=[],
+                dates={},
+                raw_dates=[],
+                timemodified=1700000000,
+            ),
+            MaterialItem(
+                cmid=102,
+                instance=2,
+                modname="supervideo",
+                kind="video",
+                title="Recorded Lecture",
+                section_id=1,
+                section_name="Week 1",
+                visible=True,
+                description="",
+                afterlink="",
+                url=None,
+                href="https://e3.example/mod/supervideo/view.php?id=102",
+                files=[],
+                intro_files=[],
+                dates={},
+                raw_dates=[],
+                timemodified=0,
+                skipped_reason="mod_supervideo exposes no read-only source URL",
+            ),
+            MaterialItem(
+                cmid=103,
+                instance=3,
+                modname="url",
+                kind="url",
+                title="Course Website",
+                section_id=1,
+                section_name="Week 1",
+                visible=True,
+                description="<p>External site</p>",
+                afterlink="",
+                url="https://example.edu",
+                href="https://example.edu",
+                files=[],
+                intro_files=[],
+                dates={},
+                raw_dates=[],
+                timemodified=0,
+            ),
+        ],
+        folders=[],
+        resources=[],
+        urls=[],
+        pages=[],
+        labels=[],
+        supervideo_items=[],
+    )
+
+
+def test_workspace_root_contains_archive_domains():
+    root = build_workspace_root(_FakeClient())
+    labels = [n.label for n in root.load_children()]
+    assert labels == ["courses", "announcements", "grades", "site_news", "mail", "calendar"]
+
+
+def test_materials_vfs_and_selective_export(tmp_path: Path):
+    client = _FakeClient()
+    mat_root = build_materials_root(client, 42, materials=_sample_materials())
+    sections = mat_root.load_children()
+    assert len(sections) == 1
+    assert sections[0].label == "Week 1"
+
+    items = sections[0].load_children()
+    assert [it.label for it in items] == ["Week 1 Slides", "Recorded Lecture", "Course Website"]
+    assert items[1].downloadable is False
+    assert "SKIP" in items[1].badge
+    assert "mod_supervideo" in items[1].load_preview()
+
+    plan = collect_export_plan(items, tmp_path)
+    assert len(plan.downloads) == 1
+    assert any(g.dest_path.name == "link.md" for g in plan.generated)
+    assert any(g.dest_path.name == "intro.md" for g in plan.generated)
+    assert len(plan.skipped) == 1
+    assert "Recorded Lecture" in plan.skipped[0]
+
+    res = execute_export_plan(client, plan, tmp_path)
+    assert res.downloaded == 1
+    assert res.written_files == 2
+    assert res.failed == 0
+    assert (tmp_path / "101_Week 1 Slides" / "week1.pdf").exists()
+    assert (tmp_path / "103_Course Website" / "link.md").read_text(encoding="utf-8").find("https://example.edu") != -1
+
+
+def test_grades_announcements_assignments_quizzes_mail_roots(monkeypatch, tmp_path: Path):
+    client = _FakeClient()
+
+    monkeypatch.setattr(
+        _cli_vfs,
+        "get_overview_grades",
+        lambda c: [{"courseid": 42, "grade_decoded": "95.00", "is_graded": True}],
+    )
+    monkeypatch.setattr(
+        _cli_vfs,
+        "get_enrolled_courses",
+        lambda c, **kw: [{"id": 42, "shortname": "CS101_1141", "fullname": "CS101 Algorithms"}],
+    )
+    monkeypatch.setattr(
+        _cli_vfs,
+        "get_course_grade_items",
+        lambda c, cid, **kw: [
+            {"itemname": "Midterm", "gradeformatted": "90", "rangeformatted": "0-100", "percentageformatted": "90%", "weightformatted": "40%", "gradeishidden": False}
+        ],
+    )
+    grades_overview = build_grades_overview_root(client)
+    courses = grades_overview.load_children()
+    assert len(courses) == 1
+    assert courses[0].badge == "95.00"
+    grade_items = courses[0].load_children()
+    assert grade_items[0].label == "Midterm"
+
+    grade_plan = collect_export_plan([courses[0]], tmp_path / "g")
+    grade_res = execute_export_plan(client, grade_plan, tmp_path / "g")
+    assert grade_res.written_files == 2
+
+    monkeypatch.setattr(
+        _cli_vfs,
+        "get_all_announcements",
+        lambda c, **kw: [
+            {"discussion": 7, "course_id": 42, "course_name": "Algorithms", "subject": "HW1", "author_clean": "TA", "post_time": 1700000000}
+        ],
+    )
+    monkeypatch.setattr(
+        _cli_vfs,
+        "get_discussion_posts",
+        lambda c, did: [{"id": 1, "depth": 0, "author_clean": "TA", "created": 1700000000, "message": "<p>Hello</p>", "attachments": []}],
+    )
+    ann_root = build_announcements_root(client, course_id=None)
+    discs = ann_root.load_children()
+    assert len(discs) == 1
+    assert "Hello" in discs[0].load_preview()
+
+    monkeypatch.setattr(
+        _cli_vfs,
+        "get_course_assignments",
+        lambda c, cid, **kw: [
+            {"id": 5, "name": "Lab 1", "state": "todo", "duedate": 1700000000, "intro": "<p>Do lab</p>", "intro_attachments": []}
+        ],
+    )
+    assign_root = build_assignments_root(client, 42)
+    assigns = assign_root.load_children()
+    assert assigns[0].label == "Lab 1"
+    assert "Do lab" in assigns[0].load_preview()
+
+    monkeypatch.setattr(
+        _cli_vfs,
+        "get_course_quizzes",
+        lambda c, cid, **kw: [
+            {"id": 8, "name": "Quiz 1", "state": "finished", "attempts_list": [{"id": 500, "attempt": 1, "state": "finished", "sumgrades": 9.0}]}
+        ],
+    )
+    monkeypatch.setattr(
+        _cli_vfs,
+        "get_attempt_review",
+        lambda c, aid: {"attempt": {"state": "finished"}, "grade": 90, "questions": [{"slot": 1, "type": "multichoice", "status": "Correct", "mark": "1"}]},
+    )
+    quiz_root = build_quizzes_root(client, 42)
+    quizzes = quiz_root.load_children()
+    attempts = quizzes[0].load_children()
+    assert "Correct" in attempts[0].load_preview()
+    q_plan = collect_export_plan([quizzes[0]], tmp_path / "q")
+    names = {g.dest_path.name for g in q_plan.generated}
+    assert {"quiz.md", "attempt_1.json", "attempt_1_review.json"} <= names
+
+    monkeypatch.setattr(
+        _cli_vfs,
+        "list_mail",
+        lambda c, **kw: {
+            "folder": "inbox",
+            "messages": [{"subject": "Welcome", "sender": {"fullname": "Admin"}, "course": {"shortname": "CS101"}, "unread": True, "time": 1700000000, "attachments": 0}],
+        },
+    )
+    mail_root = build_mail_root(client)
+    mails = mail_root.load_children()
+    assert mails[0].downloadable is False
+    assert "preserve read state" in mails[0].load_preview()
+    m_plan = collect_export_plan([mail_root], tmp_path / "m")
+    assert any(g.dest_path.name == "inbox.json" for g in m_plan.generated)
+
+
+def test_browser_state_navigation_filter_and_selection():
+    leaf_a = VfsNode(id="a", label="Alpha Guide.pdf", kind="file", badge="PDF", preview_loader=lambda: "line\n" * 20)
+    leaf_b = VfsNode(id="b", label="Beta Video", kind="supervideo", badge="SKIP", downloadable=False)
+    sub = VfsNode(id="sub", label="Week 1", kind="section", is_dir=True, children_loader=lambda: [leaf_a, leaf_b])
+    root = VfsNode(id="root", label="root", kind="dir", is_dir=True, children_loader=lambda: [sub])
+
+    state = BrowserState(root=root)
+    assert state.breadcrumbs == "root"
+    state.handle_key("ENTER")
+    assert state.breadcrumbs == "root / Week 1"
+    assert len(state.current_entries()) == 2
+
+    # Select first item (advances cursor to second)
+    state.handle_key(" ")
+    assert "a" in state.selected
+    assert state.highlighted is leaf_b
+
+    # Non-downloadable cannot be selected
+    state.handle_key(" ")
+    assert "b" not in state.selected
+    assert "Cannot select" in state.status
+
+    # Select-all toggles only downloadable items
+    state.handle_key("a")
+    assert "a" not in state.selected
+    state.handle_key("a")
+    assert "a" in state.selected
+
+    # Filter narrows list
+    state.handle_key("/")
+    for ch in "alp":
+        state.handle_key(ch)
+    state.handle_key("ENTER")
+    assert [n.id for n in state.current_entries()] == ["a"]
+    state.handle_key("ESC")
+    assert len(state.current_entries()) == 2
+
+    # Preview scroll and wide preview
+    state.handle_key("J")
+    assert state.preview_scroll == 8
+    state.handle_key("K")
+    assert state.preview_scroll == 0
+    state.handle_key("TAB")
+    assert state.wide_preview is True
+    state.handle_key("h")
+    assert state.wide_preview is False
+
+    # Download / batch / quit actions
+    assert state.handle_key("d") == "download_current"
+    assert state.handle_key("D") == "download_batch"
+    assert state.handle_key("q") == "quit"
+
+    # Help overlay
+    state.handle_key("?")
+    assert state.show_help is True
+    state.handle_key("x")
+    assert state.show_help is False
+
+    # Back returns to parent
+    state.handle_key("h")
+    assert state.breadcrumbs == "root"
+
+
+def test_cli_tui_dispatch_and_no_tui_bypass(monkeypatch, tmp_path: Path):
+    seen: list[tuple[str, Path | None]] = []
+
+    monkeypatch.setattr(cli, "run_with_client", lambda args, fn: fn(_FakeClient()))
+    monkeypatch.setattr(
+        cli,
+        "run_browser",
+        lambda client, root, *, output_dir=None: (seen.append((root.label, output_dir)) or 0),
+    )
+    monkeypatch.setattr(
+        cli,
+        "get_enrolled_courses",
+        lambda client, **kw: [{"id": 42, "shortname": "1141.CS101", "fullname": "1141.CS101.Algorithms"}],
+    )
+    monkeypatch.setattr(cli, "_should_use_tui", lambda args: not getattr(args, "no_tui", False) and not getattr(args, "json", False))
+    monkeypatch.setattr(cli, "is_interactive", lambda args: not getattr(args, "no_input", False))
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+
+    assert cli.main(["browse", "-o", str(tmp_path)]) == 0
+    assert cli.main(["grades", "-o", str(tmp_path)]) == 0
+    assert cli.main(["announcements"]) == 0
+    assert cli.main(["materials"]) == 0
+    assert cli.main(["materials", "42"]) == 0
+    assert cli.main(["assignments"]) == 0
+    assert cli.main(["quizzes"]) == 0
+    assert cli.main(["teaching", "roster"]) == 0
+    assert cli.main(["teaching", "submissions"]) == 0
+    assert [label for label, _ in seen] == [
+        "e3",
+        "grades",
+        "announcements",
+        "materials",
+        "Algorithms / materials",
+        "assignments",
+        "quizzes",
+        "roster",
+        "submissions",
+    ]
+    assert seen[0][1] == tmp_path
+
+    # Default download directory is ~/Downloads
+    from e3_sdk import _cli_browser
+
+    assert _cli_browser._DEFAULT_DOWNLOAD_DIR == Path.home() / "Downloads"
+
+    # --no-tui falls back to static renderer
+    monkeypatch.setattr(cli, "get_overview_grades", lambda client: [{"courseid": 42, "grade_decoded": "95.00", "is_graded": True}])
+    seen.clear()
+    assert cli.main(["grades", "--no-tui"]) == 0
+    assert seen == []
+
+
+def test_render_rich_respects_terminal_bounds_and_resize(monkeypatch):
+    pytest.importorskip("rich")
+    import os
+    from rich.cells import cell_len
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    long_item = VfsNode(
+        id="long",
+        label="這是一個非常非常長的中文課程檔案名稱_with_extra_long_suffix_1234567890.pdf",
+        kind="file",
+        badge="INTRO/SLIDES",
+        size=12 * 1024 * 1024,
+        timestamp=1700000000,
+        preview_loader=lambda: "這是一段很長的預覽內容 " * 40,
+    )
+    root = VfsNode(id="r", label="超長根目錄名稱" * 6, kind="dir", is_dir=True, children_loader=lambda: [long_item])
+    state = BrowserState(root=root)
+
+    for cols, lines in ((100, 28), (72, 20), (48, 16)):
+        monkeypatch.setattr(_cli_browser.shutil, "get_terminal_size", lambda fallback, _c=cols, _l=lines: os.terminal_size((_c, _l)))
+        console = Console(width=cols, height=lines, force_terminal=True, color_system=None, record=True)
+        layout = _cli_browser._render_rich(state, console)
+        with console.capture() as cap:
+            console.print(layout, end="")
+        rendered_lines = cap.get().splitlines()
+        assert len(rendered_lines) == lines, f"expected {lines} lines for {cols}x{lines}, got {len(rendered_lines)}"
+        for line in rendered_lines:
+            assert cell_len(line) <= cols, f"line overflowed {cols} cells: {cell_len(line)} > {cols}"
+
+
+def test_set_input_raw_keep_opost_preserves_onlcr(monkeypatch):
+    import termios
+
+    from e3_sdk import _cli_browser
+
+    saved: list[Any] = []
+    initial = [
+        termios.ICRNL | termios.IXON,
+        0,  # even if OPOST/ONLCR were off, helper enables them
+        0,
+        termios.ICANON | termios.ECHO | termios.IEXTEN | termios.ISIG,
+        0,
+        0,
+        [0] * 32,
+    ]
+    monkeypatch.setattr(_cli_browser.termios, "tcgetattr", lambda fd: [x[:] if isinstance(x, list) else x for x in initial])
+    monkeypatch.setattr(_cli_browser.termios, "tcsetattr", lambda fd, when, attrs: saved.append(attrs))
+
+    _cli_browser._set_input_raw_keep_opost(0)
+    assert len(saved) == 1
+    iflag, oflag, _cflag, lflag, _ispeed, _ospeed, cc = saved[0]
+    assert not (iflag & (termios.ICRNL | termios.IXON))
+    assert (oflag & termios.OPOST) and (oflag & termios.ONLCR)
+    assert not (lflag & (termios.ICANON | termios.ECHO | termios.IEXTEN | termios.ISIG))
+    assert cc[termios.VMIN] == 1
+    assert cc[termios.VTIME] == 0

@@ -10,7 +10,8 @@ Headless `argparse`-based CLI entrypoint installed as the `e3` command with opti
 - `e3 sso`: completes the SSO callback flow and saves the token and site by default. Use `--no-save` or `--print-token` for one-off and shell use.
 - `e3 auth status`: shows the selected site, env-file path, and whether a token/password is saved without revealing credential values.
 - `e3 auth logout`: clears the saved token, username, and password while preserving site settings and unrelated env-file entries.
-- `e3 courses`: lists enrolled courses with parsed semester/code archive paths (`ICT.0112-NN` excluded unless `--include-test-zone`).
+- `e3 browse [course]`: opens the Superfile-style interactive dual-pane browser over the full E3 virtual filesystem (`courses`, `announcements`, `grades`, `site_news`, `mail`, `calendar`), or directly inside a single course when provided. Supports `-o/--output` to set the default download directory.
+- `e3 courses`: lists enrolled courses with parsed semester/code archive paths (`ICT.0112-NN` excluded unless `--include-test-zone`). On an interactive TTY, opens the filesystem browser unless `--no-tui` or `--json` is passed.
 - `e3 archive`: runs `CourseArchiver` with bounded concurrency (`--workers 4`), incremental `updates_since` state (`--full` to bypass), and batched `[course](type): msg` Git commits (`--no-git` to disable).
 - `e3 ws <wsfunction> [key=value ...]`: direct read-only Web Service caller (replaces `scripts/e3-ws.py` with `assert_read_only` protection).
 - `e3 mail`: lists internal mail index without opening messages (preserves server-side unread state).
@@ -52,7 +53,7 @@ Add the matching command to your shell startup file to enable it in future sessi
 
 All site/auth subcommands accept `--env-file <PATH>`, `--no-env-file`, and `--no-input` (or `E3_NO_INPUT=1`). Precedence is `CLI flags > os.environ > env file > default (nycu)`.
 
-Passing `--no-input`, setting `E3_NO_INPUT=1`, passing `--json`, or running with a non-TTY `stdin` disables all interactive prompts and selection menus across `login`, `sso`, and course-scoped query commands.
+Passing `--no-input`, setting `E3_NO_INPUT=1`, passing `--json`, or running with a non-TTY `stdin`/`stdout` disables all interactive prompts, selection menus, and the interactive filesystem browser across `login`, `sso`, `browse`, and query commands. Pass `--no-tui` to force static output on a TTY, or `-o/--output <DIR>` to set the default download directory for the browser.
 
 `e3 login` and `e3 sso` save `E3_TOKEN` and site selection by default. `--print-token` disables all persistence and writes only the token to stdout; `--no-save` authenticates without persisting. Use `e3 auth status` to inspect saved state and `e3 auth logout` to clear token, username, and password.
 
