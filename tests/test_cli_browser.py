@@ -1360,3 +1360,451 @@ def test_bare_e3_pty_smoke(tmp_path: Path):
     assert rc == 0
     assert "Traceback" not in out
     assert "usage: e3" in out
+
+
+def test_syntax_highlighting_json_and_code_with_fallback(monkeypatch):
+    pytest.importorskip("rich")
+    import os
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_preview import PreviewPayload
+
+    monkeypatch.setattr(
+        _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((90, 22))
+    )
+    console = Console(width=90, height=22, force_terminal=True, color_system="truecolor")
+
+    json_node = VfsNode(
+        id="j_color",
+        label="course.json",
+        kind="meta",
+        rel_path="course.json",
+        preview_loader=lambda: json.dumps({"title": "**keep_literal**", "count": 42}, indent=2),
+    )
+    py_node = VfsNode(
+        id="py_1",
+        label="main.py",
+        kind="file",
+        rel_path="main.py",
+        preview_loader=lambda: "def hello(name: str) -> str:\n    return f'hi {name}'\n",
+    )
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [json_node, py_node])
+    state = BrowserState(root=root)
+
+    # JSON gets ANSI color highlighting while preserving literal **keep_literal**
+    frame = _cli_browser._render_frame(state, console)
+    assert "\x1b[94m" in frame or "\x1b[38;" in frame or "\x1b[34m" in frame or "\x1b[92m" in frame
+    grid = _apply_ansi_to_grid(frame, 90, 22)
+    assert "**keep_literal**" in _grid_text(grid)
+    assert "[json]" in _grid_text(grid)
+    _assert_frame_borders(grid, 90, 22, dual=True)
+
+    # Raw mode disables syntax coloring
+    state.handle_key("m")
+    raw_frame = _cli_browser._render_frame(state, console)
+    raw_grid = _apply_ansi_to_grid(raw_frame, 90, 22)
+    assert "[RAW]" in _grid_text(raw_grid)
+    assert "[json]" not in _grid_text(raw_grid)
+
+    # Remote syntax payload for .py highlights and falls back cleanly on render error
+    state.handle_key("m")
+    state.handle_key("DOWN")
+
+    class _PayloadLoader:
+        def get_children_state(self, node):
+            return ("ready", [json_node, py_node], None)
+
+        def get_preview_state(self, node):
+            return ("ready", py_node.load_preview())
+
+        def get_preview_payload(self, node):
+            if node.id == "py_1":
+                return PreviewPayload(
+                    text=py_node.load_preview(),
+                    mode="syntax",
+                    lexer="python",
+                    badge="python",
+                )
+            return None
+
+        def schedule_preload(self, reqs):
+            pass
+
+    state.loader = _PayloadLoader()  # type: ignore[assignment]
+    py_frame = _cli_browser._render_frame(state, console)
+    assert "[python]" in _grid_text(_apply_ansi_to_grid(py_frame, 90, 22))
+    assert "\x1b[94m" in py_frame or "\x1b[34m" in py_frame or "\x1b[38;" in py_frame or "\x1b[92m" in py_frame
+
+    # Force Syntax render failure -> graceful plain-text fallback preserving borders
+    def _boom_syntax(*args, **kwargs):
+        raise RuntimeError("syntax failed")
+
+    monkeypatch.setattr(_cli_browser, "_render_syntax_lines", _boom_syntax)
+    fb_frame = _cli_browser._render_frame(state, console)
+    fb_grid = _apply_ansi_to_grid(fb_frame, 90, 22)
+    assert "def hello" in _grid_text(fb_grid)
+    _assert_frame_borders(fb_grid, 90, 22, dual=True)
+
+
+def test_remote_text_preload_cache_limits_binary_and_big5(tmp_path: Path):
+    from e3_sdk._cli_preview import (
+        TEXT_PREVIEW_MAX_BYTES,
+        PreviewTempCache,
+        TerminalCapabilities,
+        decode_text_preview,
+        load_remote_file_preview,
+    )
+    from e3_sdk.core.errors import MoodleError
+
+    caps = TerminalCapabilities(
+        color_system="truecolor",
+        no_color=False,
+        kitty_graphics=False,
+        has_pdftoppm=False,
+        has_pdftotext=False,
+        has_pdfinfo=False,
+        has_mutool=False,
+        has_chafa=False,
+    )
+
+    class _FetchClient:
+        def __init__(self, payloads: dict[str, bytes | Exception]) -> None:
+            self.payloads = payloads
+            self.calls: list[str] = []
+
+        def fetch_bytes(self, url: str, *, max_bytes: int | None = None) -> bytes:
+            self.calls.append(url)
+            val = self.payloads[url]
+            if isinstance(val, Exception):
+                raise val
+            if max_bytes is not None and len(val) > max_bytes:
+                raise MoodleError("Response exceeded max_bytes", errorcode="toolarge")
+            return val
+
+    cache = PreviewTempCache()
+    client = _FetchClient(
+        {
+            "https://e3.example/app.py": b"print('hello')\n",
+            "https://e3.example/notes.txt": "中文測試".encode("cp950"),
+            "https://e3.example/fake.txt": b"PK\x03\x04\x00\x00binary",
+            "https://e3.example/big.txt": b"x" * 10,
+            "https://e3.example/server_big.txt": MoodleError("too large", errorcode="toolarge"),
+        }
+    )
+
+    try:
+        # Cached on repeat fetch
+        p1 = load_remote_file_preview(
+            client,
+            {"url": "https://e3.example/app.py", "filename": "app.py", "size": 15, "mimetype": "text/x-python"},
+            fallback_md="# app.py",
+            temp_cache=cache,
+            caps=caps,
+        )
+        p2 = load_remote_file_preview(
+            client,
+            {"url": "https://e3.example/app.py", "filename": "app.py", "size": 15, "mimetype": "text/x-python"},
+            fallback_md="# app.py",
+            temp_cache=cache,
+            caps=caps,
+        )
+        assert p1.mode == "syntax" and p1.lexer == "python"
+        assert p2.text == "print('hello')\n"
+        assert client.calls.count("https://e3.example/app.py") == 1
+        assert cache._tmpdir is not None
+        tmpdir_path = Path(cache._tmpdir.name)
+        assert tmpdir_path.exists()
+
+        # CP950/Big5 decoding
+        decoded, trunc = decode_text_preview("中文測試".encode("cp950"))
+        assert decoded == "中文測試" and trunc is False
+        p_big5 = load_remote_file_preview(
+            client,
+            {"url": "https://e3.example/notes.txt", "filename": "notes.txt", "size": 8, "mimetype": "text/plain"},
+            fallback_md="# notes.txt",
+            temp_cache=cache,
+            caps=caps,
+        )
+        assert p_big5.mode == "plain" and "中文測試" in p_big5.text
+
+        # Binary sniffing
+        p_bin = load_remote_file_preview(
+            client,
+            {"url": "https://e3.example/fake.txt", "filename": "fake.txt", "size": 12, "mimetype": "text/plain"},
+            fallback_md="# fake.txt",
+            temp_cache=cache,
+            caps=caps,
+        )
+        assert p_bin.mode == "markdown" and "Binary file detected" in p_bin.text
+
+        # Pre-check size limit skips network call
+        p_big = load_remote_file_preview(
+            client,
+            {
+                "url": "https://e3.example/big.txt",
+                "filename": "big.txt",
+                "size": TEXT_PREVIEW_MAX_BYTES + 1,
+                "mimetype": "text/plain",
+            },
+            fallback_md="# big.txt",
+            temp_cache=cache,
+            caps=caps,
+        )
+        assert "exceeds" in p_big.text
+        assert "https://e3.example/big.txt" not in client.calls
+
+        # Server-side toolarge error handled cleanly
+        p_sbig = load_remote_file_preview(
+            client,
+            {"url": "https://e3.example/server_big.txt", "filename": "server_big.txt", "size": 100, "mimetype": "text/plain"},
+            fallback_md="# server_big.txt",
+            temp_cache=cache,
+            caps=caps,
+        )
+        assert "too large" in p_sbig.text
+    finally:
+        cache.close()
+
+    assert not tmpdir_path.exists()
+
+
+def test_pdf_capabilities_and_multilevel_preview(monkeypatch, tmp_path: Path):
+    pytest.importorskip("rich")
+    import os
+    import subprocess
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_preview import (
+        PDF_PREVIEW_MAX_BYTES,
+        PreviewPayload,
+        PreviewTempCache,
+        TerminalCapabilities,
+        detect_pdf_preview_level,
+        detect_terminal_capabilities,
+        inspect_pdf_basic,
+        load_remote_file_preview,
+    )
+
+    class _FakeConsole:
+        def __init__(self, color_system: str | None, no_color: bool = False) -> None:
+            self.color_system = color_system
+            self.no_color = no_color
+
+    def _which_map(available: set[str]):
+        return lambda name: f"/usr/bin/{name}" if name in available else None
+
+    # Capability matrix across env + tools
+    monkeypatch.setattr(_cli_browser.shutil, "which", _which_map({"pdftoppm", "pdftotext", "pdfinfo"}))
+    caps_kitty = detect_terminal_capabilities(_FakeConsole("truecolor"), env={"KITTY_WINDOW_ID": "1"})
+    assert detect_pdf_preview_level(caps_kitty) == "kitty"
+
+    caps_ghostty = detect_terminal_capabilities(_FakeConsole("truecolor"), env={"TERM_PROGRAM": "ghostty"})
+    assert detect_pdf_preview_level(caps_ghostty) == "kitty"
+
+    caps_tmux = detect_terminal_capabilities(
+        _FakeConsole("truecolor"), env={"KITTY_WINDOW_ID": "1", "TMUX": "/tmp/tmux-1"}
+    )
+    assert detect_pdf_preview_level(caps_tmux) == "halfblock"
+
+    caps_nocolor = detect_terminal_capabilities(
+        _FakeConsole("truecolor", no_color=True), env={"KITTY_WINDOW_ID": "1"}
+    )
+    assert detect_pdf_preview_level(caps_nocolor) == "text"
+
+    caps_256 = detect_terminal_capabilities(_FakeConsole("256"), env={})
+    assert detect_pdf_preview_level(caps_256) == "halfblock"
+
+    monkeypatch.setattr(_cli_browser.shutil, "which", _which_map({"pdftotext"}))
+    caps_text = detect_terminal_capabilities(_FakeConsole("truecolor"), env={})
+    assert detect_pdf_preview_level(caps_text) == "text"
+
+    monkeypatch.setattr(_cli_browser.shutil, "which", _which_map(set()))
+    caps_basic = detect_terminal_capabilities(_FakeConsole("truecolor"), env={})
+    assert detect_pdf_preview_level(caps_basic) == "basic"
+
+    # Level 1: pure-Python basic inspection
+    sample_pdf = (
+        b"%PDF-1.7\n"
+        b"1 0 obj << /Title (Week 1 Slides) /Author (Prof. Lin) >> endobj\n"
+        b"2 0 obj << /Type /Page >> endobj\n"
+        b"3 0 obj << /Type /Page >> endobj\n"
+        b"4 0 obj << /Type /Pages /Count 2 >> endobj\n"
+    )
+    info = inspect_pdf_basic(sample_pdf)
+    assert info["version"] == "1.7"
+    assert info["pages"] == "2"
+    assert info["title"] == "Week 1 Slides"
+    assert info["author"] == "Prof. Lin"
+
+    # Level 2: text extraction via stubbed pdfinfo + pdftotext
+    def _fake_subprocess(args, **kwargs):
+        cmd = args[0]
+        if cmd == "pdfinfo":
+            return subprocess.CompletedProcess(
+                args, 0, stdout=b"Title: Demo Doc\nPages: 3\nPage size: 612 x 792 pts\n"
+            )
+        if cmd == "pdftotext":
+            return subprocess.CompletedProcess(args, 0, stdout=b"Hello PDF world\x0cPage 2 text")
+        if cmd == "pdftoppm":
+            if "-png" in args:
+                return subprocess.CompletedProcess(args, 0, stdout=b"\x89PNG\r\n\x1a\nFAKEPNGDATA")
+            # Minimal valid 4x4 PPM P6 image
+            header = b"P6\n4 4\n255\n"
+            pixels = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0] * 4)
+            return subprocess.CompletedProcess(args, 0, stdout=header + pixels)
+        return subprocess.CompletedProcess(args, 1, stdout=b"")
+
+    monkeypatch.setattr("e3_sdk._cli_preview.subprocess.run", _fake_subprocess)
+
+    class _PdfClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def fetch_bytes(self, url: str, *, max_bytes: int | None = None) -> bytes:
+            self.calls.append(url)
+            return sample_pdf
+
+    pdf_client = _PdfClient()
+    cache = PreviewTempCache()
+    try:
+        # Oversized PDF skipped without fetch
+        big_p = load_remote_file_preview(
+            pdf_client,
+            {
+                "url": "https://e3.example/huge.pdf",
+                "filename": "huge.pdf",
+                "size": PDF_PREVIEW_MAX_BYTES + 1,
+                "mimetype": "application/pdf",
+            },
+            fallback_md="# huge.pdf",
+            temp_cache=cache,
+            caps=caps_text,
+        )
+        assert "exceeds" in big_p.text
+        assert "https://e3.example/huge.pdf" not in pdf_client.calls
+
+        # Eligible PDF loads metadata & extracted text
+        pdf_payload = load_remote_file_preview(
+            pdf_client,
+            {
+                "url": "https://e3.example/week1.pdf",
+                "filename": "week1.pdf",
+                "size": len(sample_pdf),
+                "mimetype": "application/pdf",
+            },
+            fallback_md="# week1.pdf",
+            temp_cache=cache,
+            caps=TerminalCapabilities(
+                color_system="truecolor",
+                no_color=False,
+                kitty_graphics=False,
+                has_pdftoppm=True,
+                has_pdftotext=True,
+                has_pdfinfo=True,
+                has_mutool=False,
+                has_chafa=False,
+            ),
+        )
+        assert pdf_payload.mode == "pdf"
+        assert pdf_payload.pdf_pages == 3
+        assert "Hello PDF world" in pdf_payload.text
+        assert "Demo Doc" in pdf_payload.text
+
+        # Level 3: halfblock truecolor & 256-color render cleanly inside frame borders
+        pdf_node = VfsNode(
+            id="pdf1",
+            label="week1.pdf",
+            kind="file",
+            rel_path="week1.pdf",
+            preview_loader=lambda: pdf_payload.text,
+        )
+        root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [pdf_node])
+
+        class _StaticPdfLoader:
+            def __init__(self, caps: TerminalCapabilities) -> None:
+                self._caps = caps
+
+            def get_children_state(self, node):
+                return ("ready", [pdf_node], None)
+
+            def get_preview_state(self, node):
+                return ("ready", pdf_payload.text)
+
+            def get_preview_payload(self, node) -> PreviewPayload | None:
+                return pdf_payload if node.id == "pdf1" else None
+
+            def schedule_preload(self, reqs):
+                pass
+
+        monkeypatch.setattr(
+            _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((90, 24))
+        )
+        hb_caps = TerminalCapabilities(
+            color_system="truecolor",
+            no_color=False,
+            kitty_graphics=False,
+            has_pdftoppm=True,
+            has_pdftotext=True,
+            has_pdfinfo=True,
+            has_mutool=False,
+            has_chafa=False,
+        )
+        state = BrowserState(root=root, loader=_StaticPdfLoader(hb_caps))  # type: ignore[arg-type]
+        tc_console = Console(width=90, height=24, force_terminal=True, color_system="truecolor")
+        hb_frame = _cli_browser._render_frame(state, tc_console)
+        assert "▀" in hb_frame
+        assert "\x1b[38;2;" in hb_frame
+        hb_grid = _apply_ansi_to_grid(hb_frame, 90, 24)
+        _assert_frame_borders(hb_grid, 90, 24, dual=True)
+
+        hb_256_caps = TerminalCapabilities(
+            color_system="256",
+            no_color=False,
+            kitty_graphics=False,
+            has_pdftoppm=True,
+            has_pdftotext=True,
+            has_pdfinfo=True,
+            has_mutool=False,
+            has_chafa=False,
+        )
+        state_256 = BrowserState(root=root, loader=_StaticPdfLoader(hb_256_caps))  # type: ignore[arg-type]
+        c256 = Console(width=90, height=24, force_terminal=True, color_system="256")
+        hb256_frame = _cli_browser._render_frame(state_256, c256)
+        assert "\x1b[38;5;" in hb256_frame
+        _assert_frame_borders(_apply_ansi_to_grid(hb256_frame, 90, 24), 90, 24, dual=True)
+
+        # Level 4: kitty APC overlay at scroll==0, cleared when scrolled down
+        kitty_caps = TerminalCapabilities(
+            color_system="truecolor",
+            no_color=False,
+            kitty_graphics=True,
+            has_pdftoppm=True,
+            has_pdftotext=True,
+            has_pdfinfo=True,
+            has_mutool=False,
+            has_chafa=False,
+        )
+        state_k = BrowserState(root=root, loader=_StaticPdfLoader(kitty_caps))  # type: ignore[arg-type]
+        _cli_browser._render_frame(state_k, tc_console)
+        assert state_k._kitty_overlay.startswith("\x1b[")
+        assert "\x1b_Ga=T,f=100," in state_k._kitty_overlay
+
+        # Page navigation [ and ] clamps to 1..3
+        state_k.handle_key("[")
+        assert state_k.pdf_page == 1
+        state_k.handle_key("]")
+        assert state_k.pdf_page == 2
+        state_k.handle_key("]")
+        assert state_k.pdf_page == 3
+        state_k.handle_key("]")
+        assert state_k.pdf_page == 3
+        state_k.handle_key("[")
+        assert state_k.pdf_page == 2
+
+        state_k.preview_scroll = 2
+        _cli_browser._render_frame(state_k, tc_console)
+        assert state_k._kitty_overlay == ""
+    finally:
+        cache.close()

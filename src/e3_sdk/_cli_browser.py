@@ -38,6 +38,19 @@ from pathlib import Path
 from typing import Any
 
 from e3_sdk._cli_cache import CachingMoodleClient
+from e3_sdk._cli_preview import (
+    KITTY_DELETE_ALL,
+    PreviewPayload,
+    PreviewTempCache,
+    TerminalCapabilities,
+    detect_pdf_preview_level,
+    detect_syntax_lexer,
+    detect_terminal_capabilities,
+    encode_kitty_graphics,
+    load_remote_file_preview,
+    render_pdf_page_halfblock,
+    render_pdf_page_png,
+)
 from e3_sdk._cli_prompt import is_subsequence
 from e3_sdk._cli_ui import HAS_RICH, render_message
 from e3_sdk._cli_vfs import (
@@ -67,6 +80,7 @@ if HAS_RICH:
     )
     from rich.segment import Segment
     from rich.style import Style
+    from rich.syntax import Syntax
 
     class _CompactHeading(Heading):
         """Left-aligned compact Markdown heading that avoids oversized H1 boxes."""
@@ -121,10 +135,26 @@ class _AsyncVfsLoader:
         self,
         *,
         client: Any = None,
+        caps: TerminalCapabilities | None = None,
         preview_debounce: float = 0.08,
         preload_debounce: float = 0.25,
     ) -> None:
         self._client = client
+        self._caps: TerminalCapabilities = (
+            caps
+            if caps is not None
+            else TerminalCapabilities(
+                color_system=None,
+                no_color=True,
+                kitty_graphics=False,
+                has_pdftoppm=False,
+                has_pdftotext=False,
+                has_pdfinfo=False,
+                has_mutool=False,
+                has_chafa=False,
+            )
+        )
+        self._temp_cache = PreviewTempCache()
         self._preview_debounce = max(0.0, float(preview_debounce))
         self._preload_debounce = max(0.0, float(preload_debounce))
         self._lock = threading.Lock()
@@ -140,6 +170,7 @@ class _AsyncVfsLoader:
         self._prev_cond = threading.Condition(self._lock)
         self._prev_versions: dict[str, int] = {}
         self._prev_results: dict[str, str] = {}
+        self._prev_payloads: dict[str, PreviewPayload] = {}
         self._prev_errors: dict[str, str] = {}
         self._prev_inflight: set[str] = set()
         self._desired_preview: tuple[VfsNode, int, bool, float] | None = None
@@ -214,10 +245,22 @@ class _AsyncVfsLoader:
                 if self._prev_versions.get(node.id, 0) != version:
                     continue
                 self._prev_inflight.add(node.id)
+            payload: PreviewPayload | None = None
             try:
                 text = self._run_with_refresh(
                     refresh, lambda: node.load_preview(refresh=refresh)
                 )
+                remote_meta = node.meta.get("remote_file")
+                if remote_meta and self._client is not None:
+                    payload = load_remote_file_preview(
+                        self._client,
+                        remote_meta,
+                        fallback_md=text,
+                        temp_cache=self._temp_cache,
+                        caps=self._caps,
+                        refresh=refresh,
+                    )
+                    text = payload.text
                 err: str | None = None
             except E3Error as exc:
                 text = ""
@@ -231,8 +274,13 @@ class _AsyncVfsLoader:
                     if err is not None:
                         self._prev_errors[node.id] = err
                         self._prev_results.pop(node.id, None)
+                        self._prev_payloads.pop(node.id, None)
                     else:
                         self._prev_results[node.id] = text
+                        if payload is not None:
+                            self._prev_payloads[node.id] = payload
+                        else:
+                            self._prev_payloads.pop(node.id, None)
                         self._prev_errors.pop(node.id, None)
                     self._dirty.set()
                 self._preload_cond.notify()
@@ -335,6 +383,10 @@ class _AsyncVfsLoader:
                     self._prev_cond.notify()
             return ("loading", "")
 
+    def get_preview_payload(self, node: VfsNode) -> PreviewPayload | None:
+        with self._prev_cond:
+            return self._prev_payloads.get(node.id)
+
     def request_preview(self, node: VfsNode, *, refresh: bool = True) -> None:
         if node.preview_loader is None:
             return
@@ -344,6 +396,7 @@ class _AsyncVfsLoader:
             version = self._prev_versions.get(node.id, 0) + 1
             self._prev_versions[node.id] = version
             self._prev_results.pop(node.id, None)
+            self._prev_payloads.pop(node.id, None)
             self._prev_errors.pop(node.id, None)
             self._prev_inflight.discard(node.id)
             self._desired_preview = (node, version, refresh, time.monotonic())
@@ -382,6 +435,7 @@ class _AsyncVfsLoader:
                 remaining = deadline - time.monotonic()
                 if remaining > 0:
                     thread.join(timeout=remaining)
+        self._temp_cache.close()
 
 
 def _fmt_short_date(ts: int | None) -> str:
@@ -447,6 +501,7 @@ class BrowserState:
     selected: dict[str, VfsNode] = field(default_factory=dict)
     filtering: bool = False
     preview_scroll: int = 0
+    pdf_page: int = 1
     wide_preview: bool = False
     raw_preview: bool = False
     show_help: bool = False
@@ -459,6 +514,16 @@ class BrowserState:
     _preview_render_cache: OrderedDict[tuple[str, int, str | None, bool], list[list[Any]]] = field(
         default_factory=OrderedDict, repr=False
     )
+    _syntax_render_cache: OrderedDict[tuple[str, str, int, str | None, bool], list[list[Any]]] = field(
+        default_factory=OrderedDict, repr=False
+    )
+    _pdf_render_cache: OrderedDict[tuple[str, int, str, int, int, str | None, bool], list[str]] = field(
+        default_factory=OrderedDict, repr=False
+    )
+    _pdf_png_cache: OrderedDict[tuple[str, int, int], bytes] = field(
+        default_factory=OrderedDict, repr=False
+    )
+    _kitty_overlay: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         if not self.stack:
@@ -577,6 +642,7 @@ class BrowserState:
         if new_cursor != self.frame.cursor:
             self.frame.cursor = new_cursor
             self.preview_scroll = 0
+            self.pdf_page = 1
             self._schedule_window_preload(entries)
 
     def jump_top(self) -> None:
@@ -584,6 +650,7 @@ class BrowserState:
             self.frame.cursor = 0
             self.frame.scroll = 0
             self.preview_scroll = 0
+            self.pdf_page = 1
             self._schedule_window_preload()
 
     def jump_bottom(self) -> None:
@@ -591,6 +658,7 @@ class BrowserState:
         if entries:
             self.frame.cursor = len(entries) - 1
             self.preview_scroll = 0
+            self.pdf_page = 1
             self._schedule_window_preload(entries)
 
     def enter(self) -> None:
@@ -600,6 +668,7 @@ class BrowserState:
         if target.is_dir and target.children_loader is not None:
             self.stack.append(_Frame(node=target))
             self.preview_scroll = 0
+            self.pdf_page = 1
             self.status = ""
         else:
             # Toggle wide preview for leaf items on Enter/right
@@ -612,11 +681,13 @@ class BrowserState:
         if len(self.stack) > 1:
             self.stack.pop()
             self.preview_scroll = 0
+            self.pdf_page = 1
             self.status = ""
 
     def refresh(self) -> None:
         target = self.highlighted
         self.current_node.clear_cache()
+        self.pdf_page = 1
         if self.loader is not None:
             self._entries_cache.pop(self.current_node.id, None)
             self._errors.pop(self.current_node.id, None)
@@ -670,6 +741,12 @@ class BrowserState:
 
     def scroll_preview(self, delta: int) -> None:
         self.preview_scroll = max(0, self.preview_scroll + delta)
+
+    def current_preview_payload(self) -> PreviewPayload | None:
+        if self.loader is None or not hasattr(self.loader, "get_preview_payload"):
+            return None
+        target = self.highlighted or self.current_node
+        return self.loader.get_preview_payload(target)
 
     def current_preview_text(self) -> str:
         target = self.highlighted or self.current_node
@@ -748,7 +825,21 @@ class BrowserState:
         if key == "m":
             self.raw_preview = not self.raw_preview
             self.preview_scroll = 0
-            self.status = "Preview: raw text" if self.raw_preview else "Preview: Markdown"
+            self.status = "Preview: raw text" if self.raw_preview else "Preview: formatted"
+            return None
+        if key == "[":
+            payload = self.current_preview_payload()
+            if payload is not None and payload.mode == "pdf" and self.pdf_page > 1:
+                self.pdf_page -= 1
+                self.preview_scroll = 0
+                self.status = f"PDF page {self.pdf_page}/{payload.pdf_pages}"
+            return None
+        if key == "]":
+            payload = self.current_preview_payload()
+            if payload is not None and payload.mode == "pdf" and self.pdf_page < payload.pdf_pages:
+                self.pdf_page += 1
+                self.preview_scroll = 0
+                self.status = f"PDF page {self.pdf_page}/{payload.pdf_pages}"
             return None
         if key in ("PGDN", "J"):
             self.scroll_preview(8)
@@ -843,7 +934,8 @@ def _help_text() -> str:
         "  g / G             Jump to top / bottom\n"
         "  J/K or PgDn/PgUp  Scroll preview pane\n"
         "  Tab               Toggle wide preview\n"
-        "  m                 Toggle raw / Markdown preview\n"
+        "  m                 Toggle raw / formatted preview\n"
+        "  [ / ]             Previous / next PDF page\n"
         "\n"
         "Search & Selection\n"
         "  /                 Filter current folder (subsequence)\n"
@@ -1003,6 +1095,39 @@ def _render_markdown_lines(
         return cache[key]
     md = _PreviewMarkdown(clean, hyperlinks=True)
     raw_lines = console.render_lines(md, options=console.options.update_width(max_w), pad=False)
+    clamped = [Segment.adjust_line_length(line, max_w, pad=False) for line in raw_lines]
+    if not clamped:
+        clamped = [[]]
+    if cache is not None:
+        cache[key] = clamped
+        while len(cache) > _PREVIEW_CACHE_MAX:
+            cache.popitem(last=False)
+    return clamped
+
+
+def _render_syntax_lines(
+    text: str,
+    lexer: str,
+    width: int,
+    console: Console,
+    cache: OrderedDict[tuple[str, str, int, str | None, bool], list[list[Segment]]] | None = None,
+) -> list[list[Segment]]:
+    """Off-screen render syntax-highlighted *text* into width-clamped Rich segment lines."""
+    clean = _sanitize_terminal_text(text, multiline=True)
+    max_w = max(8, width)
+    key = (lexer, clean, max_w, console.color_system, console.no_color)
+    if cache is not None and key in cache:
+        cache.move_to_end(key)
+        return cache[key]
+    syntax = Syntax(
+        clean,
+        lexer,
+        theme="ansi_dark",
+        word_wrap=True,
+        line_numbers=False,
+        background_color="default",
+    )
+    raw_lines = console.render_lines(syntax, options=console.options.update_width(max_w), pad=False)
     clamped = [Segment.adjust_line_length(line, max_w, pad=False) for line in raw_lines]
     if not clamped:
         clamped = [[]]
@@ -1224,6 +1349,7 @@ def _build_frame_rows(
         left_w = max(24, int(term_w * 0.45))
         right_w = term_w - left_w
 
+    state._kitty_overlay = ""
     rows: list[str] = []
 
     # Header (rows 1..3)
@@ -1290,37 +1416,179 @@ def _build_frame_rows(
         )
     else:
         preview_content_w = _content_budget(right_w)
+        right_x = left_w + 1
         target = state.highlighted or state.current_node
+        payload = state.current_preview_payload()
         preview_text = state.current_preview_text()
-        use_markdown = (not state.raw_preview) and _should_render_markdown(target, preview_text)
         rendered_preview: list[str] | None = None
         total_lines = 0
         max_scroll = 0
-        if use_markdown:
+        title_badge = ""
+
+        def _md_lines(text_val: str) -> list[str]:
             try:
-                md_lines = _render_markdown_lines(
-                    preview_text, preview_content_w, console, state._preview_render_cache
+                segs = _render_markdown_lines(
+                    text_val, preview_content_w, console, state._preview_render_cache
                 )
-                total_lines = len(md_lines)
-                max_scroll = max(0, total_lines - inner_h)
-                if state.preview_scroll > max_scroll:
-                    state.preview_scroll = max_scroll
-                visible_md = md_lines[state.preview_scroll : state.preview_scroll + inner_h]
-                rendered_preview = [_render_segment_line(seg_line, console) for seg_line in visible_md]
+                return [_render_segment_line(seg_line, console) for seg_line in segs]
             except Exception:
-                rendered_preview = None
-        if rendered_preview is None:
-            preview_lines = _wrap_visual_lines(preview_text, preview_content_w)
-            total_lines = len(preview_lines)
+                return _wrap_visual_lines(text_val, preview_content_w)
+
+        def _slice_lines(all_lines: list[str]) -> list[str]:
+            nonlocal total_lines, max_scroll
+            total_lines = len(all_lines)
             max_scroll = max(0, total_lines - inner_h)
             if state.preview_scroll > max_scroll:
                 state.preview_scroll = max_scroll
-            rendered_preview = preview_lines[state.preview_scroll : state.preview_scroll + inner_h]
+            return all_lines[state.preview_scroll : state.preview_scroll + inner_h]
+
+        if not state.raw_preview:
+            if payload is not None and payload.mode == "pdf" and payload.pdf_path is not None:
+                caps = (
+                    state.loader._caps
+                    if state.loader is not None and hasattr(state.loader, "_caps")
+                    else detect_terminal_capabilities(console)
+                )
+                level = detect_pdf_preview_level(caps)
+                total_pages = max(1, payload.pdf_pages)
+                state.pdf_page = max(1, min(state.pdf_page, total_pages))
+                title_badge = f" [PDF p.{state.pdf_page}/{total_pages} · {level}]"
+                text_lines = _md_lines(payload.text)
+                combined: list[str] | None = None
+                if level == "halfblock":
+                    img_rows_h = min(max(6, inner_h - 4), 24)
+                    pdf_key = (
+                        str(payload.pdf_path),
+                        state.pdf_page,
+                        "halfblock",
+                        preview_content_w,
+                        img_rows_h,
+                        console.color_system,
+                        console.no_color,
+                    )
+                    if pdf_key in state._pdf_render_cache:
+                        state._pdf_render_cache.move_to_end(pdf_key)
+                        img_rows: list[str] | None = state._pdf_render_cache[pdf_key]
+                    else:
+                        img_rows = render_pdf_page_halfblock(
+                            payload.pdf_path,
+                            state.pdf_page,
+                            max_cols=preview_content_w,
+                            max_rows=img_rows_h,
+                            caps=caps,
+                        )
+                        if img_rows:
+                            state._pdf_render_cache[pdf_key] = img_rows
+                            while len(state._pdf_render_cache) > _PREVIEW_CACHE_MAX:
+                                state._pdf_render_cache.popitem(last=False)
+                    if img_rows:
+                        hdr = _truncate_cells(
+                            f"PDF p.{state.pdf_page}/{total_pages} · halfblock  ([/] page, m raw)",
+                            preview_content_w,
+                        )
+                        combined = [hdr, *img_rows, "", *text_lines]
+                elif level == "kitty" and state.preview_scroll == 0:
+                    img_rows_h = min(max(6, inner_h - 4), 22)
+                    max_px = max(240, preview_content_w * 12)
+                    png_key = (str(payload.pdf_path), state.pdf_page, max_px)
+                    if png_key in state._pdf_png_cache:
+                        state._pdf_png_cache.move_to_end(png_key)
+                        png_bytes: bytes | None = state._pdf_png_cache[png_key]
+                    else:
+                        png_bytes = render_pdf_page_png(
+                            payload.pdf_path,
+                            state.pdf_page,
+                            max_px=max_px,
+                            caps=caps,
+                        )
+                        if png_bytes:
+                            state._pdf_png_cache[png_key] = png_bytes
+                            while len(state._pdf_png_cache) > 16:
+                                state._pdf_png_cache.popitem(last=False)
+                    if png_bytes:
+                        hdr = _truncate_cells(
+                            f"PDF p.{state.pdf_page}/{total_pages} · kitty  ([/] page, m raw, J text)",
+                            preview_content_w,
+                        )
+                        combined = [hdr, *([""] * img_rows_h), "", *text_lines]
+                        kitty_col = (right_x + 2) if left_w else 3
+                        state._kitty_overlay = encode_kitty_graphics(
+                            png_bytes,
+                            row=body_top_row + 2,
+                            col=kitty_col,
+                            cols=preview_content_w,
+                            rows=img_rows_h,
+                        )
+                if combined is None:
+                    combined = text_lines
+                rendered_preview = _slice_lines(combined)
+            else:
+                syntax_lexer: str | None = None
+                if payload is not None and payload.mode == "syntax" and payload.lexer:
+                    syntax_lexer = payload.lexer
+                elif (
+                    payload is None
+                    and preview_text.strip()
+                    and not preview_text.startswith("Preview unavailable:")
+                    and not _should_render_markdown(target, preview_text)
+                ):
+                    syntax_lexer = detect_syntax_lexer(
+                        target.label, kind=target.kind, code=preview_text
+                    ) or detect_syntax_lexer(
+                        target.rel_path, kind=target.kind, code=preview_text
+                    )
+
+                if syntax_lexer:
+                    title_badge = f" [{payload.badge}]" if (payload and payload.badge) else f" [{syntax_lexer}]"
+                    try:
+                        syn_lines = _render_syntax_lines(
+                            preview_text,
+                            syntax_lexer,
+                            preview_content_w,
+                            console,
+                            state._syntax_render_cache,
+                        )
+                        total_lines = len(syn_lines)
+                        max_scroll = max(0, total_lines - inner_h)
+                        if state.preview_scroll > max_scroll:
+                            state.preview_scroll = max_scroll
+                        visible_syn = syn_lines[state.preview_scroll : state.preview_scroll + inner_h]
+                        rendered_preview = [
+                            _render_segment_line(seg_line, console) for seg_line in visible_syn
+                        ]
+                    except Exception:
+                        rendered_preview = None
+                elif (payload is not None and payload.mode == "markdown") or (
+                    payload is None and _should_render_markdown(target, preview_text)
+                ):
+                    if payload and payload.badge:
+                        title_badge = f" [{payload.badge}]"
+                    try:
+                        md_lines = _render_markdown_lines(
+                            preview_text, preview_content_w, console, state._preview_render_cache
+                        )
+                        total_lines = len(md_lines)
+                        max_scroll = max(0, total_lines - inner_h)
+                        if state.preview_scroll > max_scroll:
+                            state.preview_scroll = max_scroll
+                        visible_md = md_lines[state.preview_scroll : state.preview_scroll + inner_h]
+                        rendered_preview = [
+                            _render_segment_line(seg_line, console) for seg_line in visible_md
+                        ]
+                    except Exception:
+                        rendered_preview = None
+                elif payload is not None and payload.mode == "plain" and payload.badge:
+                    title_badge = f" [{payload.badge}]"
+
+        if rendered_preview is None:
+            rendered_preview = _slice_lines(_wrap_visual_lines(preview_text, preview_content_w))
 
         loading_preview = state.is_loading_preview(target)
         raw_preview_title = f"Preview: {target.label}"
         if state.raw_preview:
             raw_preview_title += " [RAW]"
+        elif title_badge:
+            raw_preview_title += title_badge
         if loading_preview:
             raw_preview_title += " (loading...)"
         elif max_scroll > 0:
@@ -1763,7 +2031,8 @@ def run_browser(
 
             signal.signal(signal.SIGWINCH, _on_sigwinch)
             sigwinch_installed = True
-        active_loader = _AsyncVfsLoader(client=client)
+        caps = detect_terminal_capabilities(console)
+        active_loader = _AsyncVfsLoader(client=client, caps=caps)
         loader = active_loader
         if isinstance(client, CachingMoodleClient):
             prev_allow_stale = bool(client.allow_stale)
@@ -1776,17 +2045,37 @@ def run_browser(
             loader=active_loader,
         )
         differ = _FrameDiffer()
+        kitty_active = False
+
+        def _flush(payload: str) -> None:
+            nonlocal kitty_active
+            if payload:
+                if kitty_active:
+                    _write_frame(KITTY_DELETE_ALL)
+                    kitty_active = False
+                _write_frame(payload)
+                if state._kitty_overlay:
+                    _write_frame(state._kitty_overlay)
+                    kitty_active = True
+            elif kitty_active and not state._kitty_overlay:
+                _write_frame(KITTY_DELETE_ALL)
+                kitty_active = False
+            elif not kitty_active and state._kitty_overlay:
+                _write_frame(state._kitty_overlay)
+                kitty_active = True
+
         while True:
             action: str | None = None
             last_size = shutil.get_terminal_size((console.size.width, console.size.height))
             _set_input_raw_keep_opost(fd)
             _write_frame("\x1b[?1049h\x1b[?25l\x1b[2J")
             differ.reset()
+            kitty_active = False
             try:
                 rows, sz = _build_frame_rows(
                     state, console, size=(last_size.columns, last_size.lines)
                 )
-                _write_frame(differ.diff(rows, sz, force_full=False))
+                _flush(differ.diff(rows, sz, force_full=False))
                 while True:
                     key = _read_key(fd, timeout=0.08)
                     cur_size = shutil.get_terminal_size((console.size.width, console.size.height))
@@ -1796,7 +2085,7 @@ def run_browser(
                         rows, sz = _build_frame_rows(
                             state, console, size=(cur_size.columns, cur_size.lines)
                         )
-                        _write_frame(differ.diff(rows, sz, force_full=True))
+                        _flush(differ.diff(rows, sz, force_full=True))
                     if key is None:
                         dirty = loader is not None and loader.consume_dirty()
                         active = loader is not None and loader.has_active_loads()
@@ -1806,9 +2095,7 @@ def run_browser(
                             rows, sz = _build_frame_rows(
                                 state, console, size=(cur_size.columns, cur_size.lines)
                             )
-                            payload = differ.diff(rows, sz, force_full=False)
-                            if payload:
-                                _write_frame(payload)
+                            _flush(differ.diff(rows, sz, force_full=False))
                         continue
                     if key == "EOF":
                         return 0
@@ -1820,10 +2107,11 @@ def run_browser(
                     rows, sz = _build_frame_rows(
                         state, console, size=(cur_size.columns, cur_size.lines)
                     )
-                    payload = differ.diff(rows, sz, force_full=False)
-                    if payload:
-                        _write_frame(payload)
+                    _flush(differ.diff(rows, sz, force_full=False))
             finally:
+                if kitty_active:
+                    _write_frame(KITTY_DELETE_ALL)
+                    kitty_active = False
                 _write_frame("\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
             if action == "quit":
