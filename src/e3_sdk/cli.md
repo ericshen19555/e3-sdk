@@ -79,6 +79,8 @@ E3_TOKEN="$token" e3 courses --no-env-file
 
 Install the optional `[cli]` extra for Rich tables, live archive progress, and colored status messages. Success, note, warning, and error messages use Rich styling only on TTY streams; redirected output and installations without Rich use plain text. New CLI features should use the shared message renderer and preserve stdout/stderr and JSON/pipeline output contracts. Mail and calendar accept `--json` for machine-readable output, and archive JSON remains a single summary object. Archive progress is written to stderr.
 
+Non-JSON views hide internal-only numeric IDs and resolve course/assignment names for `grades` overview and course-scoped titles via `get_enrolled_courses` / `get_course_assignments` when available (with numeric fallback). `--json` output retains all IDs unchanged.
+
 ## Archive configuration
 
 Use `e3 archive --config archive.toml` to load the `[archive]` table. Repeat `--course-id` to replace the configured allowlist and `--exclude-course-id` to add exclusions. Exclusions take precedence. Other explicitly supplied CLI flags override matching settings. See `archive/config.md` for supported keys.

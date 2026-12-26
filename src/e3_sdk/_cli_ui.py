@@ -123,15 +123,15 @@ def render_mail(result: dict[str, Any]) -> None:
         title += f", total={result['totalcount']}"
     title += ")"
     if _can_rich_tty():
-        _table(title, ("ID", "State", "Course", "Sender", "Subject", "Time"), [
-            (str(m.id), "unread" if m.unread else "read", m.course.shortname or "-",
+        _table(title, ("State", "Course", "Sender", "Subject", "Time"), [
+            ("unread" if m.unread else "read", m.course.shortname or "-",
              m.sender.fullname or "-", m.subject + (f" (attachments: {m.attachments})" if m.attachments else ""),
              _fmt_ts(m.time)) for m in messages
         ])
     else:
         print(title)
         for m in messages:
-            print(f"[{'*' if m.unread else ' '}] {m.id:<8} {_fmt_ts(m.time)}  {m.sender.fullname}  {m.subject}")
+            print(f"[{'*' if m.unread else ' '}] {_fmt_ts(m.time)}  {m.sender.fullname}  {m.subject}")
 
 
 def render_calendar(events: Sequence[dict[str, Any]], *, upcoming: bool = False) -> None:
@@ -143,9 +143,8 @@ def render_calendar(events: Sequence[dict[str, Any]], *, upcoming: bool = False)
             rows.append((_fmt_ts(ev.get("timesort") or ev.get("timestart")),
                          ev.get("reminder_kind") or ev.get("eventtype") or "-",
                          course.get("shortname") or course.get("fullname") or "-",
-                         ev.get("normalized_name") or ev.get("name") or "-",
-                         str(ev["cmid"]) if ev.get("cmid") is not None else "-"))
-        _table(f"{title} ({len(events)})", ("Due / Start", "Kind", "Course", "Activity", "cmid"), rows)
+                         ev.get("normalized_name") or ev.get("name") or "-"))
+        _table(f"{title} ({len(events)})", ("Due / Start", "Kind", "Course", "Activity"), rows)
     else:
         for ev in events:
             print(f"{_fmt_ts(ev.get('timesort') or ev.get('timestart'))}  "
@@ -266,7 +265,12 @@ def render_discussion_posts(posts: Sequence[dict[str, Any]], *, discussion_id: i
                 print(f"{prefix}  [attachment] {att.get('filename') or '-'} ({_fmt_size(att.get('filesize'))})")
 
 
-def render_materials(materials: Any, *, pages: Sequence[dict[str, Any]] | None = None) -> None:
+def render_materials(
+    materials: Any,
+    *,
+    pages: Sequence[dict[str, Any]] | None = None,
+    course_name: str | None = None,
+) -> None:
     rows = []
     for item in materials.items:
         if item.modname == "supervideo":
@@ -281,29 +285,34 @@ def render_materials(materials: Any, *, pages: Sequence[dict[str, Any]] | None =
         rows.append((
             item.section_name or f"section_{item.section_id}",
             item.kind,
-            str(item.cmid),
             item.title,
             info,
         ))
+    label = course_name or str(materials.course_id)
     if _can_rich_tty():
         _table(
-            f"Course Materials — {materials.course_id} ({len(rows)})",
-            ("Section", "Kind", "cmid", "Title", "Details"),
+            f"Course Materials — {label} ({len(rows)})",
+            ("Section", "Kind", "Title", "Details"),
             rows,
         )
     else:
-        for sec, kind, cmid, title, info in rows:
-            print(f"{cmid:<8} [{kind:<10}] {sec}  {title}  ({info})")
+        for sec, kind, title, info in rows:
+            print(f"[{kind:<10}] {sec}  {title}  ({info})")
     if pages:
         print(f"\nPages ({len(pages)}):")
         for page in pages:
             excerpt = _plain_excerpt(str(page.get("content") or ""))
-            print(f"- {page.get('name') or '-'} (cmid={page.get('coursemodule')})")
+            print(f"- {page.get('name') or '-'}")
             if excerpt:
                 print(f"  {excerpt}")
 
 
-def render_assignments(assignments: Sequence[dict[str, Any]], *, course_id: int) -> None:
+def render_assignments(
+    assignments: Sequence[dict[str, Any]],
+    *,
+    course_id: int,
+    course_name: str | None = None,
+) -> None:
     rows = []
     for assign in assignments:
         due = _fmt_ts(assign.get("duedate"))
@@ -317,9 +326,10 @@ def render_assignments(assignments: Sequence[dict[str, Any]], *, course_id: int)
             str(assign.get("grade_for_display") or "-"),
             str(assign.get("name") or "-"),
         ))
+    label = course_name or str(course_id)
     if _can_rich_tty():
         _table(
-            f"Assignments — {course_id} ({len(rows)})",
+            f"Assignments — {label} ({len(rows)})",
             ("ID", "State", "Due", "Late", "Grade", "Name"),
             rows,
         )
@@ -333,11 +343,11 @@ def render_quizzes(
     *,
     course_id: int,
     show_attempts: bool = False,
+    course_name: str | None = None,
 ) -> None:
     rows = []
     for quiz in quizzes:
         rows.append((
-            str(quiz.get("id") or "-"),
             str(quiz.get("state") or "-"),
             _fmt_ts(quiz.get("timeopen")),
             _fmt_ts(quiz.get("timeclose")),
@@ -345,15 +355,16 @@ def render_quizzes(
             str(quiz.get("computed_grade") if quiz.get("computed_grade") is not None else "-"),
             str(quiz.get("name") or "-"),
         ))
+    label = course_name or str(course_id)
     if _can_rich_tty():
         _table(
-            f"Quizzes — {course_id} ({len(rows)})",
-            ("ID", "State", "Open", "Close", "Attempts", "Grade", "Name"),
+            f"Quizzes — {label} ({len(rows)})",
+            ("State", "Open", "Close", "Attempts", "Grade", "Name"),
             rows,
         )
     else:
-        for qid, state, opened, closed, attempts, grade, name in rows:
-            print(f"{qid:<8} {state:<10} open={opened:<16} close={closed:<16} attempts={attempts} grade={grade}  {name}")
+        for state, opened, closed, attempts, grade, name in rows:
+            print(f"{state:<10} open={opened:<16} close={closed:<16} attempts={attempts} grade={grade}  {name}")
     if show_attempts:
         for quiz in quizzes:
             attempts = quiz.get("attempts_list") or []
@@ -396,23 +407,35 @@ def render_quiz_review(review: dict[str, Any], *, attempt_id: int) -> None:
             )
 
 
-def render_grades_overview(grades: Sequence[dict[str, Any]]) -> None:
+def render_grades_overview(
+    grades: Sequence[dict[str, Any]],
+    *,
+    course_names: dict[int, str] | None = None,
+) -> None:
+    names = course_names or {}
     rows = []
     for entry in grades:
+        cid = entry.get("courseid")
+        course_label = names.get(cid) if cid is not None else None
         rows.append((
-            str(entry.get("courseid") if entry.get("courseid") is not None else "-"),
+            course_label or (str(cid) if cid is not None else "-"),
             str(entry.get("grade_decoded") or entry.get("grade") or "-"),
             "yes" if entry.get("is_graded") else "no",
             str(entry.get("rank") if entry.get("rank") is not None else "-"),
         ))
     if _can_rich_tty():
-        _table(f"Grade Overview ({len(rows)})", ("Course ID", "Grade", "Graded", "Rank"), rows)
+        _table(f"Grade Overview ({len(rows)})", ("Course", "Grade", "Graded", "Rank"), rows)
     else:
-        for cid, grade, graded, rank in rows:
-            print(f"{cid:<10} grade={grade:<12} graded={graded:<3} rank={rank}")
+        for course_label, grade, graded, rank in rows:
+            print(f"{course_label:<28} grade={grade:<12} graded={graded:<3} rank={rank}")
 
 
-def render_grade_items(items: Sequence[dict[str, Any]], *, course_id: int) -> None:
+def render_grade_items(
+    items: Sequence[dict[str, Any]],
+    *,
+    course_id: int,
+    course_name: str | None = None,
+) -> None:
     rows = []
     for item in items:
         rows.append((
@@ -423,9 +446,10 @@ def render_grade_items(items: Sequence[dict[str, Any]], *, course_id: int) -> No
             str(item.get("weightformatted") or "-"),
             "yes" if item.get("gradeishidden") else "no",
         ))
+    label = course_name or str(course_id)
     if _can_rich_tty():
         _table(
-            f"Grades — {course_id} ({len(rows)})",
+            f"Grades — {label} ({len(rows)})",
             ("Item", "Grade", "Range", "Percentage", "Weight", "Hidden"),
             rows,
         )
@@ -450,25 +474,35 @@ def render_teaching_courses(courses: Sequence[dict[str, Any]]) -> None:
             print(f"{cid:<8} {path:<32} manage={manage:<3} {title}")
 
 
-def render_roster(roster: Sequence[dict[str, Any]], *, course_id: int) -> None:
+def render_roster(
+    roster: Sequence[dict[str, Any]],
+    *,
+    course_id: int,
+    course_name: str | None = None,
+) -> None:
     rows = []
     for person in roster:
         roles = ", ".join(str(r) for r in (person.get("roles") or [])) or "-"
         rows.append((
-            str(person.get("id") or "-"),
             str(person.get("student_id") or "-"),
             str(person.get("display_name") or person.get("fullname") or "-"),
             roles,
             str(person.get("email") or "-"),
         ))
+    label = course_name or str(course_id)
     if _can_rich_tty():
-        _table(f"Roster — {course_id} ({len(rows)})", ("User ID", "Student ID", "Name", "Roles", "Email"), rows)
+        _table(f"Roster — {label} ({len(rows)})", ("Student ID", "Name", "Roles", "Email"), rows)
     else:
-        for uid, sid, name, roles, email in rows:
-            print(f"{uid:<8} {sid:<12} {name:<16} [{roles}] {email}")
+        for sid, name, roles, email in rows:
+            print(f"{sid:<12} {name:<16} [{roles}] {email}")
 
 
-def render_teaching_submissions(bundle: dict[str, Any]) -> None:
+def render_teaching_submissions(
+    bundle: dict[str, Any],
+    *,
+    course_name: str | None = None,
+    assign_name: str | None = None,
+) -> None:
     participants = bundle.get("participants") or []
     rows = []
     for p in participants:
@@ -478,7 +512,6 @@ def render_teaching_submissions(bundle: dict[str, Any]) -> None:
         else:
             grade_str = str(grade_val) if grade_val is not None else "-"
         rows.append((
-            str(p.get("id") or "-"),
             str(p.get("student_id") or "-"),
             str(p.get("display_name") or p.get("fullname") or "-"),
             "yes" if p.get("submitted") else "no",
@@ -486,15 +519,17 @@ def render_teaching_submissions(bundle: dict[str, Any]) -> None:
             grade_str,
             "yes" if p.get("outside_table") else "no",
         ))
+    course_label = course_name or str(bundle.get("course_id"))
+    assign_label = assign_name or str(bundle.get("assign_id"))
     if _can_rich_tty():
         _table(
-            f"Submissions — course={bundle.get('course_id')} assign={bundle.get('assign_id')} ({len(rows)})",
-            ("User ID", "Student ID", "Name", "Submitted", "Graded", "Grade", "Outside"),
+            f"Submissions — {course_label} / {assign_label} ({len(rows)})",
+            ("Student ID", "Name", "Submitted", "Graded", "Grade", "Outside"),
             rows,
         )
     else:
-        for uid, sid, name, submitted, graded, grade_str, outside in rows:
-            print(f"{uid:<8} {sid:<12} {name:<16} sub={submitted:<3} graded={graded:<3} grade={grade_str:<8} outside={outside}")
+        for sid, name, submitted, graded, grade_str, outside in rows:
+            print(f"{sid:<12} {name:<16} sub={submitted:<3} graded={graded:<3} grade={grade_str:<8} outside={outside}")
 
 
 def render_json_pretty(data: Any) -> None:

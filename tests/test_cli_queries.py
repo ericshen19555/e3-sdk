@@ -16,6 +16,13 @@ def _stub_client(monkeypatch):
         return fn(object())
 
     monkeypatch.setattr(cli, "run_with_client", fake_run_with_client)
+    monkeypatch.setattr(
+        cli,
+        "get_enrolled_courses",
+        lambda client, **kw: [
+            {"id": 42, "shortname": "1141.CS101", "fullname": "1141.CS101.Algorithms"},
+        ],
+    )
 
 
 def test_news_json_and_plain(monkeypatch, capsys):
@@ -258,7 +265,9 @@ def test_grades_overview_and_course(monkeypatch, capsys):
         lambda client: [{"courseid": 42, "grade_decoded": "95.00", "is_graded": True, "rank": 1}],
     )
     assert cli.main(["grades"]) == 0
-    assert "95.00" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Algorithms" in out
+    assert "95.00" in out
 
     monkeypatch.setattr(
         cli,
@@ -331,7 +340,93 @@ def test_teaching_subcommands(monkeypatch, capsys):
             ],
         },
     )
+    monkeypatch.setattr(
+        cli,
+        "get_course_assignments",
+        lambda client, cid, **kw: [{"id": 5, "name": "Homework 1"}],
+    )
     assert cli.main(["teaching", "submissions", "42", "5", "--with-statuses"]) == 0
     out = capsys.readouterr().out
     assert "1140001" in out
     assert "95" in out
+    assert "\n7 " not in out
+
+
+def test_rich_tables_hide_internal_ids_and_show_names(monkeypatch, capsys):
+    pytest.importorskip("rich")
+    from types import SimpleNamespace
+
+    from e3_sdk import _cli_ui
+
+    monkeypatch.setattr(_cli_ui, "_can_rich_tty", lambda **kw: True)
+
+    _cli_ui.render_mail({
+        "folder": "inbox",
+        "messages": [SimpleNamespace(
+            id=999,
+            unread=True,
+            course=SimpleNamespace(shortname="CS101"),
+            sender=SimpleNamespace(fullname="Alice"),
+            subject="Hello",
+            attachments=0,
+            time=1700000000,
+        )],
+    })
+    out = capsys.readouterr().out
+    assert "999" not in out
+    assert "Hello" in out
+
+    _cli_ui.render_calendar([{
+        "timesort": 1700000000,
+        "reminder_kind": "assign",
+        "course": {"shortname": "CS101"},
+        "normalized_name": "HW1",
+        "cmid": 888,
+    }])
+    out = capsys.readouterr().out
+    assert "888" not in out
+    assert "cmid" not in out
+    assert "HW1" in out
+
+    _cli_ui.render_grades_overview(
+        [{"courseid": 42, "grade_decoded": "95.00", "is_graded": True, "rank": 1}],
+        course_names={42: "Algorithms"},
+    )
+    out = capsys.readouterr().out
+    assert "Algorithms" in out
+    assert "Course ID" not in out
+    assert "42" not in out
+
+    _cli_ui.render_roster(
+        [{"id": 777, "student_id": "1140001", "display_name": "Alice", "roles": ["student"], "email": "a@example.edu"}],
+        course_id=42,
+        course_name="Algorithms",
+    )
+    out = capsys.readouterr().out
+    assert "Algorithms" in out
+    assert "User ID" not in out
+    assert "777" not in out
+    assert "1140001" in out
+
+    _cli_ui.render_teaching_submissions(
+        {
+            "course_id": 42,
+            "assign_id": 5,
+            "participants": [{
+                "id": 777,
+                "student_id": "1140001",
+                "display_name": "Alice",
+                "submitted": True,
+                "graded": True,
+                "grade": {"grade": "95", "is_graded": True},
+                "outside_table": False,
+            }],
+        },
+        course_name="Algorithms",
+        assign_name="Lab 1",
+    )
+    out = capsys.readouterr().out
+    assert "Algorithms / Lab 1" in out
+    assert "User ID" not in out
+    assert "777" not in out
+    assert "1140001" in out

@@ -82,6 +82,22 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _course_name_map(client: MoodleClient) -> dict[int, str]:
+    try:
+        raw = get_enrolled_courses(client, include_test_zone=True, strip_images=True)
+    except E3Error:
+        return {}
+    return {
+        course.id: course.display_title
+        for course in (parse_course(item) for item in raw)
+        if course.display_title
+    }
+
+
+def _course_display_name(client: MoodleClient, course_id: int) -> str | None:
+    return _course_name_map(client).get(course_id)
+
+
 def _cmd_sites(_args: argparse.Namespace) -> int:
     render_sites(BUILTIN_SITES)
     return 0
@@ -389,22 +405,23 @@ def _cmd_news(args: argparse.Namespace) -> int:
 def _cmd_materials(args: argparse.Namespace) -> int:
     interactive = is_interactive(args)
 
-    def _fetch(client: MoodleClient) -> tuple[Any, list[dict[str, Any]] | None]:
+    def _fetch(client: MoodleClient) -> tuple[Any, list[dict[str, Any]] | None, str | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
         materials = get_course_materials(client, course_id)
         pages = None
         if args.pages and materials.pages:
             pages = get_pages_by_courses(client, [course_id])
-        return materials, pages
+        course_name = None if args.json else _course_display_name(client, course_id)
+        return materials, pages, course_name
 
-    materials, pages = run_with_client(args, _fetch)
+    materials, pages, course_name = run_with_client(args, _fetch)
     if args.json:
         payload = asdict(materials)
         if pages is not None:
             payload["page_contents"] = pages
         _print_json(payload)
     else:
-        render_materials(materials, pages=pages)
+        render_materials(materials, pages=pages, course_name=course_name)
     return 0
 
 
@@ -418,7 +435,7 @@ def _cmd_announcements(args: argparse.Namespace) -> int:
         return 0
     interactive = is_interactive(args)
 
-    def _fetch(client: MoodleClient) -> tuple[int, dict[str, Any]]:
+    def _fetch(client: MoodleClient) -> tuple[int, dict[str, Any], str | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
         data = get_course_announcements(
             client,
@@ -428,15 +445,16 @@ def _cmd_announcements(args: argparse.Namespace) -> int:
             filter_expired=not args.include_expired,
             all_pages=args.all_pages,
         )
-        return course_id, data
+        course_name = None if args.json else _course_display_name(client, course_id)
+        return course_id, data, course_name
 
-    course_id, data = run_with_client(args, _fetch)
+    course_id, data, course_name = run_with_client(args, _fetch)
     if args.json:
         _print_json(data)
     else:
         render_discussions(
             data.get("discussions") or [],
-            title=f"Announcements — {course_id}",
+            title=f"Announcements — {course_name or course_id}",
             show_forum=args.qa,
             show_posts=args.posts,
         )
@@ -446,15 +464,17 @@ def _cmd_announcements(args: argparse.Namespace) -> int:
 def _cmd_assignments(args: argparse.Namespace) -> int:
     interactive = is_interactive(args)
 
-    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]]]:
+    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]], str | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
-        return course_id, get_course_assignments(client, course_id, include_status=not args.no_status)
+        assignments = get_course_assignments(client, course_id, include_status=not args.no_status)
+        course_name = None if args.json else _course_display_name(client, course_id)
+        return course_id, assignments, course_name
 
-    course_id, assignments = run_with_client(args, _fetch)
+    course_id, assignments, course_name = run_with_client(args, _fetch)
     if args.json:
         _print_json(assignments)
     else:
-        render_assignments(assignments, course_id=course_id)
+        render_assignments(assignments, course_id=course_id, course_name=course_name)
     return 0
 
 
@@ -468,29 +488,36 @@ def _cmd_quizzes(args: argparse.Namespace) -> int:
         return 0
     interactive = is_interactive(args)
 
-    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]]]:
+    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]], str | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
-        return course_id, get_course_quizzes(client, course_id, include_reviews=False)
+        quizzes = get_course_quizzes(client, course_id, include_reviews=False)
+        course_name = None if args.json else _course_display_name(client, course_id)
+        return course_id, quizzes, course_name
 
-    course_id, quizzes = run_with_client(args, _fetch)
+    course_id, quizzes, course_name = run_with_client(args, _fetch)
     if args.json:
         _print_json(quizzes)
     else:
-        render_quizzes(quizzes, course_id=course_id, show_attempts=args.attempts)
+        render_quizzes(quizzes, course_id=course_id, show_attempts=args.attempts, course_name=course_name)
     return 0
 
 
 def _cmd_grades(args: argparse.Namespace) -> int:
     if args.course is None:
-        grades = run_with_client(args, lambda client: get_overview_grades(client))
+        def _fetch_overview(client: MoodleClient) -> tuple[list[dict[str, Any]], dict[int, str]]:
+            grades = get_overview_grades(client)
+            course_names = {} if args.json else _course_name_map(client)
+            return grades, course_names
+
+        grades, course_names = run_with_client(args, _fetch_overview)
         if args.json:
             _print_json(grades)
         else:
-            render_grades_overview(grades)
+            render_grades_overview(grades, course_names=course_names)
         return 0
     interactive = is_interactive(args)
 
-    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]]]:
+    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]], str | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
         items = get_course_grade_items(
             client,
@@ -498,13 +525,14 @@ def _cmd_grades(args: argparse.Namespace) -> int:
             include_hidden=not args.no_hidden,
             include_categories=args.include_categories,
         )
-        return course_id, items
+        course_name = None if args.json else _course_display_name(client, course_id)
+        return course_id, items, course_name
 
-    course_id, items = run_with_client(args, _fetch)
+    course_id, items, course_name = run_with_client(args, _fetch)
     if args.json:
         _print_json(items)
     else:
-        render_grade_items(items, course_id=course_id)
+        render_grade_items(items, course_id=course_id, course_name=course_name)
     return 0
 
 
@@ -539,24 +567,27 @@ def _cmd_teaching_courses(args: argparse.Namespace) -> int:
 def _cmd_teaching_roster(args: argparse.Namespace) -> int:
     interactive = is_interactive(args)
 
-    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]]]:
+    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]], str | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
-        return course_id, get_enrolled_roster(client, course_id)
+        roster = get_enrolled_roster(client, course_id)
+        course_name = None if args.json else _course_display_name(client, course_id)
+        return course_id, roster, course_name
 
-    course_id, roster = run_with_client(args, _fetch)
+    course_id, roster, course_name = run_with_client(args, _fetch)
     if args.json:
         _print_json(roster)
     else:
-        render_roster(roster, course_id=course_id)
+        render_roster(roster, course_id=course_id, course_name=course_name)
     return 0
 
 
 def _cmd_teaching_submissions(args: argparse.Namespace) -> int:
     interactive = is_interactive(args)
 
-    def _fetch(client: MoodleClient) -> dict[str, Any]:
+    def _fetch(client: MoodleClient) -> tuple[dict[str, Any], str | None, str | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
         assign_id = args.assign_id
+        assign_name: str | None = None
         if assign_id is None:
             if not interactive:
                 raise E3Error("Assignment ID is required in non-interactive mode (--no-input).")
@@ -567,18 +598,29 @@ def _cmd_teaching_submissions(args: argparse.Namespace) -> int:
                 label_fn=lambda a: f"{a.get('id')} — {a.get('name') or '-'}",
             )
             assign_id = int(selected["id"])
-        return get_assignment_teaching_bundle(
+            assign_name = selected.get("name") or None
+        elif not args.json:
+            try:
+                for assign in get_course_assignments(client, course_id, include_status=False):
+                    if assign.get("id") == assign_id:
+                        assign_name = assign.get("name") or None
+                        break
+            except E3Error:
+                pass
+        bundle = get_assignment_teaching_bundle(
             client,
             course_id,
             assign_id,
             fetch_statuses=args.with_statuses,
         )
+        course_name = None if args.json else _course_display_name(client, course_id)
+        return bundle, course_name, assign_name
 
-    bundle = run_with_client(args, _fetch)
+    bundle, course_name, assign_name = run_with_client(args, _fetch)
     if args.json:
         _print_json(bundle)
     else:
-        render_teaching_submissions(bundle)
+        render_teaching_submissions(bundle, course_name=course_name, assign_name=assign_name)
     return 0
 
 
