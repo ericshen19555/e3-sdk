@@ -790,11 +790,110 @@ def test_async_refresh_calls_bypass_cache():
         assert bypassed == [False]
 
         state.refresh()
+        assert state.status == "Refreshing..."
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline and state.is_loading_entries():
             time.sleep(0.01)
         assert bypassed == [False, True]
+        assert state.status == ""
     finally:
+        loader.close()
+
+
+def test_async_refresh_clears_status_line_when_complete():
+    import threading
+    import time
+
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    dir_started = threading.Event()
+    dir_release = threading.Event()
+    prev_started = threading.Event()
+    prev_release = threading.Event()
+    dir_calls = 0
+    prev_calls = 0
+
+    def _load_preview() -> str:
+        nonlocal prev_calls
+        prev_calls += 1
+        if prev_calls >= 2:
+            prev_started.set()
+            prev_release.wait(timeout=2.0)
+        return f"preview v{prev_calls}"
+
+    item = VfsNode(id="f1", label="Notes.txt", kind="file", preview_loader=_load_preview)
+
+    def _load_dir() -> list[VfsNode]:
+        nonlocal dir_calls
+        dir_calls += 1
+        if dir_calls >= 2:
+            dir_started.set()
+            dir_release.wait(timeout=2.0)
+        return [item]
+
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=_load_dir)
+    console = Console(width=120, height=20, force_terminal=True, color_system=None)
+    loader = _cli_browser._AsyncVfsLoader(preview_debounce=0.0, preload_debounce=0.0)
+    try:
+        state = BrowserState(root=root, loader=loader)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and (
+            state.is_loading_entries() or state.is_loading_preview()
+        ):
+            time.sleep(0.01)
+        assert state.highlighted is item
+
+        # 1. Refresh starts: status is Refreshing... and rendered in footer.
+        state.refresh()
+        assert state.status == "Refreshing..."
+        assert dir_started.wait(timeout=1.0)
+        assert prev_started.wait(timeout=1.0)
+        frame_refreshing = _cli_browser._render_frame(state, console, size=(120, 20))
+        assert "Refreshing..." in frame_refreshing
+
+        # 2. Directory finishes while preview is still running: keep Refreshing...
+        dir_release.set()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and state.is_loading_entries():
+            time.sleep(0.01)
+        assert not state.is_loading_entries()
+        assert state.is_loading_preview(item)
+        assert state.status == "Refreshing..."
+
+        # 3. Preview finishes: status clears and footer returns to normal hints.
+        prev_release.set()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and loader.has_active_loads():
+            time.sleep(0.01)
+        assert not loader.has_active_loads()
+        frame_done = _cli_browser._render_frame(state, console, size=(120, 20))
+        assert state.status == ""
+        assert "Refreshing..." not in frame_done
+        assert "? help" in frame_done
+        assert "q quit" in frame_done
+
+        # 4. Another status message set during refresh is preserved after completion.
+        dir_started.clear()
+        dir_release.clear()
+        prev_started.clear()
+        prev_release.clear()
+        state.refresh()
+        assert state.status == "Refreshing..."
+        assert dir_started.wait(timeout=1.0)
+        state.handle_key("m")
+        assert state.status == "Preview: raw text"
+        dir_release.set()
+        prev_release.set()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and loader.has_active_loads():
+            time.sleep(0.01)
+        _cli_browser._render_frame(state, console, size=(120, 20))
+        assert state.status == "Preview: raw text"
+    finally:
+        dir_release.set()
+        prev_release.set()
         loader.close()
 
 

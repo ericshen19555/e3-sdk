@@ -544,18 +544,35 @@ class BrowserState:
     def breadcrumbs(self) -> str:
         return " / ".join(f.node.label for f in self.stack)
 
+    def _clear_completed_refresh_status(self) -> None:
+        if self.status != "Refreshing..." or self.loader is None:
+            return
+        if hasattr(self.loader, "has_active_loads"):
+            if not self.loader.has_active_loads():
+                self.status = ""
+            return
+        status, _, _ = self.loader.get_children_state(self.current_node)
+        if status != "loading":
+            self.status = ""
+
     def is_loading_entries(self) -> bool:
         if self.loader is None:
             return False
         status, _, _ = self.loader.get_children_state(self.current_node)
-        return status == "loading"
+        if status == "loading":
+            return True
+        self._clear_completed_refresh_status()
+        return False
 
     def is_loading_preview(self, target: VfsNode | None = None) -> bool:
         if self.loader is None:
             return False
         node = target if target is not None else (self.highlighted or self.current_node)
         status, _ = self.loader.get_preview_state(node)
-        return status == "loading"
+        if status == "loading":
+            return True
+        self._clear_completed_refresh_status()
+        return False
 
     def raw_entries(self, *, refresh: bool = False) -> list[VfsNode]:
         node = self.current_node
@@ -572,10 +589,12 @@ class BrowserState:
                 self._entries_cache[node.id] = entries
                 if prev_cached is None:
                     self._schedule_window_preload(entries)
+                self._clear_completed_refresh_status()
                 return entries
             if status == "error":
                 self._errors[node.id] = err or "Failed to load"
                 self._entries_cache[node.id] = []
+                self._clear_completed_refresh_status()
                 return []
             self._errors.pop(node.id, None)
             return []
@@ -754,6 +773,7 @@ class BrowserState:
             status, payload = self.loader.get_preview_state(target)
             if status == "loading":
                 return f"{target.default_preview()}\n\n{self.spinner_char()} Loading preview..."
+            self._clear_completed_refresh_status()
             return payload
         try:
             return target.load_preview()
@@ -1741,6 +1761,7 @@ def _build_frame_rows(
     footer_mid = term_h - 1
     footer_bot = term_h
     footer_inner_w = _content_budget(term_w)
+    state._clear_completed_refresh_status()
     if state.status:
         footer_text = _style_str(
             _truncate_cells(state.status, footer_inner_w), "bold yellow", console
