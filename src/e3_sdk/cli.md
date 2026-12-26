@@ -15,6 +15,15 @@ Headless `argparse`-based CLI entrypoint installed as the `e3` command with opti
 - `e3 ws <wsfunction> [key=value ...]`: direct read-only Web Service caller (replaces `scripts/e3-ws.py` with `assert_read_only` protection).
 - `e3 mail`: lists internal mail index without opening messages (preserves server-side unread state).
 - `e3 calendar`: lists unsubmitted action events or upcoming calendar view (with base64 images stripped).
+- `e3 news`: lists site-wide announcements (`forumid=1`) with optional `--posts`, `--limit`, `--include-expired`, `--all-pages`, and `--json`.
+- `e3 materials [course]`: lists course materials, links, pages, and skipped `mod_supervideo` entries (`--pages` also fetches Moodle page bodies). Accepts a numeric course ID, a case-insensitive subsequence query, or opens an interactive course selector when omitted on a TTY.
+- `e3 announcements [course]`: lists course announcements and optional Q&A forums (`--qa`, `--posts`, `--include-expired`, `--all-pages`), or prints a single thread via `--discussion-id`.
+- `e3 assignments [course]`: lists assignments and submission status (`--no-status` skips status lookups).
+- `e3 quizzes [course]`: lists course quizzes and optional `--attempts`, or shows a read-only attempt review via `--review <ATTEMPT_ID>` (never calls `mod_quiz_get_attempt_data`).
+- `e3 grades [course]`: shows cross-course overview grades when `course` is omitted, or per-course grade items when provided (`--no-hidden`, `--include-categories`).
+- `e3 teaching courses`: lists courses where the account has teaching permissions.
+- `e3 teaching roster [course]`: lists enrolled course roster (teacher/TA role).
+- `e3 teaching submissions [course] [assign_id]`: lists assignment submission bundle (`--with-statuses` fetches per-student status details); selects course and assignment interactively when omitted on a TTY.
 
 ## Shell completion
 
@@ -41,7 +50,9 @@ Add the matching command to your shell startup file to enable it in future sessi
 - `E3_TOKEN`: Moodle mobile token (preferred over passwords).
 - `E3_USERNAME` / `E3_PASSWORD`: credentials for `login` or automatic token refresh.
 
-All site/auth subcommands accept `--env-file <PATH>` and `--no-env-file`. Precedence is `CLI flags > os.environ > env file > default (nycu)`.
+All site/auth subcommands accept `--env-file <PATH>`, `--no-env-file`, and `--no-input` (or `E3_NO_INPUT=1`). Precedence is `CLI flags > os.environ > env file > default (nycu)`.
+
+Passing `--no-input`, setting `E3_NO_INPUT=1`, passing `--json`, or running with a non-TTY `stdin` disables all interactive prompts and selection menus across `login`, `sso`, and course-scoped query commands.
 
 `e3 login` and `e3 sso` save `E3_TOKEN` and site selection by default. `--print-token` disables all persistence and writes only the token to stdout; `--no-save` authenticates without persisting. Use `e3 auth status` to inspect saved state and `e3 auth logout` to clear token, username, and password.
 

@@ -25,14 +25,26 @@ from typing import Any
 
 from e3_sdk import _cli_env
 from e3_sdk._cli_env import resolve_config, run_with_client, save_login_token
+from e3_sdk._cli_prompt import is_interactive, is_no_input, resolve_course_id, select_option
 from e3_sdk._cli_ui import (
     render_archive_summary,
+    render_assignments,
     render_calendar,
     render_courses,
+    render_discussion_posts,
+    render_discussions,
+    render_grade_items,
+    render_grades_overview,
     render_json_pretty,
     render_mail,
+    render_materials,
     render_message,
+    render_quiz_review,
+    render_quizzes,
+    render_roster,
     render_sites,
+    render_teaching_courses,
+    render_teaching_submissions,
     run_archive_with_ui,
 )
 from e3_sdk.completion import SHELLS, candidates, shell_script
@@ -46,9 +58,24 @@ from e3_sdk.core.sso import (
     generate_passport,
     parse_sso_callback,
 )
+from dataclasses import asdict
+from e3_sdk.domains.announcements import (
+    get_course_announcements,
+    get_discussion_posts,
+    get_site_news,
+)
+from e3_sdk.domains.assignments import get_course_assignments
 from e3_sdk.domains.courses import get_enrolled_courses, parse_course
+from e3_sdk.domains.grades import get_course_grade_items, get_overview_grades
 from e3_sdk.domains.mail import list_mail
+from e3_sdk.domains.materials import get_course_materials, get_pages_by_courses
 from e3_sdk.domains.notifications import get_action_events, get_upcoming_events
+from e3_sdk.domains.quizzes import get_attempt_review, get_course_quizzes
+from e3_sdk.domains.teaching import (
+    get_assignment_teaching_bundle,
+    get_enrolled_roster,
+    get_teaching_courses,
+)
 
 
 def _print_json(data: Any) -> None:
@@ -62,21 +89,22 @@ def _cmd_sites(_args: argparse.Namespace) -> int:
 
 def _cmd_login(args: argparse.Namespace) -> int:
     config = resolve_config(args, require_explicit_exists=False)
+    interactive = is_interactive(args)
     base_url = config.base_url
     username = config.username
     if not username:
-        if not sys.stdin.isatty():
+        if not interactive:
             raise E3Error(
-                "No username available in non-interactive mode. "
+                "No username available in non-interactive mode (--no-input). "
                 "Pass --username or set E3_USERNAME."
             )
         username = input(f"Username ({base_url}): ").strip()
     password = config.password if not args.prompt_password else None
     password_entered_interactively = False
     if not password:
-        if not sys.stdin.isatty():
+        if not interactive:
             raise E3Error(
-                "No password available in non-interactive mode. "
+                "No password available in non-interactive mode (--no-input). "
                 "Configure ~/.config/e3-sdk/env or set E3_PASSWORD."
             )
         password = getpass.getpass(f"Password for {username}: ")
@@ -104,7 +132,7 @@ def _cmd_login(args: argparse.Namespace) -> int:
                     f"Login successful for {config.site_id or base_url}. Saved token to {saved_path}.",
                     level="success",
                 )
-            if password_entered_interactively:
+            if password_entered_interactively and interactive:
                 _cli_env.offer_password_save(
                     config,
                     username,
@@ -145,6 +173,10 @@ def _cmd_sso(args: argparse.Namespace) -> int:
             )
             callback_url = server.wait(timeout=args.timeout)
     else:
+        if is_no_input(args):
+            raise E3Error(
+                "SSO callback prompt disabled by --no-input; use --listen instead."
+            )
         prompt = "Paste the redirect callback URL (moodlemobile://token=...): "
         if args.print_token:
             print(prompt, file=sys.stderr)
@@ -332,6 +364,224 @@ def _cmd_calendar(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_news(args: argparse.Namespace) -> int:
+    if args.limit < 1:
+        raise E3Error("Limit must be a positive integer.")
+    perpage = max(args.limit, 50) if args.all_pages else args.limit
+    discussions = run_with_client(
+        args,
+        lambda client: get_site_news(
+            client,
+            forum_id=1,
+            perpage=perpage,
+            include_posts=args.posts,
+            filter_expired=not args.include_expired,
+            all_pages=args.all_pages,
+        ),
+    )
+    if args.json:
+        _print_json(discussions)
+    else:
+        render_discussions(discussions, title="Site News", show_posts=args.posts)
+    return 0
+
+
+def _cmd_materials(args: argparse.Namespace) -> int:
+    interactive = is_interactive(args)
+
+    def _fetch(client: MoodleClient) -> tuple[Any, list[dict[str, Any]] | None]:
+        course_id = resolve_course_id(client, args.course, interactive=interactive)
+        materials = get_course_materials(client, course_id)
+        pages = None
+        if args.pages and materials.pages:
+            pages = get_pages_by_courses(client, [course_id])
+        return materials, pages
+
+    materials, pages = run_with_client(args, _fetch)
+    if args.json:
+        payload = asdict(materials)
+        if pages is not None:
+            payload["page_contents"] = pages
+        _print_json(payload)
+    else:
+        render_materials(materials, pages=pages)
+    return 0
+
+
+def _cmd_announcements(args: argparse.Namespace) -> int:
+    if args.discussion_id is not None:
+        posts = run_with_client(args, lambda client: get_discussion_posts(client, args.discussion_id))
+        if args.json:
+            _print_json(posts)
+        else:
+            render_discussion_posts(posts, discussion_id=args.discussion_id)
+        return 0
+    interactive = is_interactive(args)
+
+    def _fetch(client: MoodleClient) -> tuple[int, dict[str, Any]]:
+        course_id = resolve_course_id(client, args.course, interactive=interactive)
+        data = get_course_announcements(
+            client,
+            course_id,
+            include_posts=args.posts,
+            include_qa=args.qa,
+            filter_expired=not args.include_expired,
+            all_pages=args.all_pages,
+        )
+        return course_id, data
+
+    course_id, data = run_with_client(args, _fetch)
+    if args.json:
+        _print_json(data)
+    else:
+        render_discussions(
+            data.get("discussions") or [],
+            title=f"Announcements — {course_id}",
+            show_forum=args.qa,
+            show_posts=args.posts,
+        )
+    return 0
+
+
+def _cmd_assignments(args: argparse.Namespace) -> int:
+    interactive = is_interactive(args)
+
+    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]]]:
+        course_id = resolve_course_id(client, args.course, interactive=interactive)
+        return course_id, get_course_assignments(client, course_id, include_status=not args.no_status)
+
+    course_id, assignments = run_with_client(args, _fetch)
+    if args.json:
+        _print_json(assignments)
+    else:
+        render_assignments(assignments, course_id=course_id)
+    return 0
+
+
+def _cmd_quizzes(args: argparse.Namespace) -> int:
+    if args.review is not None:
+        review = run_with_client(args, lambda client: get_attempt_review(client, args.review))
+        if args.json:
+            _print_json(review)
+        else:
+            render_quiz_review(review, attempt_id=args.review)
+        return 0
+    interactive = is_interactive(args)
+
+    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]]]:
+        course_id = resolve_course_id(client, args.course, interactive=interactive)
+        return course_id, get_course_quizzes(client, course_id, include_reviews=False)
+
+    course_id, quizzes = run_with_client(args, _fetch)
+    if args.json:
+        _print_json(quizzes)
+    else:
+        render_quizzes(quizzes, course_id=course_id, show_attempts=args.attempts)
+    return 0
+
+
+def _cmd_grades(args: argparse.Namespace) -> int:
+    if args.course is None:
+        grades = run_with_client(args, lambda client: get_overview_grades(client))
+        if args.json:
+            _print_json(grades)
+        else:
+            render_grades_overview(grades)
+        return 0
+    interactive = is_interactive(args)
+
+    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]]]:
+        course_id = resolve_course_id(client, args.course, interactive=interactive)
+        items = get_course_grade_items(
+            client,
+            course_id,
+            include_hidden=not args.no_hidden,
+            include_categories=args.include_categories,
+        )
+        return course_id, items
+
+    course_id, items = run_with_client(args, _fetch)
+    if args.json:
+        _print_json(items)
+    else:
+        render_grade_items(items, course_id=course_id)
+    return 0
+
+
+def _cmd_teaching_courses(args: argparse.Namespace) -> int:
+    def _fetch(client: MoodleClient) -> list[dict[str, Any]]:
+        raw = get_enrolled_courses(client, include_test_zone=args.include_test_zone, strip_images=True)
+        parsed = [parse_course(c) for c in raw]
+        access = get_teaching_courses(client, [c.id for c in parsed]) if parsed else {}
+        out = []
+        for c in parsed:
+            flags = access.get(c.id) or {}
+            if flags.get("can_manage") or flags.get("is_teacher") or any(flags.values()):
+                out.append({
+                    "id": c.id,
+                    "shortname": c.shortname,
+                    "term": c.term,
+                    "code": c.code,
+                    "display_title": c.display_title,
+                    "archive_path": c.archive_path,
+                    **flags,
+                })
+        return out
+
+    courses = run_with_client(args, _fetch)
+    if args.json:
+        _print_json(courses)
+    else:
+        render_teaching_courses(courses)
+    return 0
+
+
+def _cmd_teaching_roster(args: argparse.Namespace) -> int:
+    interactive = is_interactive(args)
+
+    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]]]:
+        course_id = resolve_course_id(client, args.course, interactive=interactive)
+        return course_id, get_enrolled_roster(client, course_id)
+
+    course_id, roster = run_with_client(args, _fetch)
+    if args.json:
+        _print_json(roster)
+    else:
+        render_roster(roster, course_id=course_id)
+    return 0
+
+
+def _cmd_teaching_submissions(args: argparse.Namespace) -> int:
+    interactive = is_interactive(args)
+
+    def _fetch(client: MoodleClient) -> dict[str, Any]:
+        course_id = resolve_course_id(client, args.course, interactive=interactive)
+        assign_id = args.assign_id
+        if assign_id is None:
+            if not interactive:
+                raise E3Error("Assignment ID is required in non-interactive mode (--no-input).")
+            assignments = get_course_assignments(client, course_id, include_status=False)
+            selected = select_option(
+                assignments,
+                title=f"Select an assignment (course {course_id})",
+                label_fn=lambda a: f"{a.get('id')} — {a.get('name') or '-'}",
+            )
+            assign_id = int(selected["id"])
+        return get_assignment_teaching_bundle(
+            client,
+            course_id,
+            assign_id,
+            fetch_statuses=args.with_statuses,
+        )
+
+    bundle = run_with_client(args, _fetch)
+    if args.json:
+        _print_json(bundle)
+    else:
+        render_teaching_submissions(bundle)
+    return 0
+
+
 def _add_site_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--site", help="Built-in site ID (default: nycu or E3_SITE)")
     parser.add_argument("--url", help=f"Custom HTTPS Moodle base URL (e.g. {DEFAULT_MOODLE_URL})")
@@ -344,6 +594,11 @@ def _add_site_args(parser: argparse.ArgumentParser) -> None:
         "--no-env-file",
         action="store_true",
         help="Ignore local env config file",
+    )
+    parser.add_argument(
+        "--no-input",
+        action="store_true",
+        help="Disable interactive prompts and menus (or set E3_NO_INPUT=1)",
     )
 
 
@@ -449,6 +704,79 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--limit", type=int, default=50, help="Max action events to return")
     p_cal.add_argument("--json", action="store_true", help="Output JSON")
     p_cal.set_defaults(func=_cmd_calendar)
+
+    p_news = sub.add_parser("news", help="List site-wide announcements (forumid=1)")
+    _add_auth_args(p_news)
+    p_news.add_argument("--limit", type=int, default=20, help="Max announcements per page")
+    p_news.add_argument("--posts", action="store_true", help="Include post contents")
+    p_news.add_argument("--include-expired", action="store_true", help="Include expired announcements")
+    p_news.add_argument("--all-pages", action="store_true", help="Fetch all discussion pages")
+    p_news.add_argument("--json", action="store_true", help="Output JSON")
+    p_news.set_defaults(func=_cmd_news)
+
+    p_materials = sub.add_parser("materials", help="List course materials, links, pages, and skipped videos")
+    _add_auth_args(p_materials)
+    p_materials.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
+    p_materials.add_argument("--pages", action="store_true", help="Fetch Moodle page bodies")
+    p_materials.add_argument("--json", action="store_true", help="Output JSON")
+    p_materials.set_defaults(func=_cmd_materials)
+
+    p_ann = sub.add_parser("announcements", help="List course announcements and Q&A discussions")
+    _add_auth_args(p_ann)
+    p_ann.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
+    p_ann.add_argument("--qa", action="store_true", help="Include general and Q&A forums")
+    p_ann.add_argument("--posts", action="store_true", help="Include post contents")
+    p_ann.add_argument("--discussion-id", type=int, help="Fetch posts for a single discussion")
+    p_ann.add_argument("--include-expired", action="store_true", help="Include expired discussions")
+    p_ann.add_argument("--all-pages", action="store_true", help="Fetch all discussion pages")
+    p_ann.add_argument("--json", action="store_true", help="Output JSON")
+    p_ann.set_defaults(func=_cmd_announcements)
+
+    p_assign = sub.add_parser("assignments", help="List course assignments and submission status")
+    _add_auth_args(p_assign)
+    p_assign.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
+    p_assign.add_argument("--no-status", action="store_true", help="Skip fetching submission statuses")
+    p_assign.add_argument("--json", action="store_true", help="Output JSON")
+    p_assign.set_defaults(func=_cmd_assignments)
+
+    p_quiz = sub.add_parser("quizzes", help="List course quizzes, attempts, or review an attempt")
+    _add_auth_args(p_quiz)
+    p_quiz.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
+    p_quiz.add_argument("--attempts", action="store_true", help="Show attempt list per quiz")
+    p_quiz.add_argument("--review", type=int, metavar="ATTEMPT_ID", help="Read-only review for a single attempt")
+    p_quiz.add_argument("--json", action="store_true", help="Output JSON")
+    p_quiz.set_defaults(func=_cmd_quizzes)
+
+    p_grades = sub.add_parser("grades", help="Show grade overview or single-course grade items")
+    _add_auth_args(p_grades)
+    p_grades.add_argument("course", nargs="?", metavar="COURSE", help="Optional course ID or subsequence query")
+    p_grades.add_argument("--no-hidden", action="store_true", help="Exclude hidden grade items")
+    p_grades.add_argument("--include-categories", action="store_true", help="Include category rows")
+    p_grades.add_argument("--json", action="store_true", help="Output JSON")
+    p_grades.set_defaults(func=_cmd_grades)
+
+    p_teaching = sub.add_parser("teaching", help="Teacher/TA read-only course, roster, and submission queries")
+    teaching_sub = p_teaching.add_subparsers(dest="teaching_command", required=True)
+
+    p_t_courses = teaching_sub.add_parser("courses", help="List courses where you have teaching permissions")
+    _add_auth_args(p_t_courses)
+    p_t_courses.add_argument("--include-test-zone", action="store_true", help="Include ICT.0112-NN test zone")
+    p_t_courses.add_argument("--json", action="store_true", help="Output JSON")
+    p_t_courses.set_defaults(func=_cmd_teaching_courses)
+
+    p_t_roster = teaching_sub.add_parser("roster", help="List enrolled course roster (teacher/TA)")
+    _add_auth_args(p_t_roster)
+    p_t_roster.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
+    p_t_roster.add_argument("--json", action="store_true", help="Output JSON")
+    p_t_roster.set_defaults(func=_cmd_teaching_roster)
+
+    p_t_subs = teaching_sub.add_parser("submissions", help="List assignment submission bundle (teacher/TA)")
+    _add_auth_args(p_t_subs)
+    p_t_subs.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
+    p_t_subs.add_argument("assign_id", nargs="?", type=int, metavar="ASSIGN_ID", help="Assignment ID")
+    p_t_subs.add_argument("--with-statuses", action="store_true", help="Fetch per-student submission status details")
+    p_t_subs.add_argument("--json", action="store_true", help="Output JSON")
+    p_t_subs.set_defaults(func=_cmd_teaching_submissions)
 
     return parser
 
