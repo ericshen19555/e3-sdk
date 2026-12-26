@@ -1058,7 +1058,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     args = parser.parse_args(argv)
     if args.command is None:
-        if sys.stdin.isatty() and sys.stdout.isatty() and not is_no_input():
+        if sys.stdin.isatty() and sys.stdout.isatty() and not is_no_input(args):
             args = parser.parse_args(["open"])
         else:
             parser.print_help()

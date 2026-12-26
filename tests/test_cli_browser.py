@@ -331,8 +331,7 @@ def test_cli_tui_dispatch_and_get_headless(monkeypatch, tmp_path: Path, capsys):
         "get_enrolled_courses",
         lambda client, **kw: [{"id": 42, "shortname": "1141.CS101", "fullname": "1141.CS101.Algorithms"}],
     )
-    monkeypatch.setattr(cli, "is_interactive", lambda args: not getattr(args, "no_input", False))
-    monkeypatch.setattr(cli, "is_no_input", lambda: False)
+    monkeypatch.delenv("E3_NO_INPUT", raising=False)
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
 
@@ -359,11 +358,13 @@ def test_cli_tui_dispatch_and_get_headless(monkeypatch, tmp_path: Path, capsys):
     assert "usage: e3" in capsys.readouterr().out
 
     # Bare `e3` with E3_NO_INPUT prints help even on TTY
+    import re
+
     monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr(cli, "is_no_input", lambda: True)
+    monkeypatch.setenv("E3_NO_INPUT", "1")
     assert cli.main([]) == 0
     assert seen == []
-    assert "usage: e3" in capsys.readouterr().out
+    assert "usage: e3" in re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out)
 
     # Default download directory is ~/Downloads
     from e3_sdk import _cli_browser
@@ -371,7 +372,7 @@ def test_cli_tui_dispatch_and_get_headless(monkeypatch, tmp_path: Path, capsys):
     assert _cli_browser._DEFAULT_DOWNLOAD_DIR == Path.home() / "Downloads"
 
     # `e3 get ...` is strictly headless even on a TTY
-    monkeypatch.setattr(cli, "is_no_input", lambda: False)
+    monkeypatch.delenv("E3_NO_INPUT", raising=False)
     monkeypatch.setattr(cli, "get_overview_grades", lambda client: [{"courseid": 42, "grade_decoded": "95.00", "is_graded": True}])
     seen.clear()
     assert cli.main(["get", "grades"]) == 0
