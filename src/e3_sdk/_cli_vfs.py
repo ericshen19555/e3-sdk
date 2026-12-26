@@ -385,6 +385,14 @@ def _material_file_node(mf: MaterialFile, *, prefix: str, parent_sub: str = "") 
         rel_path=rel,
         preview_loader=_preview,
         export_collector=_export,
+        meta={
+            "remote_file": {
+                "url": mf.url,
+                "filename": mf.filename,
+                "size": mf.size or None,
+                "mimetype": mf.server_mimetype,
+            }
+        },
     )
 
 
@@ -589,11 +597,23 @@ def _material_item_node(
             out.append(_material_file_node(mf, prefix=f"c:{course_id}:m:{item.cmid}"))
         return out
 
+    is_dir = has_children and (item.modname == "folder" or len(item.files) + len(item.intro_files) > 1)
+    item_meta: dict[str, Any] = {}
+    if not is_dir and item.modname == "resource" and len(item.files) == 1 and not item.intro_files:
+        mf0 = item.files[0]
+        item_meta["remote_file"] = {
+            "url": mf0.url,
+            "filename": mf0.filename,
+            "size": mf0.size or None,
+            "mimetype": mf0.server_mimetype,
+            "has_description": bool(item.description),
+        }
+
     return VfsNode(
         id=f"c:{course_id}:m:{item.cmid}",
         label=item.title,
         kind=item.kind,
-        is_dir=has_children and (item.modname == "folder" or len(item.files) + len(item.intro_files) > 1),
+        is_dir=is_dir,
         badge=badge,
         size=total_size,
         timestamp=item.timemodified or None,
@@ -607,6 +627,7 @@ def _material_item_node(
             else None
         ),
         on_clear=page_cache.clear if item.modname == "page" else None,
+        meta=item_meta,
     )
 
 
@@ -1018,6 +1039,14 @@ def _assignment_node(client: MoodleClient, course_id: int, assign: dict[str, Any
                     rel_path=f"{folder}/{sanitize_filename(fname)}",
                     preview_loader=_file_preview,
                     export_collector=_dl_one,
+                    meta={
+                        "remote_file": {
+                            "url": furl,
+                            "filename": fname,
+                            "size": fsize,
+                            "mimetype": str(f.get("mimetype") or ""),
+                        }
+                    },
                 )
             )
         if is_staff and aid:
