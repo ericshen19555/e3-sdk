@@ -144,7 +144,7 @@ class GitArchive:
     def commit_batch(self, pending: PendingCommit) -> str | None:
         """Stage *pending.paths* and create one commit; return short SHA or ``None``."""
         valid_paths = [
-            p for p in pending.paths if (self.repo_dir / p).exists() or self._is_tracked(p)
+            p for p in pending.paths if (self.repo_dir / p).exists() or self.is_tracked(p)
         ]
         if not valid_paths:
             return None
@@ -158,7 +158,8 @@ class GitArchive:
         sha = self._run("rev-parse", "--short", "HEAD").stdout.strip()
         return sha or None
 
-    def _is_tracked(self, rel_path: str) -> bool:
+    def is_tracked(self, rel_path: str) -> bool:
+        """Return whether *rel_path* is currently tracked in the Git index."""
         proc = self._run("--literal-pathspecs", "ls-files", "--error-unmatch", "--", rel_path, check=False)
         return proc.returncode == 0
 

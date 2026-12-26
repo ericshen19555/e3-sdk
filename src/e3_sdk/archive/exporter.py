@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -132,7 +133,24 @@ def _url_basename(url: str, fallback: str = "asset") -> str:
     return sanitize_filename(base) if base else fallback
 
 
-def _write_text_if_changed(path: Path, content: str) -> bool:
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _write_text_if_changed(path: Path, content: str, *, atomic: bool = False) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         try:
@@ -140,13 +158,16 @@ def _write_text_if_changed(path: Path, content: str) -> bool:
                 return False
         except OSError:
             pass
-    path.write_text(content, encoding="utf-8")
+    if atomic:
+        _atomic_write_text(path, content)
+    else:
+        path.write_text(content, encoding="utf-8")
     return True
 
 
-def _write_json_if_changed(path: Path, data: Any) -> bool:
+def _write_json_if_changed(path: Path, data: Any, *, atomic: bool = False) -> bool:
     rendered = json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    return _write_text_if_changed(path, rendered)
+    return _write_text_if_changed(path, rendered, atomic=atomic)
 
 
 class CourseArchiver:
@@ -187,7 +208,12 @@ class CourseArchiver:
                 data = json.loads(legacy.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and isinstance(data.get("courses"), dict):
                     self._save_state(data)
+                    was_tracked = self.options.git_commit and self.git.is_tracked(STATE_FILENAME)
                     legacy.unlink()
+                    if was_tracked:
+                        self.git.commit_batch(
+                            PendingCommit("archive", "sync", "remove legacy sync state", (STATE_FILENAME,))
+                        )
                     return data
             except (OSError, json.JSONDecodeError):
                 pass
@@ -203,7 +229,7 @@ class CourseArchiver:
         return {"courses": {}, "last_run": 0}
 
     def _save_state(self, state: dict[str, Any]) -> None:
-        _write_json_if_changed(self._state_path(), state)
+        _write_json_if_changed(self._state_path(), state, atomic=True)
 
     def _rel(self, path: Path) -> str:
         return os.path.relpath(path, self.output_dir)
