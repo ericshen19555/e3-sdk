@@ -28,7 +28,6 @@ from pathlib import Path
 from typing import Any
 
 from e3_sdk import _cli_env
-from e3_sdk._cli_browser import run_browser
 from e3_sdk._cli_env import resolve_config, run_with_client, save_login_token
 from e3_sdk._cli_prompt import is_interactive, is_no_input, resolve_course_id, resolve_item
 from e3_sdk._cli_vfs import (
@@ -95,6 +94,13 @@ def _print_json(data: Any) -> None:
 def _browser_output_dir(args: argparse.Namespace) -> Path | None:
     raw = getattr(args, "output", None)
     return Path(raw) if raw else None
+
+
+def run_browser(client: Any, root: Any, *, output_dir: Path | None = None) -> int:
+    """Lazily import and launch the interactive TUI browser."""
+    from e3_sdk._cli_browser import run_browser as _run_browser
+
+    return _run_browser(client, root, output_dir=output_dir)
 
 
 def _cmd_open(args: argparse.Namespace) -> int:

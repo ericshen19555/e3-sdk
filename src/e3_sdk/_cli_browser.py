@@ -23,8 +23,11 @@ import select
 import shutil
 import signal
 import sys
-import termios
 import threading
+try:
+    import termios
+except ImportError:  # pragma: no cover - Windows
+    termios = None  # type: ignore[assignment]
 import time
 import unicodedata
 from collections import OrderedDict
@@ -1691,6 +1694,7 @@ def _set_input_raw_keep_opost(fd: int) -> None:
     translated to ``\\r\\n`` and causes Rich's ``Live`` screen output to
     staircase to the right and scroll the top half off-screen.
     """
+    assert termios is not None
     attrs = termios.tcgetattr(fd)
     attrs[0] &= ~(termios.ICRNL | termios.IXON)
     attrs[1] |= termios.OPOST | termios.ONLCR
@@ -1707,7 +1711,8 @@ def run_browser(
     output_dir: Path | None = None,
 ) -> int:
     """Launch the interactive filesystem browser rooted at *root*."""
-    loader = _AsyncVfsLoader(client=client) if HAS_RICH else None
+    use_rich = HAS_RICH and termios is not None
+    loader = _AsyncVfsLoader(client=client) if use_rich else None
     prev_allow_stale: bool | None = None
     prev_on_revalidate: Any = None
     if loader is not None and isinstance(client, CachingMoodleClient):
@@ -1716,19 +1721,22 @@ def run_browser(
         client.allow_stale = True
         client.on_revalidate = lambda _key: loader.notify_revalidated()
     state = BrowserState(root=root, output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR, loader=loader)
-    if not HAS_RICH:
+    if not use_rich:
         return _run_plain_browser(client, state)
 
+    assert termios is not None
     console = Console(markup=False, highlight=False)
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
     resized = threading.Event()
-    old_sigwinch = signal.getsignal(signal.SIGWINCH)
+    has_sigwinch = hasattr(signal, "SIGWINCH")
+    old_sigwinch = signal.getsignal(signal.SIGWINCH) if has_sigwinch else None
 
     def _on_sigwinch(_signum: int, _frame: Any) -> None:
         resized.set()
 
-    signal.signal(signal.SIGWINCH, _on_sigwinch)
+    if has_sigwinch:
+        signal.signal(signal.SIGWINCH, _on_sigwinch)
     differ = _FrameDiffer()
     try:
         while True:
@@ -1793,5 +1801,6 @@ def run_browser(
         if prev_allow_stale is not None and isinstance(client, CachingMoodleClient):
             client.allow_stale = prev_allow_stale
             client.on_revalidate = prev_on_revalidate
-        signal.signal(signal.SIGWINCH, old_sigwinch)
+        if has_sigwinch and old_sigwinch is not None:
+            signal.signal(signal.SIGWINCH, old_sigwinch)
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)

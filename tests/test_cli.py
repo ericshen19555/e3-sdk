@@ -166,3 +166,29 @@ def test_sso_saves_by_default_and_print_token_is_stateless(isolated_env, monkeyp
     assert cli.main(["sso", "--site", "nycu", "--print-token"]) == 0
     assert capsys.readouterr().out == "sso-token\n"
     assert not env_file.exists()
+
+
+def test_cli_and_browser_import_without_termios():
+    import subprocess
+    import sys
+
+    script = (
+        "import sys\n"
+        "sys.modules['termios'] = None\n"
+        "import e3_sdk.cli as cli\n"
+        "import e3_sdk._cli_browser as browser\n"
+        "assert browser.termios is None\n"
+        "try:\n"
+        "    cli.main(['--help'])\n"
+        "except SystemExit as exc:\n"
+        "    assert exc.code == 0, exc.code\n"
+        "else:\n"
+        "    raise AssertionError('Expected SystemExit(0)')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
