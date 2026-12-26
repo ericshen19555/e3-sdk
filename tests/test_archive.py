@@ -20,6 +20,7 @@ import subprocess
 import threading
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import requests
@@ -349,3 +350,145 @@ def test_concurrent_downloader_uses_thread_local_sessions(tmp_path: Path, monkey
     client.close()
     assert set(closed) == worker_sessions | {client._session}
     assert len(closed) == 4
+
+
+def test_archive_sanitizes_traversal_server_ids(tmp_path: Path) -> None:
+    malicious_id = "../../escape"
+    long_cjk_attempt = "測" * 100
+    att_url = "https://e3p.nycu.edu.tw/webservice/pluginfile.php/1/note.txt"
+
+    class _StubTraversalClient:
+        base_url = "https://e3p.nycu.edu.tw"
+        token = "TOK"
+
+        def get_site_info(self) -> dict[str, Any]:
+            return {"userid": 7}
+
+        def call(self, wsfunction: str, params: dict[str, Any] | None = None) -> Any:
+            if wsfunction == "core_enrol_get_users_courses":
+                return [
+                    {
+                        "id": 10,
+                        "shortname": "1151.123456",
+                        "fullname": "1151.123456.微積分 Calculus",
+                        "categoryname": "115上學期",
+                    }
+                ]
+            if wsfunction == "core_user_get_course_user_profiles":
+                return [{"roles": [{"shortname": "student"}]}]
+            if wsfunction == "core_course_get_contents":
+                return []
+            if wsfunction == "mod_folder_get_folders_by_courses":
+                return {"folders": []}
+            if wsfunction == "mod_assign_get_assignments":
+                return {"courses": [{"id": 10, "assignments": []}]}
+            if wsfunction == "mod_quiz_get_quizzes_by_courses":
+                return {"quizzes": [{"id": 5, "course": 10, "coursemodule": 50, "name": "Midterm"}]}
+            if wsfunction == "mod_quiz_get_user_attempts":
+                return {
+                    "attempts": [
+                        {"id": 42, "attempt": malicious_id, "state": "finished"},
+                        {"id": None, "attempt": "", "state": "inprogress"},
+                        {"id": 43, "attempt": long_cjk_attempt, "state": "finished"},
+                    ]
+                }
+            if wsfunction == "mod_quiz_get_user_best_grade":
+                return {"hasgrade": True, "grade": 90}
+            if wsfunction == "mod_quiz_get_attempt_review":
+                return {"grade": 90, "attempt": {"id": (params or {}).get("attemptid")}, "questions": []}
+            return {}
+
+        def call_many_safe(self, reqs: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+            return [{"ok": True, "data": self.call(fn, p)} for fn, p in reqs]
+
+        def download_stream(self, url: str, dest: Path, chunk_size: int = 1024) -> int:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"ok")
+            return 2
+
+    out_dir = tmp_path / "archive"
+    archiver = CourseArchiver(
+        _StubTraversalClient(),
+        ArchiveOptions(
+            output_dir=out_dir,
+            include_quizzes=True,
+            include_grades=False,
+            include_site_news=True,
+            git_commit=False,
+        ),
+    )
+
+    ann_payload = {
+        "news_discussions": [
+            {
+                "discussion": malicious_id,
+                "subject": "Notice",
+                "forum_name": "公告",
+                "created": 1700000000,
+                "posts": [
+                    {
+                        "id": 1,
+                        "parentid": 0,
+                        "userfullname": "Teacher",
+                        "message": "<p>body</p>",
+                        "created": 1700000000,
+                        "attachments": [{"filename": "note.txt", "fileurl": att_url, "filesize": 2}],
+                    }
+                ],
+            }
+        ],
+        "qa_discussions": [],
+    }
+    site_news_payload = [
+        {
+            "discussion": malicious_id,
+            "subject": "Site Notice",
+            "created": 1700000000,
+            "posts": [
+                {
+                    "id": 2,
+                    "parentid": 0,
+                    "message": "<p>site</p>",
+                    "attachments": [{"filename": "note.txt", "fileurl": att_url, "filesize": 2}],
+                }
+            ],
+        }
+    ]
+
+    # Upstream domains/announcements.py coerces IDs to int when all_pages=True;
+    # patch at the importer boundary to test exporter defense-in-depth directly.
+    with (
+        patch("e3_sdk.archive.exporter.get_course_announcements", autospec=True, return_value=ann_payload),
+        patch("e3_sdk.archive.exporter.get_site_news", autospec=True, return_value=site_news_payload),
+    ):
+        report = archiver.run()
+
+    assert report.files_failed == 0
+    assert report.files_downloaded == 2
+
+    all_files = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert all_files
+    resolved_out = out_dir.resolve()
+    for path in all_files:
+        assert path.resolve().is_relative_to(resolved_out), f"Escaped output_dir: {path}"
+        assert len(path.name.encode("utf-8")) <= 255
+
+    ann_dir = out_dir / "1151" / "123456_微積分" / "announcements" / "公告"
+    assert (ann_dir / "assets" / "d_.._.._escape" / "note.txt").exists()
+    assert (ann_dir / ".._.._escape_Notice.md").exists()
+
+    sn_dir = out_dir / "site_news"
+    assert (sn_dir / "assets" / "d_.._.._escape" / "note.txt").exists()
+    assert (sn_dir / ".._.._escape_Site Notice.md").exists()
+
+    q_dir = out_dir / "1151" / "123456_微積分" / "quizzes" / "5_Midterm"
+    assert (q_dir / "attempt_.._.._escape.json").exists()
+    assert (q_dir / "attempt_.._.._escape_review.json").exists()
+    assert (q_dir / "attempt_unknown.json").exists()
+    long_attempts = [p for p in q_dir.glob("attempt_*.json") if p.name not in {
+        "attempt_.._.._escape.json",
+        "attempt_.._.._escape_review.json",
+        "attempt_unknown.json",
+    }]
+    assert len(long_attempts) == 2
+    assert all(len(p.name.encode("utf-8")) <= 220 for p in long_attempts)

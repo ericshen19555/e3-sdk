@@ -416,7 +416,7 @@ class CourseArchiver:
                 forum_name = _safe_segment(str(disc.get("forum_name") or bucket), bucket)
                 disc_dir = ann_dir / forum_name
                 md_path = disc_dir / f"{_safe_segment(f'{disc_id}_{subject}', f'disc_{disc_id}')}.md"
-                assets_dir = disc_dir / "assets" / f"d_{disc_id}"
+                assets_dir = disc_dir / "assets" / _safe_segment(f"d_{disc_id}", "d_0")
                 tasks: list[DownloadTask] = []
                 used_assets: set[str] = set()
 
@@ -643,12 +643,14 @@ class CourseArchiver:
             for attempt in q.get("attempts_list") or []:
                 att_id = attempt.get("id")
                 att_num = attempt.get("attempt") or att_id
-                att_json = q_dir / f"attempt_{att_num}.json"
+                raw_att = "" if att_num is None else str(att_num).strip()
+                safe_att = _safe_segment(raw_att, "unknown") if raw_att else "unknown"
+                att_json = q_dir / f"attempt_{safe_att}.json"
                 if _write_json_if_changed(att_json, attempt):
                     changed.append(self._rel(att_json))
                 review = reviews.get(att_id)
                 if review:
-                    rev_json = q_dir / f"attempt_{att_num}_review.json"
+                    rev_json = q_dir / f"attempt_{safe_att}_review.json"
                     if _write_json_if_changed(rev_json, review):
                         changed.append(self._rel(rev_json))
 
@@ -717,7 +719,7 @@ class CourseArchiver:
             did = disc.get("discussion") or disc.get("id") or 0
             subject = str(disc.get("subject") or disc.get("name") or f"news_{did}").strip()
             md_path = sn_dir / f"{_safe_segment(f'{did}_{subject}', f'news_{did}')}.md"
-            assets_dir = sn_dir / "assets" / f"d_{did}"
+            assets_dir = sn_dir / "assets" / _safe_segment(f"d_{did}", "d_0")
             tasks: list[DownloadTask] = []
             used_assets: set[str] = set()
             lines = [f"# {subject}", "", f"- Created: {_format_ts(disc.get('created'))}", ""]

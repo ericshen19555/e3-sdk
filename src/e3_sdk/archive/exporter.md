@@ -15,6 +15,7 @@ High-level, strictly read-only course archiver orchestrating downloads, Markdown
 - **Course selection semantics**: Selection runs before per-course sync. `course_ids=None` selects all enrolled courses; `course_ids=[]` selects none. Exclusions always take precedence, and existing archived files are preserved when a course is excluded.
 - **Selective commits**: Commits only files generated or updated by the run, leaving unrelated working-tree files and staged changes untouched. Batches are grouped as `[course](type): msg`.
 - **Progress callback threading**: Optional `event_callback` download events may arrive from worker threads; the legacy string progress callback remains supported.
+- **Server-ID path sanitization**: Discussion asset directories (`d_<id>`) and quiz attempt filenames (`attempt_<num>.json`, `attempt_<num>_review.json`) pass raw server IDs through `_safe_segment()` (with `"d_0"` / `"unknown"` fallbacks) so malformed or overlong values cannot traverse outside the archive root or exceed filesystem byte limits.
 
 ## Archival Completeness Decisions
 
