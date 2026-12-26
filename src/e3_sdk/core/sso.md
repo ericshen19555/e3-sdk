@@ -12,7 +12,8 @@ Adapted from EM3 commit `bca683c05101d1ab11494aab4adf8e5e6ba99d2d`:
 - **Stdlib crypto**: Uses `hashlib.md5` and `hmac.compare_digest` instead of EM3's inline JS MD5 implementation, and drops browser `localStorage` / `navigator.registerProtocolHandler`.
 - **Lenient callback decoding**: Accepts both standard base64 and base64url, restores missing padding, and preserves optional `privatetoken` (the 3rd `:::` segment) when present.
 - **Optional cookie dependency**: Imports `browser_cookie3` lazily inside `load_session_cookies`, raising an `ImportError` pointing to `uv sync --extra cookies` when absent.
-- **Loopback listener hygiene**: `SsoCallbackServer` captures one callback request and ignores `/favicon.ico` requests from browsers.
+- **Anchored token parsing**: `_TOKEN_PARAM_RE` requires a delimiter boundary (`^`, `?`, `&`, `:`, or `/`) before `token=` so query parameters like `other_token=` are not mistaken for the Moodle token.
+- **Loopback listener hygiene**: `SsoCallbackServer` captures only the first request carrying a `token=` parameter, returns `204` for `/favicon.ico`, non-token browser probes (e.g., `/apple-touch-icon.png`), and subsequent requests so the captured token cannot be overwritten, and tracks `_started`/`_closed` flags so `close()` before `start()` never hangs in `BaseServer.shutdown()`.
 
 ## Moodle 4.5 Quirks
 

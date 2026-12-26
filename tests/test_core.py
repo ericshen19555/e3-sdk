@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
+import threading
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -33,6 +35,7 @@ from e3_sdk.core import (
     MoodleClient,
     MoodleError,
     ReadOnlyViolationError,
+    SsoCallbackServer,
     assert_read_only,
     attach_token,
     build_sso_launch_url,
@@ -194,9 +197,57 @@ def test_sso_passport_verification() -> None:
     assert creds["token"] == "TOK123"
     assert creds["privatetoken"] == "PRIV456"
 
+    # Raw base64, HTTP callback, and decoy other_token= parameter.
+    assert parse_sso_callback(payload, base, passport)["token"] == "TOK123"
+    assert parse_sso_callback(f"http://127.0.0.1:8080/?token={payload}", base, passport)["token"] == "TOK123"
+    assert (
+        parse_sso_callback(f"http://127.0.0.1:8080/?other_token=bad&token={payload}", base, passport)["token"]
+        == "TOK123"
+    )
+    with pytest.raises(AuthError):
+        parse_sso_callback(f"http://127.0.0.1:8080/?other_token={payload}", base, passport)
+
     bad_payload = base64.b64encode(b"deadbeef:::TOK123").decode("ascii")
     with pytest.raises(AuthError):
         parse_sso_callback(f"moodlemobile://token={bad_payload}", base, passport)
+
+
+def test_sso_callback_server_close_before_start() -> None:
+    server = SsoCallbackServer()
+    closer = threading.Thread(target=server.close, daemon=True)
+    closer.start()
+    closer.join(timeout=2.0)
+    assert not closer.is_alive(), "SsoCallbackServer.close() blocked before start()"
+    # Repeated close() and start() after close() must remain safe no-ops.
+    server.close()
+    server.start()
+
+
+def test_sso_callback_server_ignores_probes_and_overwrite() -> None:
+    def _get(host: str, port: int, path: str) -> int:
+        conn = http.client.HTTPConnection(host, port, timeout=2.0)
+        try:
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            resp.read()
+            return resp.status
+        finally:
+            conn.close()
+
+    with SsoCallbackServer() as server:
+        # Non-token browser probes before the real callback must not consume the event.
+        assert _get(server.host, server.port, "/apple-touch-icon.png") == 204
+        assert _get(server.host, server.port, "/favicon.ico") == 204
+        assert _get(server.host, server.port, "/?other_token=bad") == 204
+
+        # First real callback captures the token and returns 200 HTML.
+        assert _get(server.host, server.port, "/?token=GOOD_TOKEN") == 200
+
+        # Subsequent callbacks and probes must not overwrite the captured token.
+        assert _get(server.host, server.port, "/?token=OVERWRITE_TOKEN") == 204
+        assert _get(server.host, server.port, "/apple-touch-icon.png") == 204
+
+        assert server.wait(timeout=2.0) == f"{server.url}/?token=GOOD_TOKEN"
 
 
 def test_client_errors_batch_and_download(tmp_path: Path) -> None:

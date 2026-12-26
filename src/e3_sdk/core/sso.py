@@ -34,7 +34,7 @@ from urllib.parse import unquote, urlencode, urlsplit
 from .errors import AuthError
 from .site import join_site_url, normalize_base_url
 
-_TOKEN_PARAM_RE = re.compile(r"token=([^&#\s]+)")
+_TOKEN_PARAM_RE = re.compile(r"(?:^|[?&:/])token=([^&#\s]+)")
 _ALLOWED_BROWSERS: frozenset[str] = frozenset(
     {"chrome", "chromium", "firefox", "edge", "brave", "safari", "opera", "vivaldi"}
 )
@@ -149,17 +149,29 @@ class SsoCallbackServer:
 
     def __init__(self, host: str = "127.0.0.1", port: int = 0) -> None:
         self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._started = False
+        self._closed = False
         self._captured_path: str | None = None
         parent = self
 
         class _Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
-                if self.path.startswith("/favicon.ico"):
+                if self.path.startswith("/favicon.ico") or not _TOKEN_PARAM_RE.search(unquote(self.path)):
                     self.send_response(204)
                     self.end_headers()
                     return
-                parent._captured_path = self.path
-                parent._event.set()
+                with parent._lock:
+                    if parent._event.is_set():
+                        already_captured = True
+                    else:
+                        parent._captured_path = self.path
+                        parent._event.set()
+                        already_captured = False
+                if already_captured:
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 body = b"<!doctype html><meta charset='utf-8'><title>e3-sdk SSO</title><p>SSO callback received. You may close this tab.</p>"
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -182,8 +194,11 @@ class SsoCallbackServer:
 
     def start(self) -> None:
         """Start serving in a background daemon thread."""
-        if not self._thread.is_alive():
+        with self._lock:
+            if self._closed or self._started:
+                return
             self._thread.start()
+            self._started = True
 
     def wait(self, timeout: float = 180.0) -> str:
         """Block until a callback request arrives and return its full local URL."""
@@ -194,9 +209,15 @@ class SsoCallbackServer:
 
     def close(self) -> None:
         """Shut down and close the underlying socket."""
-        self._server.shutdown()
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            was_started = self._started
+        if was_started:
+            self._server.shutdown()
         self._server.server_close()
-        if self._thread.is_alive():
+        if was_started and self._thread.is_alive():
             self._thread.join(timeout=2.0)
 
     def __enter__(self) -> SsoCallbackServer:
