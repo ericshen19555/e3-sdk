@@ -385,7 +385,7 @@ def get_assignment_teaching_bundle(
         gradable_raw = _safe_gradable_users(client, cid)
 
     submissions: dict[int, dict[str, Any]] = {}
-    for assignment in subs_res.get("assignments") or []:
+    for assignment in (subs_res or {}).get("assignments") or []:
         for sub in assignment.get("submissions") or []:
             uid = int(sub["userid"])
             existing = submissions.get(uid)
@@ -395,7 +395,7 @@ def get_assignment_teaching_bundle(
                 submissions[uid] = dict(sub)
 
     grades: dict[int, dict[str, Any]] = {}
-    for assignment in grades_res.get("assignments") or []:
+    for assignment in (grades_res or {}).get("assignments") or []:
         for row in assignment.get("grades") or []:
             parsed = _parse_grade_row(row)
             uid = parsed["userid"]
@@ -404,7 +404,7 @@ def get_assignment_teaching_bundle(
                 grades[uid] = parsed
 
     user_mappings: dict[int, int] = {}
-    for assignment in mappings_res.get("assignments") or []:
+    for assignment in (mappings_res or {}).get("assignments") or []:
         for mapping in assignment.get("mappings") or []:
             if mapping.get("userid") is not None and mapping.get("id") is not None:
                 user_mappings[int(mapping["userid"])] = int(mapping["id"])

@@ -525,17 +525,17 @@ def _cmd_announcements(args: argparse.Namespace) -> int:
                     id_fn=lambda d: d.get("discussion") or d.get("id"),
                     kind="discussion",
                 )
-                did = int(selected.get("discussion") or selected.get("id"))
-                posts = get_discussion_posts(client, did)
-                return discussions, did, posts
+                did = int(selected.get("discussion") or selected.get("id") or 0)
+                topic_posts = get_discussion_posts(client, did)
+                return discussions, did, topic_posts
             return discussions, None, None
 
-        discussions, discussion_id, posts = run_with_client(args, _fetch_all)
-        if discussion_id is not None and posts is not None:
+        discussions, discussion_id, topic_posts = run_with_client(args, _fetch_all)
+        if discussion_id is not None and topic_posts is not None:
             if args.json:
-                _print_json(posts)
+                _print_json(topic_posts)
             else:
-                render_discussion_posts(posts, discussion_id=discussion_id)
+                render_discussion_posts(topic_posts, discussion_id=discussion_id)
             return 0
         if args.json:
             _print_json(discussions)
@@ -572,17 +572,17 @@ def _cmd_announcements(args: argparse.Namespace) -> int:
                 id_fn=lambda d: d.get("discussion") or d.get("id"),
                 kind="discussion",
             )
-            did = int(selected.get("discussion") or selected.get("id"))
-            posts = get_discussion_posts(client, did)
-            return course_id, data, course_name, did, posts
+            did = int(selected.get("discussion") or selected.get("id") or 0)
+            topic_posts = get_discussion_posts(client, did)
+            return course_id, data, course_name, did, topic_posts
         return course_id, data, course_name, None, None
 
-    course_id, data, course_name, discussion_id, posts = run_with_client(args, _fetch)
-    if discussion_id is not None and posts is not None:
+    course_id, data, course_name, discussion_id, topic_posts = run_with_client(args, _fetch)
+    if discussion_id is not None and topic_posts is not None:
         if args.json:
-            _print_json(posts)
+            _print_json(topic_posts)
         else:
-            render_discussion_posts(posts, discussion_id=discussion_id)
+            render_discussion_posts(topic_posts, discussion_id=discussion_id)
         return 0
     if args.json:
         _print_json(data)
@@ -651,17 +651,17 @@ def _cmd_quizzes(args: argparse.Namespace) -> int:
                 id_fn=lambda a: a.get("id"),
                 kind="attempt",
             )
-            attempt_id = int(attempt["id"])
-            review = get_attempt_review(client, attempt_id)
-            return course_id, quizzes, course_name, attempt_id, review
+            rev_attempt_id = int(attempt["id"])
+            rev_data = get_attempt_review(client, rev_attempt_id)
+            return course_id, quizzes, course_name, rev_attempt_id, rev_data
         return course_id, quizzes, course_name, None, None
 
-    course_id, quizzes, course_name, attempt_id, review = run_with_client(args, _fetch)
-    if attempt_id is not None and review is not None:
+    course_id, quizzes, course_name, rev_attempt_id, rev_data = run_with_client(args, _fetch)
+    if rev_attempt_id is not None and rev_data is not None:
         if args.json:
-            _print_json(review)
+            _print_json(rev_data)
         else:
-            render_quiz_review(review, attempt_id=attempt_id)
+            render_quiz_review(rev_data, attempt_id=rev_attempt_id)
         return 0
     if args.json:
         _print_json(quizzes)

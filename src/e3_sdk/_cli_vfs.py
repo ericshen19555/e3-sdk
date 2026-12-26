@@ -596,6 +596,17 @@ def build_materials_root(
                 _material_item_node(client, course_id, item, page_cache=page_cache)
                 for item in sec_items
             ]
+
+            def _sec_children(_items: list[VfsNode] = item_nodes) -> list[VfsNode]:
+                return list(_items)
+
+            def _sec_preview(_sn: str = sec_name, _si: list[Any] = sec_items) -> str:
+                return f"# {_sn}\n\n" + "\n".join(
+                    f"- [{it.kind.upper()}] {it.title}"
+                    + (f" (skipped: {it.skipped_reason})" if it.modname == "supervideo" else "")
+                    for it in _si
+                )
+
             nodes.append(
                 VfsNode(
                     id=f"c:{course_id}:sec:{sec_rel}",
@@ -604,15 +615,8 @@ def build_materials_root(
                     is_dir=True,
                     badge=f"{len(item_nodes)} items",
                     rel_path=sec_rel,
-                    children_loader=lambda items=item_nodes: list(items),
-                    preview_loader=lambda sn=sec_name, si=sec_items: (
-                        f"# {sn}\n\n"
-                        + "\n".join(
-                            f"- [{it.kind.upper()}] {it.title}"
-                            + (f" (skipped: {it.skipped_reason})" if it.modname == "supervideo" else "")
-                            for it in si
-                        )
-                    ),
+                    children_loader=_sec_children,
+                    preview_loader=_sec_preview,
                 )
             )
         return nodes
@@ -796,6 +800,10 @@ def build_announcements_root(
         for fname, items in by_forum.items():
             frel = _safe_segment(fname, "forum")
             dnodes = [_discussion_node(client, d, prefix=f"c:{course_id}:f:{frel}") for d in items]
+
+            def _forum_children(_ds: list[VfsNode] = dnodes) -> list[VfsNode]:
+                return list(_ds)
+
             nodes.append(
                 VfsNode(
                     id=f"c:{course_id}:forum:{frel}",
@@ -804,7 +812,7 @@ def build_announcements_root(
                     is_dir=True,
                     badge=f"{len(dnodes)} posts",
                     rel_path=frel,
-                    children_loader=lambda ds=dnodes: list(ds),
+                    children_loader=_forum_children,
                 )
             )
         return nodes
@@ -946,6 +954,9 @@ def _assignment_node(client: MoodleClient, course_id: int, assign: dict[str, Any
                     downloads=[DownloadTask(url=_url, dest_path=dest_root / _folder / sanitize_filename(_name), expected_size=_size)]
                 )
 
+            def _file_preview(_n: str = fname, _t: str = tag, _s: int | None = fsize, _fd: str = folder) -> str:
+                return f"# {_n}\n\n- Category: `{_t}` (`{_fd}/`)\n- Size: {_fmt_size(_s)}\n\nPress `d` to download."
+
             out.append(
                 VfsNode(
                     id=f"c:{course_id}:a:{aid}:{folder}:{fname}",
@@ -955,9 +966,7 @@ def _assignment_node(client: MoodleClient, course_id: int, assign: dict[str, Any
                     badge=tag,
                     size=fsize,
                     rel_path=f"{folder}/{sanitize_filename(fname)}",
-                    preview_loader=lambda _n=fname, _t=tag, _s=fsize, _fd=folder: (
-                        f"# {_n}\n\n- Category: `{_t}` (`{_fd}/`)\n- Size: {_fmt_size(_s)}\n\nPress `d` to download."
-                    ),
+                    preview_loader=_file_preview,
                     export_collector=_dl_one,
                 )
             )
@@ -1202,6 +1211,14 @@ def build_course_grades_root(
                     lines.extend(["", "## Feedback", "", html_to_markdown(str(it["feedback"]), base_url=client.base_url)])
                 return "\n".join(lines)
 
+            def _grade_export(dest_root: Path, _items: list[dict[str, Any]] = items) -> ExportPlan:
+                return ExportPlan(
+                    generated=[
+                        GeneratedFile(dest_root / "grades.json", json.dumps(_items, ensure_ascii=False, indent=2, sort_keys=True) + "\n"),
+                        GeneratedFile(dest_root / "grades.md", _grades_to_md(title, _items)),
+                    ]
+                )
+
             nodes.append(
                 VfsNode(
                     id=f"c:{course_id}:grade:{idx}",
@@ -1210,12 +1227,7 @@ def build_course_grades_root(
                     is_dir=False,
                     badge=f"{grade}{hidden}",
                     preview_loader=_preview,
-                    export_collector=lambda dest_root, _items=items: ExportPlan(
-                        generated=[
-                            GeneratedFile(dest_root / "grades.json", json.dumps(_items, ensure_ascii=False, indent=2, sort_keys=True) + "\n"),
-                            GeneratedFile(dest_root / "grades.md", _grades_to_md(title, _items)),
-                        ]
-                    ),
+                    export_collector=_grade_export,
                 )
             )
         return nodes
@@ -1469,6 +1481,14 @@ def build_roster_root(client: MoodleClient, course_id: int, *, label: str = "ros
             sid = str(person.get("student_id") or "")
             roles = ", ".join(str(r) for r in (person.get("roles") or [])) or "-"
             display = f"{sid} {name}".strip() if sid else name
+            def _roster_preview(p: dict[str, Any] = person, r: str = roles) -> str:
+                return (
+                    f"# {p.get('display_name') or p.get('fullname') or '-'}\n\n"
+                    f"- Student ID: {p.get('student_id') or '-'}\n"
+                    f"- Roles: {r}\n"
+                    f"- Email: {p.get('email') or '-'}\n"
+                )
+
             nodes.append(
                 VfsNode(
                     id=f"c:{course_id}:roster:{idx}",
@@ -1477,12 +1497,7 @@ def build_roster_root(client: MoodleClient, course_id: int, *, label: str = "ros
                     is_dir=False,
                     badge=roles,
                     downloadable=False,
-                    preview_loader=lambda p=person, r=roles: (
-                        f"# {p.get('display_name') or p.get('fullname') or '-'}\n\n"
-                        f"- Student ID: {p.get('student_id') or '-'}\n"
-                        f"- Roles: {r}\n"
-                        f"- Email: {p.get('email') or '-'}\n"
-                    ),
+                    preview_loader=_roster_preview,
                 )
             )
         return nodes
@@ -1598,6 +1613,9 @@ def build_teaching_submissions_root(
                             lines.append(f"- {f.get('filename') or '-'} ({_fmt_size(f.get('filesize'))})")
                 return "\n".join(lines)
 
+            def _sub_export(dest_root: Path, _p: dict[str, Any] = p) -> ExportPlan:
+                return _participant_export(_p, dest_root)
+
             nodes.append(
                 VfsNode(
                     id=f"c:{course_id}:a:{assign_id}:sub:{idx}",
@@ -1607,7 +1625,7 @@ def build_teaching_submissions_root(
                     badge=status,
                     rel_path=_safe_segment(folder_name(p)),
                     preview_loader=_preview,
-                    export_collector=lambda dest_root, _p=p: _participant_export(_p, dest_root),
+                    export_collector=_sub_export,
                 )
             )
         return nodes

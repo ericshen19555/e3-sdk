@@ -46,7 +46,8 @@ def extract_cmid_from_event(event: dict[str, Any]) -> int | None:
     ``quiz`` id. Parsing ``?id=<cmid>`` from ``url`` / ``action.url`` is the
     reliable method verified by EM3.
     """
-    action = event.get("action") if isinstance(event.get("action"), dict) else {}
+    raw_action = event.get("action")
+    action: dict[str, Any] = raw_action if isinstance(raw_action, dict) else {}
     for candidate in (event.get("url"), action.get("url")):
         if not candidate:
             continue

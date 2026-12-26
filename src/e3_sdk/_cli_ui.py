@@ -71,15 +71,14 @@ def render_message(
     }
     prefix = f"{level}: "
     if _can_rich_stream(stream):
-        color_system = (
-            None if "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb" else "standard"
-        )
         Console(
             file=stream,
             markup=False,
             highlight=False,
             force_terminal=True,
-            color_system=color_system,
+            color_system=None
+            if "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb"
+            else "standard",
         ).print(Text(prefix, style=styles[level]) + Text(message))
     else:
         print(prefix + message, file=stream)
@@ -408,11 +407,11 @@ def render_quizzes(
             print(f"{state:<10} open={opened:<16} close={closed:<16} attempts={attempts} grade={grade}  {name}")
     if show_attempts:
         for quiz in quizzes:
-            attempts = quiz.get("attempts_list") or []
-            if not attempts:
+            attempts_list = quiz.get("attempts_list") or []
+            if not attempts_list:
                 continue
             print(f"\nAttempts for {quiz.get('name') or quiz.get('id')}:")
-            for att in attempts:
+            for att in attempts_list:
                 print(
                     f"  #{att.get('attempt')} state={att.get('state')} "
                     f"sumgrades={att.get('sumgrades')} finished={_fmt_ts(att.get('timefinish'))}"

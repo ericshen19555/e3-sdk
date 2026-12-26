@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import os
+from collections.abc import Iterable
+from typing import Any
 
 from e3_sdk.core.sites import BUILTIN_SITES
 from e3_sdk.domains.mail import VALID_FOLDERS
@@ -79,6 +81,7 @@ def _directories(prefix: str) -> list[str]:
 
 
 def _values(action: argparse.Action, prefix: str) -> list[str]:
+    values: Iterable[Any]
     if action.dest == "site":
         values = [site.id for site in BUILTIN_SITES]
     elif action.dest == "folder":

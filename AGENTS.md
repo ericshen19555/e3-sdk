@@ -30,6 +30,7 @@ Knowledge lives next to the code. Every non-trivial source module under `src/` a
 ```sh
 uv sync --extra dev          # install runtime + test deps
 uv run pytest                # run unit tests
+uv run mypy src              # run static type checks
 uv run python scripts/sync_upstream.py --check
 uv run e3 --help
 ```

@@ -538,7 +538,7 @@ def clean_question_html(
         classes = [c for c in (acc.get("class") or []) if c != "accesshide"]
         if "sr-only" not in classes:
             classes.append("sr-only")
-        acc["class"] = classes
+        acc["class"] = " ".join(classes)
 
     # Convert multichoice aria-labelledby answer containers into <label for="...">
     for inp in root.select("input[aria-labelledby]"):
@@ -565,7 +565,7 @@ def clean_question_html(
             continue
         wrap.attrs.pop("aria-hidden", None)
         classes = [c for c in (wrap.get("class") or []) if c != "sr-only"]
-        wrap["class"] = classes
+        wrap["class"] = " ".join(classes)
         for lbl in wrap.find_all("label"):
             lbl.decompose()
         none_radio["tabindex"] = "-1"
@@ -581,7 +581,9 @@ def clean_question_html(
         wrap.append(btn)
 
     unsupported = root.select_one(_UNSUPPORTED_SELECTOR) is not None
-    root_classes = root.get("class") or [] if isinstance(root, Tag) else []
+    root_classes: Sequence[str] = (
+        (root.get("class") or []) if isinstance(root, Tag) else []
+    )
     if "ddwtos" in root_classes and isinstance(root, Tag):
         if not _drag_words_to_selects(
             soup, root, blank_label=blank_label, choose_label=choose_label
@@ -608,7 +610,7 @@ def clean_question_html(
             for cls in extra_classes:
                 if cls not in current:
                     current.append(cls)
-            el["class"] = current
+            el["class"] = " ".join(current)
 
     return {
         "html": str(root),

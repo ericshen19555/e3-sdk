@@ -25,7 +25,7 @@ import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from e3_sdk._cli_cache import CachingMoodleClient, DiskCacheStore, default_cache_path
 from e3_sdk._cli_ui import render_message

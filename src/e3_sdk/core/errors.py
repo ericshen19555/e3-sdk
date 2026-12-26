@@ -22,7 +22,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TypeGuard
 
 AUTH_ERROR_CODES: frozenset[str] = frozenset(
     {
@@ -81,7 +81,7 @@ class InvalidSiteError(E3Error):
     """Raised when a Moodle base URL is missing, insecure, or malformed."""
 
 
-def is_moodle_error_payload(payload: Any) -> bool:
+def is_moodle_error_payload(payload: Any) -> TypeGuard[dict[str, Any]]:
     """Return True when a decoded JSON payload represents a Moodle error.
 
     Matches both web service errors (``{"exception", "errorcode", "message"}``)

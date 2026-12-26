@@ -34,6 +34,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from e3_sdk._cli_cache import CachingMoodleClient
 from e3_sdk._cli_prompt import is_subsequence
 from e3_sdk._cli_ui import HAS_RICH, render_message
 from e3_sdk._cli_vfs import (
@@ -1612,8 +1613,7 @@ def _run_download_action(
     )
     if res.skipped_items:
         summary += f", {len(res.skipped_items)} unsupported skipped"
-    level = "error" if res.failed else "success"
-    render_message(summary, level=level, file=sys.stdout)
+    render_message(summary, level="error" if res.failed else "success", file=sys.stdout)
     for err in res.errors[:5]:
         render_message(err, level="warning")
     state.status = summary
@@ -1710,9 +1710,9 @@ def run_browser(
     loader = _AsyncVfsLoader(client=client) if HAS_RICH else None
     prev_allow_stale: bool | None = None
     prev_on_revalidate: Any = None
-    if loader is not None and hasattr(client, "allow_stale"):
+    if loader is not None and isinstance(client, CachingMoodleClient):
         prev_allow_stale = bool(client.allow_stale)
-        prev_on_revalidate = getattr(client, "on_revalidate", None)
+        prev_on_revalidate = client.on_revalidate
         client.allow_stale = True
         client.on_revalidate = lambda _key: loader.notify_revalidated()
     state = BrowserState(root=root, output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR, loader=loader)
@@ -1790,7 +1790,7 @@ def run_browser(
     finally:
         if loader is not None:
             loader.close()
-        if prev_allow_stale is not None and hasattr(client, "allow_stale"):
+        if prev_allow_stale is not None and isinstance(client, CachingMoodleClient):
             client.allow_stale = prev_allow_stale
             client.on_revalidate = prev_on_revalidate
         signal.signal(signal.SIGWINCH, old_sigwinch)

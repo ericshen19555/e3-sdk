@@ -24,6 +24,7 @@ cookies = [
 dev = [
     "pytest>=8.0",
     "rich>=13.7",
+    "mypy>=1.11",
 ]
 
 [project.scripts]
@@ -35,3 +36,7 @@ packages = ["src/e3_sdk"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
