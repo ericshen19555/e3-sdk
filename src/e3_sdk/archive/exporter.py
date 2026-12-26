@@ -415,8 +415,7 @@ class CourseArchiver:
                 subject = str(disc.get("subject") or disc.get("name") or f"discussion_{disc_id}").strip()
                 forum_name = _safe_segment(str(disc.get("forum_name") or bucket), bucket)
                 disc_dir = ann_dir / forum_name
-                md_path = disc_dir / _safe_segment(f"{disc_id}_{subject}", f"disc_{disc_id}")
-                md_path = md_path.with_suffix(".md")
+                md_path = disc_dir / f"{_safe_segment(f'{disc_id}_{subject}', f'disc_{disc_id}')}.md"
                 assets_dir = disc_dir / "assets" / f"d_{disc_id}"
                 tasks: list[DownloadTask] = []
                 used_assets: set[str] = set()
@@ -716,8 +715,7 @@ class CourseArchiver:
         for disc in discussions:
             did = disc.get("discussion") or disc.get("id") or 0
             subject = str(disc.get("subject") or disc.get("name") or f"news_{did}").strip()
-            md_path = sn_dir / _safe_segment(f"{did}_{subject}", f"news_{did}")
-            md_path = md_path.with_suffix(".md")
+            md_path = sn_dir / f"{_safe_segment(f'{did}_{subject}', f'news_{did}')}.md"
             assets_dir = sn_dir / "assets" / f"d_{did}"
             tasks: list[DownloadTask] = []
             used_assets: set[str] = set()

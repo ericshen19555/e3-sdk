@@ -209,3 +209,75 @@ def test_course_archiver_end_to_end(tmp_path: Path) -> None:
     assert report.supervideos_skipped == 1
     assert (out_dir / "1151" / "123456_微積分" / "materials" / "supervideos_skipped.md").exists()
     assert (out_dir / "1151" / "123456_微積分" / "grades" / "grades.md").exists()
+
+
+def test_archive_preserves_dots_in_announcement_and_site_news_filenames(tmp_path: Path) -> None:
+    class _StubDottedClient:
+        base_url = "https://e3p.nycu.edu.tw"
+        token = "TOK"
+
+        def get_site_info(self) -> dict[str, Any]:
+            return {"userid": 7}
+
+        def call(self, wsfunction: str, params: dict[str, Any] | None = None) -> Any:
+            if wsfunction == "core_enrol_get_users_courses":
+                return [
+                    {
+                        "id": 10,
+                        "shortname": "1151.123456",
+                        "fullname": "1151.123456.微積分 Calculus",
+                        "categoryname": "115上學期",
+                    }
+                ]
+            if wsfunction == "core_user_get_course_user_profiles":
+                return [{"roles": [{"shortname": "student"}]}]
+            if wsfunction == "core_course_get_contents":
+                return []
+            if wsfunction == "mod_folder_get_folders_by_courses":
+                return {"folders": []}
+            if wsfunction == "mod_assign_get_assignments":
+                return {"courses": [{"id": 10, "assignments": []}]}
+            if wsfunction == "mod_forum_get_forums_by_courses":
+                return [{"id": 200, "type": "news", "name": "公告", "cmid": 5}]
+            if wsfunction == "mod_forum_get_forum_discussions":
+                forum_id = (params or {}).get("forumid")
+                if forum_id == 1:
+                    return {
+                        "discussions": [
+                            {"discussion": 501, "subject": "v2.0 Maintenance", "created": 1700000000},
+                        ]
+                    }
+                return {
+                    "discussions": [
+                        {"discussion": 101, "subject": "HW 1.1 Notice", "created": 1700000000},
+                        {"discussion": 102, "subject": "HW 1.2 Notice", "created": 1700000001},
+                    ]
+                }
+            if wsfunction == "mod_forum_get_discussion_posts":
+                did = (params or {}).get("discussionid")
+                return {
+                    "posts": [
+                        {"id": did, "parentid": 0, "userfullname": "Teacher", "message": "<p>body</p>", "created": 1700000000}
+                    ]
+                }
+            return {}
+
+        def call_many_safe(self, reqs):
+            return [{"ok": True, "data": self.call(fn, p)} for fn, p in reqs]
+
+    out_dir = tmp_path / "archive"
+    archiver = CourseArchiver(
+        _StubDottedClient(),
+        ArchiveOptions(
+            output_dir=out_dir,
+            include_quizzes=False,
+            include_grades=False,
+            include_site_news=True,
+            git_commit=False,
+        ),
+    )
+    archiver.run()
+    ann_dir = out_dir / "1151" / "123456_微積分" / "announcements" / "公告"
+    assert (ann_dir / "101_HW 1.1 Notice.md").exists()
+    assert (ann_dir / "102_HW 1.2 Notice.md").exists()
+    assert (out_dir / "site_news" / "501_v2.0 Maintenance.md").exists()
