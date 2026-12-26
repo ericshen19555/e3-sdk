@@ -567,13 +567,14 @@ class CourseArchiver:
                             continue
                         student_dir = a_dir / "teaching" / "submissions" / _safe_segment(folder_name(participant))
                         student_lines = [f"# {participant.get('fullname') or participant['id']}", ""]
+                        student_assets: set[str] = set()
                         for field_name, heading in (("online_text", "Online Text"), ("feedback_comment", "Feedback")):
                             if participant.get(field_name):
                                 student_lines.extend([
                                     f"## {heading}", "",
                                     self._download_embedded_assets(
                                         str(participant[field_name]), student_dir / "assets",
-                                        student_dir, tasks, set(),
+                                        student_dir, tasks, student_assets,
                                     ), "",
                                 ])
                         for field_name, folder in (("submitted_files", "files"), ("feedback_files", "feedback")):
