@@ -303,6 +303,60 @@ def _cmd_courses(args: argparse.Namespace) -> int:
     return 0
 
 
+def _confirm_archive(
+    args: argparse.Namespace,
+    *,
+    settings: dict[str, Any],
+    include_ids: list[int] | None,
+    course_queries: list[str],
+    exclude_ids: list[int],
+    exclude_queries: list[str],
+) -> bool:
+    """Show a concise archive preflight summary on stderr and ask ``[y/N]``."""
+    config = resolve_config(args)
+    output_dir = Path(settings["output_dir"]).expanduser()
+    is_existing = (output_dir / ".git").exists() or (output_dir / ".e3-archive-state.json").exists()
+    mode_label = "incremental" if settings.get("incremental", True) else "full"
+    dir_label = f"{output_dir} ({'existing archive' if is_existing else 'new directory'}, {mode_label})"
+
+    if include_ids is not None or course_queries:
+        parts = []
+        if include_ids:
+            parts.append(f"{len(include_ids)} ID(s)")
+        if course_queries:
+            parts.append(f"{len(course_queries)} query/queries")
+        course_label = "selected (" + ", ".join(parts) + ")"
+    else:
+        course_label = "all enrolled courses"
+    excluded_total = len(exclude_ids) + len(exclude_queries)
+    if excluded_total:
+        course_label += f", excluding {excluded_total}"
+
+    extras = []
+    if settings.get("include_mail", False):
+        extras.append("mail")
+    if settings.get("include_grades", True):
+        extras.append("grades")
+    if settings.get("include_quizzes", True):
+        extras.append("quizzes")
+    if settings.get("include_site_news", True):
+        extras.append("site news")
+    if settings.get("git_commit", True):
+        extras.append("git")
+    workers = settings.get("max_workers", 4)
+
+    print(f"Site: {config.site_id or config.base_url}", file=sys.stderr)
+    print(f"Output: {dir_label}", file=sys.stderr)
+    print(f"Courses: {course_label}", file=sys.stderr)
+    print(f"Options: workers={workers}, {', '.join(extras) or 'materials only'}", file=sys.stderr)
+    try:
+        answer = input("Proceed with archive? [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        return False
+    return answer in {"y", "yes"}
+
+
 def _cmd_archive(args: argparse.Namespace) -> int:
     from e3_sdk.archive.config import default_archive_config_path, load_archive_config
     from e3_sdk.archive.exporter import ArchiveOptions
@@ -351,6 +405,18 @@ def _cmd_archive(args: argparse.Namespace) -> int:
     course_queries = args.course or []
     exclude_queries = args.exclude_course or []
     include_test_zone = bool(settings.get("include_test_zone", False))
+
+    if interactive and not args.yes:
+        if not _confirm_archive(
+            args,
+            settings=settings,
+            include_ids=include_ids,
+            course_queries=course_queries,
+            exclude_ids=exclude_ids,
+            exclude_queries=exclude_queries,
+        ):
+            render_message("Archive cancelled.", level="note")
+            return 0
 
     def _run_archive(client: MoodleClient) -> Any:
         resolved_include = list(include_ids) if include_ids is not None else ([] if course_queries else None)
@@ -962,6 +1028,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_archive.add_argument("--no-teaching", action="store_true", help="Skip teacher/TA roster & bundles")
     p_archive.add_argument("--no-git", action="store_true", help="Disable Git commits")
     p_archive.add_argument("--commit-locale", choices=("zh", "en"), help="Commit type label language")
+    p_archive.add_argument("-y", "--yes", action="store_true", help="Skip interactive confirmation prompt")
     p_archive.add_argument("--quiet", action="store_true", help="Suppress progress output")
     p_archive.add_argument("--json", action="store_true", help="Print JSON summary report")
     p_archive.set_defaults(func=_cmd_archive)
