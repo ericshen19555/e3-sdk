@@ -4,7 +4,7 @@ CLI-only env file loading, atomic `E3_TOKEN` persistence, and automatic relogin 
 
 ## Design Decisions & Trade-offs
 
-- **Layer isolation**: Keeps all filesystem and credential state inside the CLI layer so `e3_sdk.core` and `e3_sdk.domains` remain stateless.
+- **Layer isolation**: Keeps all filesystem, credential, and request-cache wiring inside the CLI layer so `e3_sdk.core` and `e3_sdk.domains` remain stateless. `run_with_client` wraps `MoodleClient` in `CachingMoodleClient` (with `DiskCacheStore` when local env storage is enabled) unless `--no-cache` is passed.
 - **Precedence & missing-path semantics**: Resolution order is `CLI flags > os.environ > env file > default (nycu)`. A missing default path (`~/.config/e3-sdk/env`) is silently ignored, whereas a missing explicit `--env-file` / `E3_ENV_FILE` raises `E3Error`.
 - **No shell expansion**: `parse_env_text` parses `KEY=VALUE` literally without shell expansion. `E3_PASSWORD` is preserved verbatim (no quote or special-character stripping); other keys strip surrounding whitespace and one matching quote pair.
 - **Atomic private writes**: Updates write via same-directory `tempfile.mkstemp`, `chmod 0600`, and `os.replace`, creating new parent directories with mode `0700` while preserving comments, blank lines, and untouched key order.

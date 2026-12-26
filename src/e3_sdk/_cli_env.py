@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
+from e3_sdk._cli_cache import CachingMoodleClient, DiskCacheStore, default_cache_path
 from e3_sdk._cli_ui import render_message
 from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import AuthError, E3Error, MoodleError
@@ -446,6 +447,23 @@ def _interactive_login(config: CliEnvConfig, username: str, password: str, *, re
     return client
 
 
+def _invoke_with_cache(
+    args: argparse.Namespace,
+    config: CliEnvConfig,
+    client: MoodleClient,
+    fn: Callable[[Any], _T],
+) -> _T:
+    if getattr(args, "no_cache", False):
+        return fn(client)
+    disk_store = DiskCacheStore(default_cache_path()) if config.env_enabled else None
+    try:
+        with CachingMoodleClient(client, disk_store=disk_store) as cached:
+            return fn(cached)
+    finally:
+        if disk_store is not None:
+            disk_store.close()
+
+
 def run_with_client(args: argparse.Namespace, fn: Callable[[MoodleClient], _T]) -> _T:
     """Execute ``fn(client)`` with env-file resolution and optional AuthError relogin."""
     config = resolve_config(args)
@@ -453,7 +471,7 @@ def run_with_client(args: argparse.Namespace, fn: Callable[[MoodleClient], _T]) 
     if config.token:
         try:
             with MoodleClient(config.base_url, config.token, read_only=True) as client:
-                return fn(client)
+                return _invoke_with_cache(args, config, client, fn)
         except MoodleError as exc:
             if not _is_auth_failure(exc):
                 raise
@@ -479,23 +497,23 @@ def run_with_client(args: argparse.Namespace, fn: Callable[[MoodleClient], _T]) 
                     with _interactive_login(
                         config, config.username, password, reason="token expired"
                     ) as refreshed:
-                        return fn(refreshed)
+                        return _invoke_with_cache(args, config, refreshed, fn)
                 raise
             with _login_and_persist(config, reason="token expired") as refreshed:
-                return fn(refreshed)
+                return _invoke_with_cache(args, config, refreshed, fn)
 
     if config.sso_only:
         raise E3Error(_sso_hint_message(config, "No E3_TOKEN available."))
 
     if config.auto_relogin_allowed:
         with _login_and_persist(config, reason="no cached E3_TOKEN") as client:
-            return fn(client)
+            return _invoke_with_cache(args, config, client, fn)
 
     if config.username and config.password:
         with MoodleClient.login(
             config.base_url, config.username, config.password, read_only=True
         ) as client:
-            return fn(client)
+            return _invoke_with_cache(args, config, client, fn)
 
     if config.username:
         if not sys.stdin.isatty():
@@ -507,6 +525,6 @@ def run_with_client(args: argparse.Namespace, fn: Callable[[MoodleClient], _T]) 
         with _interactive_login(
             config, config.username, password, reason="no cached E3_TOKEN"
         ) as client:
-            return fn(client)
+            return _invoke_with_cache(args, config, client, fn)
 
     raise E3Error("Provide --token / E3_TOKEN or --username / E3_USERNAME (+ E3_PASSWORD).")

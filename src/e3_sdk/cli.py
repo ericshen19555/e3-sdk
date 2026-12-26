@@ -1046,10 +1046,42 @@ def _add_site_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _cmd_cache_status(_args: argparse.Namespace) -> int:
+    from e3_sdk._cli_cache import DiskCacheStore, default_cache_path
+
+    store = DiskCacheStore(default_cache_path())
+    try:
+        info = store.stats()
+    finally:
+        store.close()
+    print(f"Cache file: {info['path']}")
+    print(f"Entries: {info['entries']}")
+    print(f"Payload bytes: {info['payload_bytes']}")
+    print(f"File bytes: {info['file_bytes']}")
+    return 0
+
+
+def _cmd_cache_clear(_args: argparse.Namespace) -> int:
+    from e3_sdk._cli_cache import DiskCacheStore, default_cache_path
+
+    store = DiskCacheStore(default_cache_path())
+    try:
+        removed = store.clear()
+    finally:
+        store.close()
+    render_message(f"Cleared {removed} cached entries from {default_cache_path()}.", level="success")
+    return 0
+
+
 def _add_auth_args(parser: argparse.ArgumentParser) -> None:
     _add_site_args(parser)
     parser.add_argument("--token", help="Moodle mobile token (or E3_TOKEN env)")
     parser.add_argument("--username", help="Username for token login (or E3_USERNAME env)")
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable local request cache for this invocation",
+    )
 
 
 def _add_browser_args(parser: argparse.ArgumentParser) -> None:
@@ -1113,6 +1145,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth_logout = auth_sub.add_parser("logout", help="Clear the saved token, account, and password")
     _add_site_args(p_auth_logout)
     p_auth_logout.set_defaults(func=_cmd_auth_logout)
+
+    p_cache = sub.add_parser("cache", help="Inspect or clear the local read-only request cache")
+    cache_sub = p_cache.add_subparsers(dest="cache_command", required=True)
+    p_cache_status = cache_sub.add_parser("status", help="Show cache path, entry count, and size")
+    p_cache_status.set_defaults(func=_cmd_cache_status)
+    p_cache_clear = cache_sub.add_parser("clear", help="Clear all cached responses")
+    p_cache_clear.set_defaults(func=_cmd_cache_clear)
 
     p_browse = sub.add_parser("browse", help="Open interactive Superfile-style browser over all E3 content")
     _add_auth_args(p_browse)

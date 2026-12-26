@@ -15,3 +15,4 @@ Headless `argparse`-based CLI entrypoint installed as `e3` with optional Rich te
 - **Human-readable ID hiding**: Non-JSON views hide internal numeric IDs and resolve course/assignment names when available (numeric fallback); `--json` retains all IDs unchanged.
 - **Test-zone exclusion**: `ICT.0112-NN` courses are excluded by default unless `--include-test-zone` is passed.
 - **Config precedence**: With `e3 archive --config <toml>`, repeated `--course-id`/`--course` replaces the configured allowlist, `--exclude-course-id`/`--exclude-course` adds exclusions (which always take precedence), and other explicit CLI flags override matching TOML settings. See `archive/config.md`.
+- **Local request cache**: Read-only WS calls pass through `_cli_cache.CachingMoodleClient` by default (`--no-cache` disables it; `e3 cache status` / `e3 cache clear` inspect and clear `~/.cache/e3-sdk/cache.db`).
