@@ -17,8 +17,12 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
+
+import pytest
+import requests
 
 from e3_sdk.archive import (
     ArchiveOptions,
@@ -30,6 +34,7 @@ from e3_sdk.archive import (
     format_commit_subject,
     html_to_markdown,
 )
+from e3_sdk.core import MoodleClient
 
 
 def test_html_to_markdown_cleans_and_rewrites() -> None:
@@ -281,3 +286,66 @@ def test_archive_preserves_dots_in_announcement_and_site_news_filenames(tmp_path
     assert (ann_dir / "101_HW 1.1 Notice.md").exists()
     assert (ann_dir / "102_HW 1.2 Notice.md").exists()
     assert (out_dir / "site_news" / "501_v2.0 Maintenance.md").exists()
+
+
+def test_concurrent_downloader_uses_thread_local_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lock = threading.Lock()
+    barrier = threading.Barrier(3)
+    seen_by_thread: dict[int, requests.Session] = {}
+    closed: list[requests.Session] = []
+    orig_close = requests.Session.close
+
+    class _StreamResponse:
+        def __init__(self, body: bytes) -> None:
+            self.ok = True
+            self.status_code = 200
+            self.headers = {"Content-Type": "application/octet-stream", "Content-Length": str(len(body))}
+            self._body = body
+
+        def iter_content(self, chunk_size: int = 1024):
+            yield self._body
+
+        def __enter__(self) -> _StreamResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def fake_get(
+        self: requests.Session,
+        url: str,
+        stream: bool = False,
+        timeout: float | None = None,
+        headers: Any = None,
+    ) -> _StreamResponse:
+        tid = threading.get_ident()
+        with lock:
+            seen_by_thread[tid] = self
+        barrier.wait(timeout=5.0)
+        return _StreamResponse(url.encode("utf-8"))
+
+    def fake_close(self: requests.Session) -> None:
+        with lock:
+            closed.append(self)
+        orig_close(self)
+
+    monkeypatch.setattr(requests.Session, "get", fake_get)
+    monkeypatch.setattr(requests.Session, "close", fake_close)
+
+    client = MoodleClient("https://e3p.nycu.edu.tw", token="TOK")
+    downloader = ConcurrentDownloader(client, max_workers=3)
+    tasks = [
+        DownloadTask(url=f"https://e3p.nycu.edu.tw/file-{i}.bin", dest_path=tmp_path / f"file-{i}.bin")
+        for i in range(3)
+    ]
+    results = downloader.download_all(tasks)
+    assert [r.status for r in results] == ["downloaded", "downloaded", "downloaded"]
+
+    assert len(seen_by_thread) == 3
+    worker_sessions = set(seen_by_thread.values())
+    assert len(worker_sessions) == 3
+    assert client._session not in worker_sessions
+
+    client.close()
+    assert set(closed) == worker_sessions | {client._session}
+    assert len(closed) == 4

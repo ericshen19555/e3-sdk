@@ -446,3 +446,112 @@ def test_sanitize_filename_truncates_long_cjk(tmp_path: Path) -> None:
     dotted = sanitize_filename("測" * 90 + " 1.2 公告")
     assert len(dotted.encode("utf-8")) <= 200
     assert not dotted.endswith(".2 公告")
+
+
+def test_client_thread_local_sessions_and_injected_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
+    lock = threading.Lock()
+    barrier = threading.Barrier(2)
+    seen_sessions: dict[int, requests.Session] = {}
+    closed_sessions: list[requests.Session] = []
+    orig_close = requests.Session.close
+
+    def fake_post(self: requests.Session, url: str, data: Any = None, timeout: float | None = None, headers: Any = None) -> _StubResponse:
+        if url.endswith("/login/token.php"):
+            self.cookies.set("MoodleSession", "sess-from-login", domain="e3p.nycu.edu.tw", path="/")
+            return _StubResponse({"token": "TOK"})
+        return _StubResponse({"ok": True})
+
+    def fake_get(self: requests.Session, url: str, stream: bool = False, timeout: float | None = None, headers: Any = None) -> _StubResponse:
+        tid = threading.get_ident()
+        with lock:
+            if tid in seen_sessions:
+                assert seen_sessions[tid] is self
+            seen_sessions[tid] = self
+        if url.endswith("worker"):
+            barrier.wait(timeout=5.0)
+        return _StubResponse(None, headers={"Content-Type": "application/octet-stream"}, body=b"ok")
+
+    def fake_close(self: requests.Session) -> None:
+        with lock:
+            closed_sessions.append(self)
+        orig_close(self)
+
+    monkeypatch.setattr(requests.Session, "post", fake_post)
+    monkeypatch.setattr(requests.Session, "get", fake_get)
+    monkeypatch.setattr(requests.Session, "close", fake_close)
+
+    client = MoodleClient.login("https://e3p.nycu.edu.tw", "u", "p")
+    client._session.headers["X-Custom-Header"] = "expected"
+    assert client.fetch_bytes("https://e3p.nycu.edu.tw/file") == b"ok"
+
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            assert client.fetch_bytes("https://e3p.nycu.edu.tw/worker") == b"ok"
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker), threading.Thread(target=worker)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert not errors
+
+    init_tid = threading.get_ident()
+    assert len(seen_sessions) == 3
+    assert seen_sessions[init_tid] is client._session
+    unique_sessions = set(seen_sessions.values())
+    assert len(unique_sessions) == 3
+    for sess in unique_sessions:
+        assert sess.headers["X-Custom-Header"] == "expected"
+        assert sess.cookies.get("MoodleSession", domain="e3p.nycu.edu.tw") == "sess-from-login"
+
+    client.close()
+    assert set(closed_sessions) == unique_sessions
+    assert len(closed_sessions) == 3
+    # Repeated close() must be a safe no-op.
+    client.close()
+    assert len(closed_sessions) == 3
+
+    # Caller-supplied session must be reused directly across threads and never closed.
+    injected_closed = False
+
+    class _TrackedStubSession(_StubSession):
+        def close(self) -> None:
+            nonlocal injected_closed
+            injected_closed = True
+
+    injected_threads: set[int] = set()
+    injected_barrier = threading.Barrier(2)
+
+    def injected_handler(method: str, url: str, data: Any) -> _StubResponse:
+        with lock:
+            injected_threads.add(threading.get_ident())
+        injected_barrier.wait(timeout=5.0)
+        return _StubResponse(None, headers={"Content-Type": "application/octet-stream"}, body=b"shared")
+
+    def fail_session_init(*args: Any, **kwargs: Any) -> requests.Session:
+        raise AssertionError("MoodleClient must not create new requests.Session when session= is injected")
+
+    monkeypatch.setattr(requests, "Session", fail_session_init)
+    injected = _TrackedStubSession(injected_handler)
+    shared_client = MoodleClient("https://e3p.nycu.edu.tw", token="TOK", session=injected)  # type: ignore[arg-type]
+
+    def shared_worker() -> None:
+        try:
+            assert shared_client.fetch_bytes("https://e3p.nycu.edu.tw/shared") == b"shared"
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            errors.append(exc)
+
+    shared_threads = [threading.Thread(target=shared_worker), threading.Thread(target=shared_worker)]
+    for t in shared_threads:
+        t.start()
+    for t in shared_threads:
+        t.join(timeout=5.0)
+    assert not errors
+    assert len(injected_threads) == 2
+    assert len(injected.calls) == 2
+    shared_client.close()
+    assert injected_closed is False

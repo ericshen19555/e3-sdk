@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -131,6 +132,31 @@ class MoodleClient:
         self.user_agent: str | None = user_agent
         self._owns_session: bool = session is None
         self._session: requests.Session = session if session is not None else requests.Session()
+        self._session_lock = threading.Lock()
+        self._thread_local = threading.local()
+        self._init_thread_id: int = threading.get_ident()
+        self._owned_sessions: list[requests.Session] = [self._session] if self._owns_session else []
+
+    def _get_session(self) -> requests.Session:
+        if not self._owns_session or threading.get_ident() == self._init_thread_id:
+            return self._session
+        local = self._thread_local
+        session: requests.Session | None = getattr(local, "session", None)
+        if session is not None:
+            return session
+        with self._session_lock:
+            # Re-read self._thread_local in case close() replaced it while waiting.
+            local = self._thread_local
+            session = getattr(local, "session", None)
+            if session is not None:
+                return session
+            session = requests.Session()
+            session.headers.clear()
+            session.headers.update(self._session.headers)
+            session.cookies.update(self._session.cookies)
+            local.session = session
+            self._owned_sessions.append(session)
+            return session
 
     def _headers(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -212,7 +238,10 @@ class MoodleClient:
             read_only=read_only,
             user_agent=user_agent,
         )
-        client._owns_session = owns_session
+        if owns_session:
+            client._owns_session = True
+            with client._session_lock:
+                client._owned_sessions.append(sess)
         return client
 
     def with_token(self, token: str) -> MoodleClient:
@@ -238,7 +267,7 @@ class MoodleClient:
 
         endpoint = f"{join_site_url(self.base_url, 'webservice/rest/server.php')}?wsfunction={wsfunction}"
         try:
-            response = self._session.post(
+            response = self._get_session().post(
                 endpoint,
                 data=body,
                 headers=self._headers({"Content-Type": "application/x-www-form-urlencoded"}),
@@ -382,7 +411,7 @@ class MoodleClient:
 
         total_bytes = 0
         try:
-            with self._session.get(
+            with self._get_session().get(
                 target_url,
                 headers=self._headers(),
                 stream=True,
@@ -458,7 +487,7 @@ class MoodleClient:
         """Fetch a Moodle file into memory, checking for HTTP 200 JSON error payloads."""
         target_url = self._prepare_file_url(fileurl)
         try:
-            with self._session.get(
+            with self._get_session().get(
                 target_url,
                 headers=self._headers(),
                 stream=True,
@@ -495,9 +524,15 @@ class MoodleClient:
         return result if isinstance(result, dict) else {}
 
     def close(self) -> None:
-        """Close the HTTP session if this client created it."""
-        if self._owns_session:
-            self._session.close()
+        """Close all HTTP sessions created by this client."""
+        if not self._owns_session:
+            return
+        with self._session_lock:
+            sessions = list(self._owned_sessions)
+            self._owned_sessions.clear()
+            self._thread_local = threading.local()
+        for sess in sessions:
+            sess.close()
 
     def __enter__(self) -> MoodleClient:
         return self
