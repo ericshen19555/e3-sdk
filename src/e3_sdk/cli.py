@@ -358,6 +358,11 @@ def _confirm_archive(
 
 
 def _cmd_archive(args: argparse.Namespace) -> int:
+    if getattr(args, "archive_action", None) == "init":
+        from e3_sdk._cli_archive_init import run_archive_init
+
+        return run_archive_init(args)
+
     from e3_sdk.archive.config import default_archive_config_path, load_archive_config
     from e3_sdk.archive.exporter import ArchiveOptions
     from e3_sdk.archive.lock import archive_lock
@@ -1011,6 +1016,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_archive = sub.add_parser("archive", help="Archive enrolled courses into a Git repository")
     _add_auth_args(p_archive)
+    p_archive.add_argument(
+        "archive_action",
+        nargs="?",
+        choices=("init",),
+        metavar="init",
+        help="Run interactive archive setup wizard",
+    )
     p_archive.add_argument("-o", "--output", help="Archive output directory")
     p_archive.add_argument("--workers", type=int, help="Max concurrent downloads (default: 4)")
     p_archive.add_argument("--config", type=Path, help="Load archive options from a TOML file")
