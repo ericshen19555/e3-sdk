@@ -1166,3 +1166,84 @@ def test_row_diff_matches_full_render_across_interactions():
     assert "\x1b[2J" in patch
     assert _emitted_row_count(patch) == 20
     _assert_frame_borders(grid, 72, 20, dual=True)
+
+
+def test_bare_e3_pty_smoke(tmp_path: Path):
+    """Run bare `e3` attached to a real PTY to guard the end-to-end TTY dispatch path."""
+    import errno
+    import os
+    import re
+    import select
+    import subprocess
+    import sys
+    import time
+
+    pty = pytest.importorskip("pty")
+    repo_src = str(Path(__file__).resolve().parents[1] / "src")
+    ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+    def _run_in_pty(extra_env: dict[str, str]) -> tuple[int, str]:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(tmp_path),
+            "XDG_CONFIG_HOME": str(tmp_path),
+            "PYTHONPATH": repo_src,
+            "TERM": "xterm-256color",
+            **extra_env,
+        }
+        master_fd, slave_fd = pty.openpty()
+        proc: subprocess.Popen[bytes] | None = None
+        chunks: list[bytes] = []
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "e3_sdk.cli"],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env,
+                close_fds=True,
+            )
+            os.close(slave_fd)
+            slave_fd = -1
+            deadline = time.monotonic() + 5.0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    raise TimeoutError("bare `e3` PTY smoke test timed out")
+                ready, _, _ = select.select([master_fd], [], [], min(0.1, remaining))
+                if ready:
+                    try:
+                        data = os.read(master_fd, 4096)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            break
+                        raise
+                    if not data:
+                        break
+                    chunks.append(data)
+                elif proc.poll() is not None:
+                    break
+            rc = proc.wait(timeout=2.0)
+        finally:
+            if slave_fd != -1:
+                os.close(slave_fd)
+            os.close(master_fd)
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+        text = ansi_re.sub("", b"".join(chunks).decode("utf-8", errors="replace"))
+        return rc, text
+
+    # 1. Real TTY dispatch enters main() -> is_no_input(args) -> _cmd_open -> run_with_client
+    rc, out = _run_in_pty({"E3_SITE": "ccu", "E3_TOKEN": ""})
+    assert rc == 1
+    assert "Traceback" not in out
+    assert "TypeError" not in out
+    assert "run 'e3 sso' to refresh" in out
+
+    # 2. Real TTY with E3_NO_INPUT=1 falls back to printing help cleanly
+    rc, out = _run_in_pty({"E3_NO_INPUT": "1"})
+    assert rc == 0
+    assert "Traceback" not in out
+    assert "usage: e3" in out
