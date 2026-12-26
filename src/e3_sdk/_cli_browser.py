@@ -1482,6 +1482,39 @@ def _render_frame(
     return prefix + "".join(rows) + suffix
 
 
+@dataclass
+class _FrameDiffer:
+    """Row-level ANSI frame differ relying on self-contained positioned rows."""
+
+    prev_rows: list[str] = field(default_factory=list)
+    prev_size: tuple[int, int] | None = None
+
+    def reset(self) -> None:
+        self.prev_rows.clear()
+        self.prev_size = None
+
+    def diff(
+        self,
+        rows: list[str],
+        size: tuple[int, int],
+        *,
+        force_full: bool = False,
+    ) -> str:
+        full = force_full or self.prev_size != size or len(rows) != len(self.prev_rows)
+        need_clear = (self.prev_size is not None and self.prev_size != size) or force_full
+        if full:
+            emitted = rows
+        else:
+            emitted = [new for old, new in zip(self.prev_rows, rows) if old != new]
+        self.prev_rows = list(rows)
+        self.prev_size = size
+        if not emitted and not need_clear:
+            return ""
+        prefix = "\x1b[?2026h\x1b[?7l\x1b[?25l" + ("\x1b[2J" if need_clear else "")
+        suffix = "\x1b[0m\x1b[?7h\x1b[?2026l"
+        return prefix + "".join(emitted) + suffix
+
+
 def _write_frame(payload: str) -> None:
     """Write a complete frame payload to stdout in a single call and flush."""
     if not payload:
@@ -1696,46 +1729,41 @@ def run_browser(
         resized.set()
 
     signal.signal(signal.SIGWINCH, _on_sigwinch)
+    differ = _FrameDiffer()
     try:
         while True:
             action: str | None = None
             last_size = shutil.get_terminal_size((console.size.width, console.size.height))
             _set_input_raw_keep_opost(fd)
             _write_frame("\x1b[?1049h\x1b[?25l\x1b[2J")
+            differ.reset()
             try:
-                _write_frame(
-                    _render_frame(
-                        state, console, size=(last_size.columns, last_size.lines), clear_screen=False
-                    )
+                rows, sz = _build_frame_rows(
+                    state, console, size=(last_size.columns, last_size.lines)
                 )
+                _write_frame(differ.diff(rows, sz, force_full=False))
                 while True:
                     key = _read_key(fd, timeout=0.08)
                     cur_size = shutil.get_terminal_size((console.size.width, console.size.height))
                     if resized.is_set() or cur_size != last_size:
                         resized.clear()
                         last_size = cur_size
-                        _write_frame(
-                            _render_frame(
-                                state,
-                                console,
-                                size=(cur_size.columns, cur_size.lines),
-                                clear_screen=True,
-                            )
+                        rows, sz = _build_frame_rows(
+                            state, console, size=(cur_size.columns, cur_size.lines)
                         )
+                        _write_frame(differ.diff(rows, sz, force_full=True))
                     if key is None:
                         dirty = loader is not None and loader.consume_dirty()
                         active = loader is not None and loader.has_active_loads()
                         if active:
                             state.spinner_tick += 1
                         if dirty or active:
-                            _write_frame(
-                                _render_frame(
-                                    state,
-                                    console,
-                                    size=(cur_size.columns, cur_size.lines),
-                                    clear_screen=False,
-                                )
+                            rows, sz = _build_frame_rows(
+                                state, console, size=(cur_size.columns, cur_size.lines)
                             )
+                            payload = differ.diff(rows, sz, force_full=False)
+                            if payload:
+                                _write_frame(payload)
                         continue
                     if key == "EOF":
                         return 0
@@ -1744,14 +1772,12 @@ def run_browser(
                         break
                     if loader is not None and loader.consume_dirty():
                         pass
-                    _write_frame(
-                        _render_frame(
-                            state,
-                            console,
-                            size=(cur_size.columns, cur_size.lines),
-                            clear_screen=False,
-                        )
+                    rows, sz = _build_frame_rows(
+                        state, console, size=(cur_size.columns, cur_size.lines)
                     )
+                    payload = differ.diff(rows, sz, force_full=False)
+                    if payload:
+                        _write_frame(payload)
             finally:
                 _write_frame("\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)

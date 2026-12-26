@@ -1059,3 +1059,96 @@ def test_grapheme_wrap_and_truncate_never_split_emoji():
         assert "\u200d" not in trunc[-2:] or s == "👨‍👩‍👧‍👦"
         assert _cli_browser._display_width(trunc) <= 5
         assert s in trunc
+
+
+def test_row_diff_matches_full_render_across_interactions():
+    pytest.importorskip("rich")
+    import re
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    items = [
+        VfsNode(
+            id=f"n{i}",
+            label=f"⚠️ Note {i} 🇹🇼" if i % 2 == 0 else f"plain_{i}.md",
+            kind="page",
+            badge="DOC",
+            size=1024 * (i + 1),
+            timestamp=1700000000,
+            preview_loader=lambda _i=i: f"# Heading {_i}\n\nParagraph with **bold** text and ⚠️ emoji.",
+        )
+        for i in range(6)
+    ]
+    root = VfsNode(id="r", label="courses", kind="dir", is_dir=True, children_loader=lambda: items)
+    state = BrowserState(root=root)
+    differ = _cli_browser._FrameDiffer()
+    console = Console(width=90, height=24, force_terminal=True, color_system="truecolor")
+
+    def _emitted_row_count(payload: str) -> int:
+        return len(re.findall(r"\x1b\[\d+;1H\x1b\[0m\x1b\[2K", payload))
+
+    def _step(size: tuple[int, int], *, force_full: bool = False, prev_grid: list[list[str]] | None = None):
+        cols, lines = size
+        rows, sz = _cli_browser._build_frame_rows(state, console, size=size)
+        patch = differ.diff(rows, sz, force_full=force_full)
+        inc_grid = _apply_ansi_to_grid(patch, cols, lines, grid=prev_grid)
+        full_grid = _apply_ansi_to_grid(
+            _cli_browser._render_frame(state, console, size=size, clear_screen=force_full),
+            cols,
+            lines,
+        )
+        assert inc_grid == full_grid
+        return patch, inc_grid
+
+    size = (90, 24)
+    patch, grid = _step(size)
+    assert _emitted_row_count(patch) == 24
+
+    # Identical re-render emits 0 bytes.
+    rows, sz = _cli_browser._build_frame_rows(state, console, size=size)
+    assert differ.diff(rows, sz) == ""
+
+    # Cursor move DOWN/UP updates strictly fewer rows than term_h.
+    state.handle_key("DOWN")
+    patch, grid = _step(size, prev_grid=grid)
+    assert 0 < _emitted_row_count(patch) < 24
+
+    state.handle_key("UP")
+    patch, grid = _step(size, prev_grid=grid)
+    assert 0 < _emitted_row_count(patch) < 24
+
+    # Spinner tick during loading updates strictly fewer rows than term_h.
+    class _LoadingStub:
+        def get_children_state(self, node):
+            return ("loading", [], None)
+
+        def get_preview_state(self, node):
+            return ("loading", "")
+
+        def schedule_preload(self, reqs):
+            pass
+
+    saved_loader = state.loader
+    state.loader = _LoadingStub()  # type: ignore[assignment]
+    try:
+        patch, grid = _step(size, prev_grid=grid)
+        state.spinner_tick += 1
+        patch, grid = _step(size, prev_grid=grid)
+        assert 0 < _emitted_row_count(patch) < 24
+    finally:
+        state.loader = saved_loader
+
+    # Toggle raw mode, wide preview, back to dual pane, then resize.
+    state.handle_key("m")
+    _, grid = _step(size, prev_grid=grid)
+    state.handle_key("TAB")
+    _, grid = _step(size, prev_grid=grid)
+    state.handle_key("TAB")
+    _, grid = _step(size, prev_grid=grid)
+
+    new_size = (72, 20)
+    patch, grid = _step(new_size, force_full=True, prev_grid=grid)
+    assert "\x1b[2J" in patch
+    assert _emitted_row_count(patch) == 20
+    _assert_frame_borders(grid, 72, 20, dual=True)
