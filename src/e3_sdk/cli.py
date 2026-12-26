@@ -19,6 +19,10 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
+import shlex
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -953,6 +957,55 @@ def _cmd_schedule_uninstall(_args: argparse.Namespace) -> int:
     return uninstall_schedule()
 
 
+def _resolve_config_path(args: argparse.Namespace) -> Path:
+    from e3_sdk.archive.config import default_archive_config_path
+
+    return Path(args.config).expanduser() if args.config else default_archive_config_path()
+
+
+def _cmd_config_show(args: argparse.Namespace) -> int:
+    cfg_path = _resolve_config_path(args)
+    print(f"Config file: {cfg_path}")
+    if not cfg_path.exists():
+        print("Status: not configured (run 'e3 archive init' to create it)")
+        return 0
+    print(cfg_path.read_text(encoding="utf-8"), end="")
+    return 0
+
+
+def _cmd_config_edit(args: argparse.Namespace) -> int:
+    from e3_sdk.archive.config import load_archive_config, write_archive_config
+
+    cfg_path = _resolve_config_path(args)
+    if not cfg_path.exists():
+        write_archive_config(
+            cfg_path,
+            {
+                "output_dir": str(Path.home() / "e3-archive"),
+                "max_workers": 4,
+                "include_mail": False,
+                "include_grades": True,
+                "commit_locale": "zh",
+            },
+        )
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if editor:
+        editor_cmd = shlex.split(editor)
+    else:
+        fallback = shutil.which("nano") or shutil.which("vi")
+        if not fallback:
+            raise E3Error(f"No editor found; set $EDITOR or edit {cfg_path} manually.")
+        editor_cmd = [fallback]
+
+    subprocess.run([*editor_cmd, str(cfg_path)], check=False)
+    try:
+        load_archive_config(cfg_path)
+    except ValueError as exc:
+        render_message(f"Invalid archive config: {exc}", level="warning")
+        return 1
+    return 0
+
+
 def _add_auth_args(parser: argparse.ArgumentParser) -> None:
     _add_site_args(parser)
     parser.add_argument("--token", help="Moodle mobile token (or E3_TOKEN env)")
@@ -1078,6 +1131,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_sched_status.set_defaults(func=_cmd_schedule_status)
     p_sched_uninstall = schedule_sub.add_parser("uninstall", help="Remove the installed schedule")
     p_sched_uninstall.set_defaults(func=_cmd_schedule_uninstall)
+
+    p_config = sub.add_parser("config", help="Inspect or edit local archive configuration")
+    config_sub = p_config.add_subparsers(dest="config_command", required=True)
+    p_cfg_show = config_sub.add_parser("show", help="Print the archive TOML configuration")
+    p_cfg_show.add_argument("--config", type=Path, help="Path to archive TOML config file")
+    p_cfg_show.set_defaults(func=_cmd_config_show)
+    p_cfg_edit = config_sub.add_parser("edit", help="Open the archive TOML configuration in $EDITOR")
+    p_cfg_edit.add_argument("--config", type=Path, help="Path to archive TOML config file")
+    p_cfg_edit.set_defaults(func=_cmd_config_edit)
 
     p_ws = sub.add_parser("ws", help="Call a read-only Moodle Web Service function directly")
     _add_auth_args(p_ws)
