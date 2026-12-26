@@ -109,6 +109,26 @@ def candidates(parser: argparse.ArgumentParser, words: list[str]) -> list[str]:
     if command not in commands:
         return []
     current = commands[command]
+    idx = 1
+    while idx < len(previous):
+        nested = next(
+            (action for action in current._actions if isinstance(action, argparse._SubParsersAction)),
+            None,
+        )
+        if nested is None or previous[idx] not in nested.choices:
+            break
+        current = nested.choices[previous[idx]]
+        idx += 1
+
+    nested = next(
+        (action for action in current._actions if isinstance(action, argparse._SubParsersAction)),
+        None,
+    )
+    if nested is not None and idx == len(previous):
+        return sorted(name for name in nested.choices if name.startswith(prefix)) + [
+            name for name in ("-h", "--help") if prefix.startswith("-") and name.startswith(prefix)
+        ]
+
     options = {
         name: action
         for action in current._actions
@@ -117,7 +137,7 @@ def candidates(parser: argparse.ArgumentParser, words: list[str]) -> list[str]:
     pending = None
     positional_count = 0
     end_options = False
-    for word in previous[1:]:
+    for word in previous[idx:]:
         if pending is not None:
             pending = None
         elif word == "--":
