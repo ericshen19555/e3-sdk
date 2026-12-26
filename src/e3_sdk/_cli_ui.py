@@ -152,6 +152,351 @@ def render_calendar(events: Sequence[dict[str, Any]], *, upcoming: bool = False)
                   f"{ev.get('normalized_name') or ev.get('name') or '-'}")
 
 
+def _discussion_author(item: dict[str, Any]) -> str:
+    raw = item.get("author_clean") or item.get("author") or item.get("userfullname")
+    if isinstance(raw, dict):
+        raw = raw.get("fullname")
+    return str(raw).strip() if raw else "-"
+
+
+def _discussion_id(item: dict[str, Any]) -> str:
+    did = item.get("discussion") or item.get("id")
+    return str(did) if did is not None else "-"
+
+
+def _plain_excerpt(html_text: str, limit: int = 240) -> str:
+    if not html_text:
+        return ""
+    import re
+    from html import unescape
+
+    text = re.sub(r"<br\s*/?>|</p>|</div>|</li>", "\n", html_text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = unescape(text)
+    lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+    joined = " / ".join(lines)
+    return joined if len(joined) <= limit else joined[: limit - 1] + "…"
+
+
+def _fmt_size(size: int | None) -> str:
+    if not size:
+        return "-"
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} B"
+
+
+def render_discussions(
+    discussions: Sequence[dict[str, Any]],
+    *,
+    title: str = "Discussions",
+    show_forum: bool = False,
+    show_posts: bool = False,
+) -> None:
+    if _can_rich_tty():
+        columns = ("ID", "Forum", "Subject", "Author", "Time") if show_forum else ("ID", "Subject", "Author", "Time")
+        rows = []
+        for disc in discussions:
+            did = _discussion_id(disc)
+            subject = str(disc.get("subject") or disc.get("name") or "-")
+            author = _discussion_author(disc)
+            ts = _fmt_ts(disc.get("timestart") or disc.get("created"))
+            if show_forum:
+                rows.append((did, str(disc.get("forum_name") or disc.get("forum_type") or "-"), subject, author, ts))
+            else:
+                rows.append((did, subject, author, ts))
+        _table(f"{title} ({len(discussions)})", columns, rows)
+    else:
+        for disc in discussions:
+            did = _discussion_id(disc)
+            subject = str(disc.get("subject") or disc.get("name") or "-")
+            author = _discussion_author(disc)
+            ts = _fmt_ts(disc.get("timestart") or disc.get("created"))
+            forum = f"[{disc.get('forum_name') or disc.get('forum_type')}] " if show_forum else ""
+            print(f"{did:<8} {ts}  {forum}{subject}  ({author})")
+    if show_posts:
+        from e3_sdk.domains.announcements import flatten_thread
+
+        for disc in discussions:
+            posts = flatten_thread(disc.get("posts") or []) if disc.get("posts") else []
+            if not posts:
+                continue
+            print(f"\n# {disc.get('subject') or disc.get('name') or '-'}")
+            for post in posts:
+                depth = int(post.get("depth", 0) or 0)
+                indent = "  " * depth
+                excerpt = _plain_excerpt(str(post.get("message") or ""))
+                print(f"{indent}- {_discussion_author(post)} ({_fmt_ts(post.get('created') or post.get('timecreated'))})")
+                if excerpt:
+                    print(f"{indent}  {excerpt}")
+
+
+def render_discussion_posts(posts: Sequence[dict[str, Any]], *, discussion_id: int) -> None:
+    from e3_sdk.domains.announcements import flatten_thread
+
+    flat = flatten_thread(posts)
+    if not flat:
+        render_message(f"No posts found for discussion {discussion_id}.", level="note", file=sys.stdout)
+        return
+    if _can_rich_tty():
+        console = Console(markup=False, highlight=False)
+        for post in flat:
+            depth = int(post.get("depth", 0) or 0)
+            prefix = "  " * depth
+            header = f"{prefix}{_discussion_author(post)} ({_fmt_ts(post.get('created') or post.get('timecreated'))})"
+            console.print(Text(header, style="bold cyan"))
+            body = _plain_excerpt(str(post.get("message") or ""), limit=2000)
+            if body:
+                console.print(Text(f"{prefix}{body}"))
+            attachments = post.get("attachments") or []
+            for att in attachments:
+                console.print(Text(f"{prefix}  [attachment] {att.get('filename') or '-'} ({_fmt_size(att.get('filesize'))})"))
+    else:
+        for post in flat:
+            depth = int(post.get("depth", 0) or 0)
+            prefix = "  " * depth
+            print(f"{prefix}{_discussion_author(post)} ({_fmt_ts(post.get('created') or post.get('timecreated'))})")
+            body = _plain_excerpt(str(post.get("message") or ""), limit=2000)
+            if body:
+                print(f"{prefix}{body}")
+            for att in post.get("attachments") or []:
+                print(f"{prefix}  [attachment] {att.get('filename') or '-'} ({_fmt_size(att.get('filesize'))})")
+
+
+def render_materials(materials: Any, *, pages: Sequence[dict[str, Any]] | None = None) -> None:
+    rows = []
+    for item in materials.items:
+        if item.modname == "supervideo":
+            info = f"skipped: {item.skipped_reason}"
+        elif item.kind == "url":
+            info = item.url or item.href or "-"
+        elif item.files:
+            total = sum(f.size or 0 for f in item.files)
+            info = f"{len(item.files)} file(s), {_fmt_size(total)}"
+        else:
+            info = item.kind
+        rows.append((
+            item.section_name or f"section_{item.section_id}",
+            item.kind,
+            str(item.cmid),
+            item.title,
+            info,
+        ))
+    if _can_rich_tty():
+        _table(
+            f"Course Materials — {materials.course_id} ({len(rows)})",
+            ("Section", "Kind", "cmid", "Title", "Details"),
+            rows,
+        )
+    else:
+        for sec, kind, cmid, title, info in rows:
+            print(f"{cmid:<8} [{kind:<10}] {sec}  {title}  ({info})")
+    if pages:
+        print(f"\nPages ({len(pages)}):")
+        for page in pages:
+            excerpt = _plain_excerpt(str(page.get("content") or ""))
+            print(f"- {page.get('name') or '-'} (cmid={page.get('coursemodule')})")
+            if excerpt:
+                print(f"  {excerpt}")
+
+
+def render_assignments(assignments: Sequence[dict[str, Any]], *, course_id: int) -> None:
+    rows = []
+    for assign in assignments:
+        due = _fmt_ts(assign.get("duedate"))
+        if assign.get("due_is_midnight"):
+            due += " *"
+        rows.append((
+            str(assign.get("id") or "-"),
+            str(assign.get("state") or "-"),
+            due,
+            "yes" if assign.get("is_late") else "no",
+            str(assign.get("grade_for_display") or "-"),
+            str(assign.get("name") or "-"),
+        ))
+    if _can_rich_tty():
+        _table(
+            f"Assignments — {course_id} ({len(rows)})",
+            ("ID", "State", "Due", "Late", "Grade", "Name"),
+            rows,
+        )
+    else:
+        for aid, state, due, late, grade, name in rows:
+            print(f"{aid:<8} {state:<10} {due:<18} late={late:<3} grade={grade:<10} {name}")
+
+
+def render_quizzes(
+    quizzes: Sequence[dict[str, Any]],
+    *,
+    course_id: int,
+    show_attempts: bool = False,
+) -> None:
+    rows = []
+    for quiz in quizzes:
+        rows.append((
+            str(quiz.get("id") or "-"),
+            str(quiz.get("state") or "-"),
+            _fmt_ts(quiz.get("timeopen")),
+            _fmt_ts(quiz.get("timeclose")),
+            str(len(quiz.get("attempts_list") or [])),
+            str(quiz.get("computed_grade") if quiz.get("computed_grade") is not None else "-"),
+            str(quiz.get("name") or "-"),
+        ))
+    if _can_rich_tty():
+        _table(
+            f"Quizzes — {course_id} ({len(rows)})",
+            ("ID", "State", "Open", "Close", "Attempts", "Grade", "Name"),
+            rows,
+        )
+    else:
+        for qid, state, opened, closed, attempts, grade, name in rows:
+            print(f"{qid:<8} {state:<10} open={opened:<16} close={closed:<16} attempts={attempts} grade={grade}  {name}")
+    if show_attempts:
+        for quiz in quizzes:
+            attempts = quiz.get("attempts_list") or []
+            if not attempts:
+                continue
+            print(f"\nAttempts for {quiz.get('name') or quiz.get('id')}:")
+            for att in attempts:
+                print(
+                    f"  #{att.get('attempt')} id={att.get('id')} state={att.get('state')} "
+                    f"sumgrades={att.get('sumgrades')} finished={_fmt_ts(att.get('timefinish'))}"
+                )
+
+
+def render_quiz_review(review: dict[str, Any], *, attempt_id: int) -> None:
+    attempt = review.get("attempt") or {}
+    questions = review.get("questions") or []
+    grade = review.get("grade")
+    summary = (
+        f"Quiz attempt {attempt_id}: state={attempt.get('state') or '-'}, "
+        f"grade={grade if grade is not None else '-'}, questions={len(questions)}"
+    )
+    if _can_rich_tty():
+        Console().print(Panel.fit(Text(summary), title="Quiz Attempt Review", border_style="cyan"))
+        rows = []
+        for q in questions:
+            rows.append((
+                str(q.get("slot") or "-"),
+                str(q.get("type") or "-"),
+                str(q.get("status") or "-"),
+                str(q.get("mark") if q.get("mark") is not None else "-"),
+            ))
+        if rows:
+            _table("Questions", ("Slot", "Type", "Status", "Mark"), rows)
+    else:
+        print(summary)
+        for q in questions:
+            print(
+                f"  slot={q.get('slot')} type={q.get('type')} "
+                f"status={q.get('status')} mark={q.get('mark')}"
+            )
+
+
+def render_grades_overview(grades: Sequence[dict[str, Any]]) -> None:
+    rows = []
+    for entry in grades:
+        rows.append((
+            str(entry.get("courseid") if entry.get("courseid") is not None else "-"),
+            str(entry.get("grade_decoded") or entry.get("grade") or "-"),
+            "yes" if entry.get("is_graded") else "no",
+            str(entry.get("rank") if entry.get("rank") is not None else "-"),
+        ))
+    if _can_rich_tty():
+        _table(f"Grade Overview ({len(rows)})", ("Course ID", "Grade", "Graded", "Rank"), rows)
+    else:
+        for cid, grade, graded, rank in rows:
+            print(f"{cid:<10} grade={grade:<12} graded={graded:<3} rank={rank}")
+
+
+def render_grade_items(items: Sequence[dict[str, Any]], *, course_id: int) -> None:
+    rows = []
+    for item in items:
+        rows.append((
+            str(item.get("itemname") or item.get("itemtype") or "-"),
+            str(item.get("gradeformatted") or "-"),
+            str(item.get("rangeformatted") or "-"),
+            str(item.get("percentageformatted") or "-"),
+            str(item.get("weightformatted") or "-"),
+            "yes" if item.get("gradeishidden") else "no",
+        ))
+    if _can_rich_tty():
+        _table(
+            f"Grades — {course_id} ({len(rows)})",
+            ("Item", "Grade", "Range", "Percentage", "Weight", "Hidden"),
+            rows,
+        )
+    else:
+        for name, grade, rng, pct, wt, hidden in rows:
+            print(f"{name:<32} {grade:<10} ({rng})  {pct:<8} weight={wt:<8} hidden={hidden}")
+
+
+def render_teaching_courses(courses: Sequence[dict[str, Any]]) -> None:
+    rows = []
+    for c in courses:
+        rows.append((
+            str(c.get("id") or "-"),
+            str(c.get("archive_path") or "-"),
+            "yes" if c.get("can_manage") else "no",
+            str(c.get("display_title") or c.get("shortname") or "-"),
+        ))
+    if _can_rich_tty():
+        _table(f"Teaching Courses ({len(rows)})", ("ID", "Archive Path", "Manage", "Title"), rows)
+    else:
+        for cid, path, manage, title in rows:
+            print(f"{cid:<8} {path:<32} manage={manage:<3} {title}")
+
+
+def render_roster(roster: Sequence[dict[str, Any]], *, course_id: int) -> None:
+    rows = []
+    for person in roster:
+        roles = ", ".join(str(r) for r in (person.get("roles") or [])) or "-"
+        rows.append((
+            str(person.get("id") or "-"),
+            str(person.get("student_id") or "-"),
+            str(person.get("display_name") or person.get("fullname") or "-"),
+            roles,
+            str(person.get("email") or "-"),
+        ))
+    if _can_rich_tty():
+        _table(f"Roster — {course_id} ({len(rows)})", ("User ID", "Student ID", "Name", "Roles", "Email"), rows)
+    else:
+        for uid, sid, name, roles, email in rows:
+            print(f"{uid:<8} {sid:<12} {name:<16} [{roles}] {email}")
+
+
+def render_teaching_submissions(bundle: dict[str, Any]) -> None:
+    participants = bundle.get("participants") or []
+    rows = []
+    for p in participants:
+        grade_val = p.get("grade")
+        if isinstance(grade_val, dict):
+            grade_str = str(grade_val.get("grade") or "-") if grade_val.get("is_graded") else "-"
+        else:
+            grade_str = str(grade_val) if grade_val is not None else "-"
+        rows.append((
+            str(p.get("id") or "-"),
+            str(p.get("student_id") or "-"),
+            str(p.get("display_name") or p.get("fullname") or "-"),
+            "yes" if p.get("submitted") else "no",
+            "yes" if p.get("graded") else "no",
+            grade_str,
+            "yes" if p.get("outside_table") else "no",
+        ))
+    if _can_rich_tty():
+        _table(
+            f"Submissions — course={bundle.get('course_id')} assign={bundle.get('assign_id')} ({len(rows)})",
+            ("User ID", "Student ID", "Name", "Submitted", "Graded", "Grade", "Outside"),
+            rows,
+        )
+    else:
+        for uid, sid, name, submitted, graded, grade_str, outside in rows:
+            print(f"{uid:<8} {sid:<12} {name:<16} sub={submitted:<3} graded={graded:<3} grade={grade_str:<8} outside={outside}")
+
+
 def render_json_pretty(data: Any) -> None:
     import json
 
