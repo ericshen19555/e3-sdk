@@ -10,7 +10,7 @@ Read-only forum discovery, course announcements, site news, internal link extrac
 
 ## Design Decisions & Trade-offs
 
-- **Headless batching**: Replaces React Query hooks with synchronous read-only helpers and batches `mod_forum_get_discussion_posts` and cross-course discussion fetches via `call_many_safe`.
+- **Headless batching**: Replaces React Query hooks with synchronous read-only helpers and batches `mod_forum_get_discussion_posts` and cross-course/multi-page forum discussion fetches via chunked `call_many_safe` (`_BATCH_CHUNK_SIZE = 30`). Even with `all_pages=True`, page 0 is fetched in parallel batches and subsequent pages are requested only for forums returning a full `perpage` page.
 - **Shared pagination & expiry controls**: `get_course_announcements`, `get_all_announcements`, and `get_site_news` share pagination logic; `all_pages=True` fetches every page and `filter_expired=False` retains expired discussions, while defaults keep fast single-page behavior.
 - **Orphan promotion**: `reconstruct_threads` rebuilds chronological `replies` trees from `parentid` and promotes orphaned replies to roots rather than dropping them.
 - **Author prefix safety**: Administrative units omit the abbreviation in `系所 / 英文縮寫 姓名`; `clean_author` leaves those intact rather than risking truncating a person's name.

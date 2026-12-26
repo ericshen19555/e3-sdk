@@ -25,6 +25,8 @@ from bs4 import BeautifulSoup
 
 from e3_sdk.core.client import MoodleClient
 
+_BATCH_CHUNK_SIZE = 30
+
 _AUTHOR_PREFIX_RE = re.compile(r"^.+?\s/\s\S+\s+(.+)$")
 
 _INTERNAL_LINK_SPECS: tuple[tuple[str, str, str], ...] = (
@@ -261,11 +263,105 @@ def get_discussion_posts(
     return _normalize_posts_response(res, base_url=client.base_url)
 
 
+def _call_many_safe_chunked(
+    client: MoodleClient,
+    requests_list: Sequence[tuple[str, dict[str, Any]]],
+    *,
+    chunk_size: int = _BATCH_CHUNK_SIZE,
+) -> list[dict[str, Any]]:
+    """Execute ``call_many_safe`` in fixed-size chunks to avoid server timeouts."""
+    if not requests_list:
+        return []
+    out: list[dict[str, Any]] = []
+    for i in range(0, len(requests_list), chunk_size):
+        out.extend(client.call_many_safe(requests_list[i : i + chunk_size]))
+    return out
+
+
+def _fetch_forums_discussions(
+    client: MoodleClient,
+    forums: Sequence[dict[str, Any]],
+    *,
+    perpage: int,
+    filter_expired: bool,
+    all_pages: bool,
+) -> dict[int, list[dict[str, Any]]]:
+    """Fetch discussions for one or more forums, batching pages via ``call_many_safe``."""
+    if perpage < 1:
+        raise ValueError("perpage must be >= 1")
+    if not forums:
+        return {}
+
+    forum_ids = [int(f.get("id") or 0) for f in forums]
+    if len(forum_ids) == 1 or not hasattr(client, "call_many_safe"):
+        out: dict[int, list[dict[str, Any]]] = {}
+        for fid in forum_ids:
+            if all_pages:
+                out[fid] = _get_all_forum_discussions(
+                    client, fid, perpage=perpage, filter_expired=filter_expired
+                )
+            else:
+                out[fid] = get_forum_discussions(
+                    client, fid, perpage=perpage, filter_expired=filter_expired
+                )
+        return out
+
+    seen_by_fid: dict[int, set[int]] = {fid: set() for fid in forum_ids}
+    raw_by_fid: dict[int, list[dict[str, Any]]] = {fid: [] for fid in forum_ids}
+    pending: list[int] = list(forum_ids)
+    page = 0
+
+    while pending:
+        requests_list = [
+            (
+                "mod_forum_get_forum_discussions",
+                {
+                    "forumid": fid,
+                    "sortorder": 3,
+                    "page": page,
+                    "perpage": int(perpage),
+                },
+            )
+            for fid in pending
+        ]
+        results = _call_many_safe_chunked(client, requests_list)
+        next_pending: list[int] = []
+        for fid, entry in zip(pending, results):
+            data = entry.get("data") if isinstance(entry, dict) and entry.get("ok") else None
+            if not isinstance(data, dict):
+                continue
+            raw_discs = list(data.get("discussions", []))
+            seen = seen_by_fid[fid]
+            new_count = 0
+            for d in raw_discs:
+                if not isinstance(d, dict):
+                    continue
+                disc_id = int(d.get("discussion") or d.get("id") or 0)
+                if disc_id and disc_id in seen:
+                    continue
+                if disc_id:
+                    seen.add(disc_id)
+                new_count += 1
+                raw_by_fid[fid].append(d)
+            if all_pages and len(raw_discs) >= perpage and new_count > 0:
+                next_pending.append(fid)
+        if not all_pages:
+            break
+        pending = next_pending
+        page += 1
+
+    now = time.time()
+    return {
+        fid: _normalize_discussions(raw_discs, filter_expired=filter_expired, now=now)
+        for fid, raw_discs in raw_by_fid.items()
+    }
+
+
 def _attach_posts_batch(
     client: MoodleClient,
     discussions: list[dict[str, Any]],
 ) -> None:
-    """Fetch and attach reconstructed posts to discussions in one batched call."""
+    """Fetch and attach reconstructed posts to discussions in batched calls."""
     if not discussions:
         return
     requests_list: list[tuple[str, dict[str, Any]]] = []
@@ -289,7 +385,7 @@ def _attach_posts_batch(
 
     if not requests_list:
         return
-    results = client.call_many_safe(requests_list)
+    results = _call_many_safe_chunked(client, requests_list)
     for idx, entry in zip(indices, results):
         data = entry.get("data") if isinstance(entry, dict) and entry.get("ok") else None
         discussions[idx]["posts"] = (
@@ -324,14 +420,18 @@ def get_course_announcements(
     news_discussions: list[dict[str, Any]] = []
     qa_discussions: list[dict[str, Any]] = []
 
+    discs_by_fid = _fetch_forums_discussions(
+        client,
+        targets,
+        perpage=perpage,
+        filter_expired=filter_expired,
+        all_pages=all_pages,
+    )
     for forum in targets:
         fid = int(forum.get("id") or 0)
         ftype = str(forum.get("type") or "")
         cmid = int(forum.get("cmid") or 0)
-        if all_pages:
-            discs = _get_all_forum_discussions(client, fid, perpage=perpage, filter_expired=filter_expired)
-        else:
-            discs = get_forum_discussions(client, fid, perpage=perpage, filter_expired=filter_expired)
+        discs = discs_by_fid.get(fid, [])
         for d in discs:
             d["course_id"] = cid
             d["forum_id"] = fid
@@ -406,60 +506,30 @@ def get_all_announcements(
         return []
 
     all_discussions: list[dict[str, Any]] = []
-    if all_pages:
-        for forum in targets:
-            fid = int(forum.get("id") or 0)
-            cid = int(forum.get("course") or 0)
-            ftype = str(forum.get("type") or "")
-            cmid = int(forum.get("cmid") or 0)
-            fname = str(forum.get("name") or "")
-            cname = names.get(cid)
-            discs = _get_all_forum_discussions(client, fid, perpage=perpage, filter_expired=filter_expired)
-            for d in discs:
-                d["course_id"] = cid
-                if cname:
-                    d["course_name"] = cname
-                d["forum_id"] = fid
-                d["forum_type"] = ftype
-                d["forum_name"] = fname
-                d["cmid"] = cmid
-            all_discussions.extend(discs)
-    else:
-        requests_list = [
-            (
-                "mod_forum_get_forum_discussions",
-                {
-                    "forumid": int(forum.get("id") or 0),
-                    "sortorder": 3,
-                    "page": 0,
-                    "perpage": int(perpage),
-                },
-            )
-            for forum in targets
-        ]
-        results = client.call_many_safe(requests_list)
-        now = time.time()
-        for forum, entry in zip(targets, results):
-            data = entry.get("data") if isinstance(entry, dict) and entry.get("ok") else None
-            if not isinstance(data, dict):
-                continue
-            raw_discs = list(data.get("discussions", []))
-            discs = _normalize_discussions(raw_discs, filter_expired=filter_expired, now=now)
-            fid = int(forum.get("id") or 0)
-            cid = int(forum.get("course") or 0)
-            ftype = str(forum.get("type") or "")
-            cmid = int(forum.get("cmid") or 0)
-            fname = str(forum.get("name") or "")
-            cname = names.get(cid)
-            for d in discs:
-                d["course_id"] = cid
-                if cname:
-                    d["course_name"] = cname
-                d["forum_id"] = fid
-                d["forum_type"] = ftype
-                d["forum_name"] = fname
-                d["cmid"] = cmid
-            all_discussions.extend(discs)
+    discs_by_fid = _fetch_forums_discussions(
+        client,
+        targets,
+        perpage=perpage,
+        filter_expired=filter_expired,
+        all_pages=all_pages,
+    )
+    for forum in targets:
+        fid = int(forum.get("id") or 0)
+        cid = int(forum.get("course") or 0)
+        ftype = str(forum.get("type") or "")
+        cmid = int(forum.get("cmid") or 0)
+        fname = str(forum.get("name") or "")
+        cname = names.get(cid)
+        discs = discs_by_fid.get(fid, [])
+        for d in discs:
+            d["course_id"] = cid
+            if cname:
+                d["course_name"] = cname
+            d["forum_id"] = fid
+            d["forum_type"] = ftype
+            d["forum_name"] = fname
+            d["cmid"] = cmid
+        all_discussions.extend(discs)
 
     all_discussions.sort(key=post_time, reverse=True)
     if include_posts and all_discussions:

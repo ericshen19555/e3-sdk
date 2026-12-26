@@ -391,12 +391,30 @@ def get_course_materials(
 ) -> CourseMaterials:
     """Fetch and normalize all materials for one course, backfilling folder intros."""
     cid = int(course_id)
-    sections = get_course_contents(client, cid)
-    resolved_folders = (
-        folder_map
-        if folder_map is not None
-        else _index_folders_by_cmid(get_folders_by_courses(client, [cid]))
-    )
+    if folder_map is None and hasattr(client, "call_many_safe"):
+        results = client.call_many_safe(
+            [
+                ("core_course_get_contents", {"courseid": cid}),
+                ("mod_folder_get_folders_by_courses", {"courseids": [cid]}),
+            ]
+        )
+        contents_entry, folders_entry = results
+        if not contents_entry.get("ok"):
+            raise contents_entry["error"]
+        if not folders_entry.get("ok"):
+            raise folders_entry["error"]
+        raw_sections = contents_entry.get("data")
+        raw_folders = folders_entry.get("data")
+        sections = list(raw_sections) if isinstance(raw_sections, list) else []
+        folders = list(raw_folders.get("folders", [])) if isinstance(raw_folders, dict) else []
+        resolved_folders = _index_folders_by_cmid(folders)
+    else:
+        sections = get_course_contents(client, cid)
+        resolved_folders = (
+            folder_map
+            if folder_map is not None
+            else _index_folders_by_cmid(get_folders_by_courses(client, [cid]))
+        )
     return build_course_materials(
         cid,
         sections,
@@ -409,21 +427,27 @@ def get_courses_materials_batch(
     client: MoodleClient,
     course_ids: Sequence[int],
 ) -> dict[int, CourseMaterials]:
-    """Fetch materials for multiple courses using ``call_many_safe`` and one folder call."""
+    """Fetch materials and folder intros for multiple courses in one ``call_many_safe`` batch."""
     unique_ids = sorted({int(cid) for cid in course_ids})
     if not unique_ids:
         return {}
 
-    requests_list = [
+    requests_list: list[tuple[str, dict[str, Any]]] = [
         ("core_course_get_contents", {"courseid": cid})
         for cid in unique_ids
     ]
+    requests_list.append(("mod_folder_get_folders_by_courses", {"courseids": unique_ids}))
     results = client.call_many_safe(requests_list)
-    folders = get_folders_by_courses(client, unique_ids)
+    contents_results = results[: len(unique_ids)]
+    folders_entry = results[len(unique_ids)]
+    if not folders_entry.get("ok"):
+        raise folders_entry["error"]
+    raw_folders = folders_entry.get("data")
+    folders = list(raw_folders.get("folders", [])) if isinstance(raw_folders, dict) else []
     folder_map = _index_folders_by_cmid(folders)
 
     out: dict[int, CourseMaterials] = {}
-    for cid, entry in zip(unique_ids, results):
+    for cid, entry in zip(unique_ids, contents_results):
         sections = entry.get("data") if isinstance(entry, dict) and entry.get("ok") else None
         if not isinstance(sections, list):
             continue

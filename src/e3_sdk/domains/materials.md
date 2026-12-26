@@ -17,7 +17,7 @@ Read-only course contents fetching, material normalization, folder intro backfil
 - **Headless & explicit skips**: Drops browser-only `fflate` zip streaming, `showSaveFilePicker`, and React Query hooks. Preserves `label` modules (in `.labels`) and surfaces `mod_supervideo` entries (in `.supervideo_items`) with `skipped_reason` instead of silently hiding them.
 - **Lenient file detection**: File entries without a `type` field are accepted when both `filename` and `fileurl` are present.
 - **Extension-based typing**: Uses `e3_sdk.core.files.guess_extension` and `is_video_filename` rather than trusting Moodle's `mimetype`.
-- **Incremental sync support**: Includes `get_updates_since` and `summarize_updated_cmids` and batches `core_course_get_contents` with `call_many_safe` plus a single `mod_folder_get_folders_by_courses` backfill call.
+- **Incremental sync support**: Includes `get_updates_since` and `summarize_updated_cmids`, and batches `core_course_get_contents` together with `mod_folder_get_folders_by_courses` backfill into a single `call_many_safe` round-trip in both `get_course_materials` and `get_courses_materials_batch`.
 
 ## Moodle 4.5 / NYCU E3 Quirks
 

@@ -70,6 +70,8 @@ class _FakeClient:
                         ],
                     }
                 )
+            elif fn == "mod_folder_get_folders_by_courses":
+                out.append({"ok": True, "data": self.call(fn, params)})
             else:
                 out.append({"ok": False, "error": RuntimeError("unexpected")})
         return out

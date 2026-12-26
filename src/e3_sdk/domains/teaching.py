@@ -174,10 +174,31 @@ def get_enrolled_roster(
     Merging both calls ensures real student IDs are populated and no user
     missing from one endpoint is dropped.
     """
-    enrolled = list(
-        client.call("core_enrol_get_enrolled_users", {"courseid": int(course_id)}) or []
-    )
-    gradable = _safe_gradable_users(client, course_id)
+    cid = int(course_id)
+    if hasattr(client, "call_many_safe"):
+        results = client.call_many_safe(
+            [
+                ("core_enrol_get_enrolled_users", {"courseid": cid}),
+                (
+                    "core_grades_get_gradable_users",
+                    {"courseid": cid, "groupid": 0, "onlyactive": False},
+                ),
+            ]
+        )
+        enrolled_entry, gradable_entry = results
+        if not enrolled_entry.get("ok"):
+            raise enrolled_entry["error"]
+        enrolled = list(enrolled_entry.get("data") or [])
+        gradable = (
+            list((gradable_entry.get("data") or {}).get("users") or [])
+            if gradable_entry.get("ok") and isinstance(gradable_entry.get("data"), dict)
+            else []
+        )
+    else:
+        enrolled = list(
+            client.call("core_enrol_get_enrolled_users", {"courseid": cid}) or []
+        )
+        gradable = _safe_gradable_users(client, cid)
     gradable_by_id = {int(u["id"]): u for u in gradable if u.get("id") is not None}
 
     roster: list[dict[str, Any]] = []
@@ -311,22 +332,57 @@ def get_assignment_teaching_bundle(
     cid = int(course_id)
     aid = int(assign_id)
 
-    subs_res = client.call("mod_assign_get_submissions", {"assignmentids": [aid]})
-    grades_res = client.call("mod_assign_get_grades", {"assignmentids": [aid]})
-    mappings_res = client.call("mod_assign_get_user_mappings", {"assignmentids": [aid]})
-    participants_raw = list(
-        client.call(
-            "mod_assign_list_participants",
-            {
-                "assignid": aid,
-                "groupid": 0,
-                "filter": "",
-                "includeenrolments": False,
-            },
+    if hasattr(client, "call_many_safe"):
+        results = client.call_many_safe(
+            [
+                ("mod_assign_get_submissions", {"assignmentids": [aid]}),
+                ("mod_assign_get_grades", {"assignmentids": [aid]}),
+                ("mod_assign_get_user_mappings", {"assignmentids": [aid]}),
+                (
+                    "mod_assign_list_participants",
+                    {
+                        "assignid": aid,
+                        "groupid": 0,
+                        "filter": "",
+                        "includeenrolments": False,
+                    },
+                ),
+                (
+                    "core_grades_get_gradable_users",
+                    {"courseid": cid, "groupid": 0, "onlyactive": False},
+                ),
+            ]
         )
-        or []
-    )
-    gradable_raw = _safe_gradable_users(client, cid)
+        subs_entry, grades_entry, mappings_entry, participants_entry, gradable_entry = results
+        for entry in (subs_entry, grades_entry, mappings_entry, participants_entry):
+            if not entry.get("ok"):
+                raise entry["error"]
+        subs_res = subs_entry.get("data")
+        grades_res = grades_entry.get("data")
+        mappings_res = mappings_entry.get("data")
+        participants_raw = list(participants_entry.get("data") or [])
+        gradable_raw = (
+            list((gradable_entry.get("data") or {}).get("users") or [])
+            if gradable_entry.get("ok") and isinstance(gradable_entry.get("data"), dict)
+            else []
+        )
+    else:
+        subs_res = client.call("mod_assign_get_submissions", {"assignmentids": [aid]})
+        grades_res = client.call("mod_assign_get_grades", {"assignmentids": [aid]})
+        mappings_res = client.call("mod_assign_get_user_mappings", {"assignmentids": [aid]})
+        participants_raw = list(
+            client.call(
+                "mod_assign_list_participants",
+                {
+                    "assignid": aid,
+                    "groupid": 0,
+                    "filter": "",
+                    "includeenrolments": False,
+                },
+            )
+            or []
+        )
+        gradable_raw = _safe_gradable_users(client, cid)
 
     submissions: dict[int, dict[str, Any]] = {}
     for assignment in subs_res.get("assignments") or []:
