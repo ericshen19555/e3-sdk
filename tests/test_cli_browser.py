@@ -671,3 +671,175 @@ def test_cli_cache_commands_and_no_cache_flag(monkeypatch, tmp_path: Path, capsy
     store = _cli_cache.DiskCacheStore(db_path)
     assert store.stats()["entries"] == 0
     store.close()
+
+
+def test_markdown_preview_styles_hyperlinks_and_bounds(monkeypatch):
+    pytest.importorskip("rich")
+    import os
+    from rich.cells import cell_len
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    md_text = (
+        "# Heading One\n\n"
+        "## Heading Two\n\n"
+        "**bold** and *italic* and `inline_code`\n\n"
+        "Link: [NYCU E3](https://e3.nycu.edu.tw)\n\n"
+        "| 欄位名稱很長很長 | Description Column |\n"
+        "| --- | --- |\n"
+        "| 中文測試內容超級長 | 123456789012345678901234567890 |\n"
+    )
+    node = VfsNode(id="md", label="Notes.md", kind="page", preview_loader=lambda: md_text)
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [node])
+    state = BrowserState(root=root)
+
+    # Verify OSC-8 hyperlinks, ANSI bold/italic styling, and compact H1 (no inner Panel box).
+    monkeypatch.setattr(
+        _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((100, 28))
+    )
+    color_console = Console(width=100, height=28, force_terminal=True, color_system="truecolor")
+    color_layout = _cli_browser._render_rich(state, color_console)
+    with color_console.capture() as cap:
+        color_console.print(color_layout, end="")
+    ansi_out = cap.get()
+    assert "\x1b]8;" in ansi_out
+    assert "https://e3.nycu.edu.tw" in ansi_out
+    assert "\x1b[1m" in ansi_out
+    assert "\x1b[3m" in ansi_out
+    assert ansi_out.count("╭") == 4  # header + footer + left + right panels only
+
+    # Verify strict height and cell width clamping across terminal sizes.
+    for cols, lines in ((100, 28), (72, 20), (48, 16)):
+        monkeypatch.setattr(
+            _cli_browser.shutil,
+            "get_terminal_size",
+            lambda fallback, _c=cols, _l=lines: os.terminal_size((_c, _l)),
+        )
+        console = Console(width=cols, height=lines, force_terminal=True, color_system=None)
+        layout = _cli_browser._render_rich(state, console)
+        with console.capture() as cap:
+            console.print(layout, end="")
+        rendered_lines = cap.get().splitlines()
+        assert len(rendered_lines) == lines, f"expected {lines} lines for {cols}x{lines}"
+        for line in rendered_lines:
+            assert cell_len(line) <= cols, f"line overflowed {cols} cells: {cell_len(line)} > {cols}"
+
+
+def test_markdown_preview_cache_reuses_rendered_lines(monkeypatch):
+    pytest.importorskip("rich")
+    import os
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    calls = 0
+    real_md = _cli_browser._PreviewMarkdown
+
+    def _counting_md(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_md(*args, **kwargs)
+
+    monkeypatch.setattr(_cli_browser, "_PreviewMarkdown", _counting_md)
+    monkeypatch.setattr(
+        _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((80, 20))
+    )
+
+    body = "\n\n".join(f"Paragraph {i} with **bold** text." for i in range(25))
+    node = VfsNode(id="doc", label="Long.md", kind="page", preview_loader=lambda: body)
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [node])
+    state = BrowserState(root=root)
+    console = Console(width=80, height=20, force_terminal=True, color_system=None)
+
+    _cli_browser._render_rich(state, console)
+    assert calls == 1
+    assert len(state._preview_render_cache) == 1
+
+    state.handle_key("J")
+    _cli_browser._render_rich(state, console)
+    state.handle_key("K")
+    _cli_browser._render_rich(state, console)
+    assert calls == 1
+
+
+def test_markdown_preview_raw_toggle_and_json_gating(monkeypatch):
+    pytest.importorskip("rich")
+    import os
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    monkeypatch.setattr(
+        _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((90, 22))
+    )
+    console = Console(width=90, height=22, force_terminal=True, color_system=None)
+
+    md_node = VfsNode(id="m1", label="Note.md", kind="page", preview_loader=lambda: "Hello **bold**!")
+    json_node = VfsNode(
+        id="j1",
+        label="course.json",
+        kind="meta",
+        rel_path="course.json",
+        preview_loader=lambda: json.dumps({"title": "**keep_literal**"}, indent=2),
+    )
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [md_node, json_node])
+    state = BrowserState(root=root)
+
+    # Default: Markdown strips ** markers
+    with console.capture() as cap:
+        console.print(_cli_browser._render_rich(state, console), end="")
+    rendered = cap.get()
+    assert "**bold**" not in rendered
+    assert "bold" in rendered
+
+    # Toggle raw mode with 'm'
+    state.preview_scroll = 5
+    state.handle_key("m")
+    assert state.raw_preview is True
+    assert state.preview_scroll == 0
+    with console.capture() as cap:
+        console.print(_cli_browser._render_rich(state, console), end="")
+    raw_out = cap.get()
+    assert "[RAW]" in raw_out
+    assert "**bold**" in raw_out
+
+    # Toggle back to Markdown and move to JSON meta node: JSON bypasses Markdown rendering
+    state.handle_key("m")
+    assert state.raw_preview is False
+    state.handle_key("DOWN")
+    assert _cli_browser._should_render_markdown(json_node, json_node.load_preview()) is False
+    with console.capture() as cap:
+        console.print(_cli_browser._render_rich(state, console), end="")
+    json_out = cap.get()
+    assert "**keep_literal**" in json_out
+
+
+def test_markdown_preview_falls_back_to_plain_text_on_error(monkeypatch):
+    pytest.importorskip("rich")
+    import os
+    from rich.cells import cell_len
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("markdown parse failed")
+
+    monkeypatch.setattr(_cli_browser, "_render_markdown_lines", _boom)
+    monkeypatch.setattr(
+        _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((80, 20))
+    )
+    console = Console(width=80, height=20, force_terminal=True, color_system=None)
+
+    node = VfsNode(id="x", label="Doc.md", kind="page", preview_loader=lambda: "Fallback **body**")
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [node])
+    state = BrowserState(root=root)
+
+    with console.capture() as cap:
+        console.print(_cli_browser._render_rich(state, console), end="")
+    out = cap.get()
+    assert "Fallback **body**" in out
+    rendered_lines = out.splitlines()
+    assert len(rendered_lines) == 20
+    assert all(cell_len(line) <= 80 for line in rendered_lines)
