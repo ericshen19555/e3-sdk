@@ -60,10 +60,6 @@ def test_archive_init_full_wizard_writes_env_and_config(isolated_home, monkeypat
         "alice",          # username
         "y",              # offer_password_save
         str(out_dir),     # output_dir
-        "3",              # max_workers
-        "y",              # include_mail
-        "n",              # include_grades
-        "en",             # commit_locale
         "1, 3",           # exclude indices
     ])
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
@@ -96,15 +92,17 @@ def test_archive_init_full_wizard_writes_env_and_config(isolated_home, monkeypat
     cfg = load_archive_config(default_archive_config_path())
     assert cfg == {
         "output_dir": out_dir,
-        "max_workers": 3,
-        "include_mail": True,
-        "include_grades": False,
-        "commit_locale": "en",
+        "max_workers": 4,
+        "include_mail": False,
+        "include_grades": True,
+        "commit_locale": "zh",
         "exclude_course_ids": [101, 303],
     }
 
 
-def test_archive_init_reuses_saved_credentials_and_custom_config(isolated_home, monkeypatch):
+def test_archive_init_reuses_credentials_and_preserves_advanced_options(isolated_home, monkeypatch):
+    from e3_sdk.archive.config import write_archive_config
+
     env_path = isolated_home / ".config" / "e3-sdk" / "env"
     env_path.parent.mkdir(parents=True)
     env_path.write_text(
@@ -113,15 +111,22 @@ def test_archive_init_reuses_saved_credentials_and_custom_config(isolated_home, 
     )
     env_path.chmod(0o600)
     custom_cfg = isolated_home / "custom-archive.toml"
+    write_archive_config(
+        custom_cfg,
+        {
+            "output_dir": isolated_home / "old-out",
+            "max_workers": 2,
+            "include_mail": True,
+            "include_grades": False,
+            "commit_locale": "en",
+            "exclude_course_ids": [101],
+        },
+    )
     custom_out = isolated_home / "custom-out"
     answers = iter([
         "",               # keep default site
         str(custom_out),  # output_dir
-        "",               # default workers (4)
-        "",               # default mail (False)
-        "",               # default grades (True)
-        "",               # default locale (zh)
-        "",               # no exclusions
+        "",               # clear exclusions
     ])
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda *a: next(answers))
@@ -138,8 +143,8 @@ def test_archive_init_reuses_saved_credentials_and_custom_config(isolated_home, 
     cfg = load_archive_config(custom_cfg)
     assert cfg == {
         "output_dir": custom_out,
-        "max_workers": 4,
-        "include_mail": False,
-        "include_grades": True,
-        "commit_locale": "zh",
+        "max_workers": 2,
+        "include_mail": True,
+        "include_grades": False,
+        "commit_locale": "en",
     }

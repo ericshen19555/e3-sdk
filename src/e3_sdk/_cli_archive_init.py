@@ -64,22 +64,6 @@ def _prompt_yes_no(label: str, *, default: bool = False) -> bool:
     return raw in {"y", "yes"}
 
 
-def _prompt_positive_int(label: str, *, default: int) -> int:
-    while True:
-        raw = _prompt_text(label, default=str(default))
-        if raw.isdigit() and int(raw) >= 1:
-            return int(raw)
-        render_message("Please enter a positive integer.", level="warning")
-
-
-def _prompt_locale(default: str) -> str:
-    while True:
-        raw = _prompt_text("Commit message type locale (zh/en)", default=default).lower()
-        if raw in {"zh", "en"}:
-            return raw
-        render_message("Please enter 'zh' or 'en'.", level="warning")
-
-
 def _parse_exclusion_indices(raw: str, max_index: int) -> list[int]:
     """Parse comma/space-separated 1-based indices into unique sorted integers."""
     if not raw.strip():
@@ -186,19 +170,6 @@ def run_archive_init(args: argparse.Namespace) -> int:
 
     default_out = str(existing.get("output_dir") or (Path.home() / "e3-archive"))
     output_dir = Path(_prompt_text("Archive output directory", default=default_out)).expanduser()
-    max_workers = _prompt_positive_int(
-        "Max concurrent downloads",
-        default=int(existing.get("max_workers", 4)),
-    )
-    include_mail = _prompt_yes_no(
-        "Include internal mail index?",
-        default=bool(existing.get("include_mail", False)),
-    )
-    include_grades = _prompt_yes_no(
-        "Include gradebooks?",
-        default=bool(existing.get("include_grades", True)),
-    )
-    commit_locale = _prompt_locale(str(existing.get("commit_locale", "zh")))
 
     exclude_course_ids: list[int] = list(existing.get("exclude_course_ids", []))
     try:
@@ -234,21 +205,21 @@ def run_archive_init(args: argparse.Namespace) -> int:
             exclude_course_ids = sorted({courses[i - 1].id for i in indices})
             break
 
-    settings: dict[str, Any] = {
-        "output_dir": str(output_dir),
-        "max_workers": max_workers,
-        "include_mail": include_mail,
-        "include_grades": include_grades,
-        "commit_locale": commit_locale,
-    }
+    settings: dict[str, Any] = dict(existing)
+    settings["output_dir"] = str(output_dir)
+    settings.setdefault("max_workers", 4)
+    settings.setdefault("include_mail", False)
+    settings.setdefault("include_grades", True)
+    settings.setdefault("commit_locale", "zh")
     if exclude_course_ids:
         settings["exclude_course_ids"] = exclude_course_ids
-    elif "include_course_ids" in existing:
-        settings["include_course_ids"] = list(existing["include_course_ids"])
+    else:
+        settings.pop("exclude_course_ids", None)
 
     written = write_archive_config(config_path, settings)
     render_message(f"Saved archive config to {written}", level="success")
     print("Next steps:", file=sys.stderr)
     print("  1. Run 'e3 archive' to sync your courses once.", file=sys.stderr)
     print("  2. Run 'e3 schedule install --every 30m' for automatic background sync.", file=sys.stderr)
+    print("  3. Run 'e3 config edit' anytime to tweak advanced options.", file=sys.stderr)
     return 0
