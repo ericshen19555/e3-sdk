@@ -159,7 +159,8 @@ def _cmd_login(args: argparse.Namespace) -> int:
                 "No username available in non-interactive mode (--no-input). "
                 "Pass --username or set E3_USERNAME."
             )
-        username = input(f"Username ({base_url}): ").strip()
+        print(f"Username ({base_url}): ", end="", file=sys.stderr, flush=True)
+        username = input("").strip()
     password = config.password if not args.prompt_password else None
     password_entered_interactively = False
     if not password:
@@ -222,7 +223,7 @@ def _cmd_sso(args: argparse.Namespace) -> int:
     base_url = config.base_url
     passport = generate_passport()
     launch_url = build_sso_launch_url(base_url, passport, service=args.service)
-    output = sys.stderr if args.print_token else sys.stdout
+    output = sys.stderr if (args.print_token or args.json) else sys.stdout
     print("Open this URL in your browser to sign in via SSO:", file=output)
     print(f"  {launch_url}", file=output)
 
@@ -239,9 +240,8 @@ def _cmd_sso(args: argparse.Namespace) -> int:
                 "SSO callback prompt disabled by --no-input; use --listen instead."
             )
         prompt = "Paste the redirect callback URL (moodlemobile://token=...): "
-        if args.print_token:
-            print(prompt, file=sys.stderr)
-        callback_url = input(prompt if not args.print_token else "").strip()
+        print(prompt, end="", file=output, flush=True)
+        callback_url = input("").strip()
 
     creds = parse_sso_callback(callback_url, base_url, passport)
     if args.print_token:
@@ -360,7 +360,8 @@ def _confirm_archive(
     print(f"Courses: {course_label}", file=sys.stderr)
     print(f"Options: workers={workers}, {', '.join(extras) or 'materials only'}", file=sys.stderr)
     try:
-        answer = input("Proceed with archive? [y/N] ").strip().lower()
+        print("Proceed with archive? [y/N] ", end="", file=sys.stderr, flush=True)
+        answer = input("").strip().lower()
     except (EOFError, KeyboardInterrupt):
         print(file=sys.stderr)
         return False

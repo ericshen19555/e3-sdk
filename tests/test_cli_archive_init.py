@@ -63,6 +63,7 @@ def test_archive_init_full_wizard_writes_env_and_config(isolated_home, monkeypat
         "1, 3",           # exclude indices
     ])
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda *a: next(answers))
     monkeypatch.setattr("getpass.getpass", lambda *a, **kw: "secret_pw")
     monkeypatch.setattr(
@@ -129,6 +130,7 @@ def test_archive_init_reuses_credentials_and_preserves_advanced_options(isolated
         "",               # clear exclusions
     ])
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda *a: next(answers))
     monkeypatch.setattr(
         MoodleClient,

@@ -20,6 +20,7 @@ import argparse
 import getpass
 import os
 import stat
+import sys
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -350,7 +351,8 @@ def offer_password_save(
         level="warning",
     )
     try:
-        answer = input("Save password for automatic token refresh? [y/N] ").strip().lower()
+        print("Save password for automatic token refresh? [y/N] ", end="", file=sys.stderr, flush=True)
+        answer = input("").strip().lower()
     except EOFError:
         return False
     if answer not in {"y", "yes"}:

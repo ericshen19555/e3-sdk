@@ -189,6 +189,7 @@ def test_run_with_client_prompts_for_password_to_refresh_stale_token(isolated_en
         "E3_SITE=nycu\nE3_USERNAME=alice\nE3_TOKEN=stale\n",
     )
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setattr("getpass.getpass", lambda *a, **kw: "typed_pw")
     monkeypatch.setattr("builtins.input", lambda *a: "y")
 
@@ -263,6 +264,7 @@ def test_run_with_client_skips_prompt_for_flags_and_json_on_tty(
     if env_no_input is not None:
         monkeypatch.setenv("E3_NO_INPUT", env_no_input)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setattr(
         "getpass.getpass",
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not prompt")),

@@ -45,7 +45,8 @@ from e3_sdk.domains.courses import get_enrolled_courses, parse_course
 def _prompt_text(label: str, *, default: str | None = None) -> str:
     suffix = f" [{default}]" if default else ""
     try:
-        raw = input(f"{label}{suffix}: ").strip()
+        print(f"{label}{suffix}: ", end="", file=sys.stderr, flush=True)
+        raw = input("").strip()
     except (EOFError, KeyboardInterrupt) as exc:
         print(file=sys.stderr)
         raise E3Error("Archive setup cancelled.") from exc
@@ -55,7 +56,8 @@ def _prompt_text(label: str, *, default: str | None = None) -> str:
 def _prompt_yes_no(label: str, *, default: bool = False) -> bool:
     hint = "Y/n" if default else "y/N"
     try:
-        raw = input(f"{label} [{hint}] ").strip().lower()
+        print(f"{label} [{hint}] ", end="", file=sys.stderr, flush=True)
+        raw = input("").strip().lower()
     except (EOFError, KeyboardInterrupt) as exc:
         print(file=sys.stderr)
         raise E3Error("Archive setup cancelled.") from exc

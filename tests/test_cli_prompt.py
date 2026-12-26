@@ -84,8 +84,13 @@ def test_resolve_course_id_fast_path_and_non_interactive(monkeypatch):
 def test_is_interactive_respects_no_input_and_env(monkeypatch):
     monkeypatch.delenv("E3_NO_INPUT", raising=False)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     args = cli.build_parser().parse_args(["get", "assignments"])
     assert prompt.is_interactive(args) is True
+
+    monkeypatch.setattr("sys.stdout.isatty", lambda: False)
+    assert prompt.is_interactive(args) is False
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
 
     args_no_input = cli.build_parser().parse_args(["get", "assignments", "--no-input"])
     assert prompt.is_interactive(args_no_input) is False
@@ -97,10 +102,19 @@ def test_is_interactive_respects_no_input_and_env(monkeypatch):
     assert prompt.is_interactive(args) is False
 
 
+def test_select_option_writes_prompt_to_stderr_not_stdout(monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", io.StringIO("2\n"))
+    assert prompt.select_option(["Alpha", "Beta"], title="Pick", label_fn=lambda x: x) == "Beta"
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Select number or type filter (q to cancel): " in captured.err
+
+
 def test_login_no_input_refuses_prompt_even_on_tty(monkeypatch, capsys):
     monkeypatch.delenv("E3_USERNAME", raising=False)
     monkeypatch.delenv("E3_PASSWORD", raising=False)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setattr(
         "builtins.input",
         lambda *a: (_ for _ in ()).throw(AssertionError("must not prompt")),

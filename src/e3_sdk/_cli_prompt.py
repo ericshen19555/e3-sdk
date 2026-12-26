@@ -32,7 +32,7 @@ def is_interactive(args: Any) -> bool:
         return False
     if getattr(args, "json", False):
         return False
-    return bool(sys.stdin.isatty())
+    return bool(sys.stdin.isatty() and sys.stdout.isatty())
 
 
 def is_subsequence(query: str, text: str) -> bool:
@@ -127,7 +127,8 @@ def select_option(
         for idx, item in enumerate(current, start=1):
             print(f"  [{idx}] {label_fn(item)}", file=stream)
         try:
-            raw = input_fn("Select number or type filter (q to cancel): ").strip()
+            print("Select number or type filter (q to cancel): ", end="", file=stream, flush=True)
+            raw = input_fn("").strip()
         except (EOFError, KeyboardInterrupt) as exc:
             raise E3Error("Selection cancelled.") from exc
 

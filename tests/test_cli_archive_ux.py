@@ -24,6 +24,7 @@ def isolated_home(monkeypatch, tmp_path):
 def test_archive_interactive_cancel_skips_lock_and_run(isolated_home, monkeypatch, capsys, reply):
     out_dir = isolated_home / "target-archive"
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda *a: reply)
     monkeypatch.setattr(
         cli,
@@ -34,7 +35,10 @@ def test_archive_interactive_cancel_skips_lock_and_run(isolated_home, monkeypatc
     args = cli.build_parser().parse_args(["archive", "--output", str(out_dir)])
     assert cli._cmd_archive(args) == 0
     assert not out_dir.exists()
-    err = capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    err = captured.err
+    assert "Proceed with archive?" in err
     assert "cancelled" in err.lower()
     assert str(out_dir) in err
 
@@ -43,6 +47,7 @@ def test_archive_interactive_yes_proceeds(isolated_home, monkeypatch):
     out_dir = isolated_home / "target-archive"
     called = []
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda *a: "y")
     monkeypatch.setattr(cli, "run_with_client", lambda args, fn: fn(object()))
     monkeypatch.setattr(
@@ -61,6 +66,7 @@ def test_archive_yes_flag_skips_prompt(isolated_home, monkeypatch):
     out_dir = isolated_home / "target-archive"
     called = []
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setattr(
         "builtins.input",
         lambda *a: (_ for _ in ()).throw(AssertionError("must not prompt with --yes")),
@@ -91,6 +97,7 @@ def test_archive_non_interactive_skips_prompt(isolated_home, monkeypatch, argv, 
     if env_no_input is not None:
         monkeypatch.setenv("E3_NO_INPUT", env_no_input)
     monkeypatch.setattr("sys.stdin.isatty", lambda: is_tty)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: is_tty)
     monkeypatch.setattr(
         "builtins.input",
         lambda *a: (_ for _ in ()).throw(AssertionError("must not prompt non-interactively")),

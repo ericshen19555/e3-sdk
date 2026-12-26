@@ -75,6 +75,7 @@ def test_interactive_login_can_opt_in_to_plaintext_password_saving(isolated_env,
     _fake_login(monkeypatch)
     monkeypatch.delenv("E3_PASSWORD")
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setattr("getpass.getpass", lambda *a, **kw: "typed_pw")
     monkeypatch.setattr("builtins.input", lambda *a: "y")
     assert cli.main(["login", "--site", "nycu"]) == 0
@@ -83,12 +84,15 @@ def test_interactive_login_can_opt_in_to_plaintext_password_saving(isolated_env,
     assert "E3_PASSWORD=typed_pw" in content
     output = capsys.readouterr()
     assert "plaintext" in output.err.lower()
+    assert "Save password" in output.err
+    assert "Save password" not in output.out
 
 
 def test_interactive_login_defaults_to_not_saving_password(isolated_env, monkeypatch):
     _fake_login(monkeypatch)
     monkeypatch.delenv("E3_PASSWORD")
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setattr("getpass.getpass", lambda *a, **kw: "typed_pw")
     monkeypatch.setattr("builtins.input", lambda *a: "")
     assert cli.main(["login", "--site", "nycu"]) == 0
@@ -101,6 +105,7 @@ def test_interactive_login_no_save_skips_password_save_prompt(isolated_env, monk
     _fake_login(monkeypatch)
     monkeypatch.delenv("E3_PASSWORD")
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setattr("getpass.getpass", lambda *a, **kw: "typed_pw")
     monkeypatch.setattr(
         "builtins.input",
@@ -166,6 +171,36 @@ def test_sso_saves_by_default_and_print_token_is_stateless(isolated_env, monkeyp
     assert cli.main(["sso", "--site", "nycu", "--print-token"]) == 0
     assert capsys.readouterr().out == "sso-token\n"
     assert not env_file.exists()
+
+
+def test_sso_listen_json_writes_only_json_to_stdout(isolated_env, monkeypatch, capsys):
+    import json
+
+    class _FakeCallbackServer:
+        def __init__(self, port=0):
+            self.port = 43210
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def wait(self, timeout=180.0):
+            return "http://127.0.0.1:43210/?token=fake"
+
+    monkeypatch.setattr(cli, "generate_passport", lambda: "pass")
+    monkeypatch.setattr(cli, "build_sso_launch_url", lambda *a, **kw: "https://example.com/launch")
+    monkeypatch.setattr(cli, "parse_sso_callback", lambda *a, **kw: {"token": "sso-json-token"})
+    monkeypatch.setattr(cli, "SsoCallbackServer", _FakeCallbackServer)
+
+    assert cli.main(["sso", "--site", "nycu", "--listen", "--json"]) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["base_url"].startswith("https://")
+    assert "saved_to" in payload
+    assert "Open this URL" in captured.err
+    assert "Listening locally" in captured.err
 
 
 def test_cli_and_browser_import_without_termios():
