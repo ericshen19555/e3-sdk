@@ -15,5 +15,5 @@ CLI-only env file loading, atomic `E3_TOKEN` persistence, and automatic relogin 
 - Explicit `--token` or `os.environ["E3_TOKEN"]` disables automatic relogin and never modifies the env file.
 - Non-authentication errors propagate without touching `E3_TOKEN`.
 - `sso_only=True` sites never attempt password login and direct users to `e3 sso`.
-- Non-interactive sessions (`not sys.stdin.isatty()`) fail immediately instead of prompting via `getpass`.
+- Non-interactive sessions (`not is_interactive(args)`, covering `--no-input`, `E3_NO_INPUT`, `--json`, and non-TTY stdin) fail immediately instead of prompting via `getpass`.
 - Interactive password persistence is opt-in plaintext (never copies process environment passwords automatically). `auth logout` removes saved `E3_TOKEN`, `E3_USERNAME`, and `E3_PASSWORD` while preserving site settings and unrelated entries.

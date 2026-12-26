@@ -20,7 +20,6 @@ import argparse
 import getpass
 import os
 import stat
-import sys
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -28,6 +27,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from e3_sdk._cli_cache import CachingMoodleClient, DiskCacheStore, default_cache_path
+from e3_sdk._cli_prompt import is_interactive
 from e3_sdk._cli_ui import render_message
 from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import AuthError, E3Error, MoodleError
@@ -491,7 +491,7 @@ def run_with_client(args: argparse.Namespace, fn: Callable[[MoodleClient], _T]) 
                     and config.username
                     and not config.password
                     and not config.explicit_token
-                    and sys.stdin.isatty()
+                    and is_interactive(args)
                 ):
                     password = getpass.getpass(
                         f"Password for {config.username} ({config.base_url}): "
@@ -518,7 +518,7 @@ def run_with_client(args: argparse.Namespace, fn: Callable[[MoodleClient], _T]) 
             return _invoke_with_cache(args, config, client, fn)
 
     if config.username:
-        if not sys.stdin.isatty():
+        if not is_interactive(args):
             raise E3Error(
                 "No E3_TOKEN or E3_PASSWORD available in non-interactive mode. "
                 "Configure ~/.config/e3-sdk/env or pass --token."

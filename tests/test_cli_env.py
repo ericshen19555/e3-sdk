@@ -245,6 +245,46 @@ def test_run_with_client_does_not_prompt_for_password_noninteractive(isolated_en
         )
 
 
+@pytest.mark.parametrize(
+    ("argv", "env_no_input"),
+    [
+        (["get", "courses", "--no-input"], None),
+        (["get", "courses"], "1"),
+        (["get", "courses", "--json"], None),
+    ],
+)
+def test_run_with_client_skips_prompt_for_flags_and_json_on_tty(
+    isolated_env, monkeypatch, argv, env_no_input
+):
+    env_file = _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_SITE=nycu\nE3_USERNAME=alice\nE3_TOKEN=stale\n",
+    )
+    if env_no_input is not None:
+        monkeypatch.setenv("E3_NO_INPUT", env_no_input)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(
+        "getpass.getpass",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not prompt")),
+    )
+    monkeypatch.setattr(_cli_env, "MoodleClient", _FakeClient)
+
+    # Expired-token path
+    with pytest.raises(AuthError):
+        _cli_env.run_with_client(
+            cli.build_parser().parse_args(argv),
+            lambda client: (_ for _ in ()).throw(AuthError("expired", errorcode="invalidtoken")),
+        )
+
+    # Missing-token path
+    _write_env(env_file, "E3_SITE=nycu\nE3_USERNAME=alice\n")
+    with pytest.raises(E3Error, match="non-interactive"):
+        _cli_env.run_with_client(
+            cli.build_parser().parse_args(argv),
+            lambda client: None,
+        )
+
+
 def test_run_with_client_uses_cached_token_without_login(isolated_env, monkeypatch):
     _write_env(
         isolated_env / ".config" / "e3-sdk" / "env",
