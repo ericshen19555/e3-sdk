@@ -21,8 +21,9 @@ Knowledge lives next to the code. Every non-trivial source module under `src/` a
 - **Dependencies**: Keep dependencies minimal (`requests`, `beautifulsoup4`, optional `browser-cookie3`). Prefer Python stdlib over extra packages.
 - **CLI terminal output**: New CLI features and user-facing status messages must adapt to the optional Rich UI: use shared presentation helpers for success, notes, warnings, and errors; keep a plain-text fallback for non-TTY streams or installations without Rich, and preserve stdout/stderr and machine-readable output contracts.
 - **Archive commits**: Course archive repositories use `[course](type): msg` commit subjects and split multi-update syncs into batched commits.
-- **Development commits**: Commit each completed small feature or fix separately after running its relevant tests. Include the corresponding sibling documentation in the same commit.
+- **Development commits**: Commit each completed small feature or fix separately after running its relevant tests and `uv run mypy src`. Include the corresponding sibling documentation in the same commit.
 - **Regression tests**: After fixing a bug, review the existing test structure and integrate regression coverage into a relevant test where appropriate. Add a standalone test when the case is independent.
+- **Boundary-only mocking**: Mock only external boundaries (network transport, filesystem, `os.environ`, TTY/PTY) rather than internal helpers (such as `is_no_input` or `is_interactive`). If mocking an internal function is unavoidable, use `autospec=True` / `create_autospec` so signature mismatches fail fast.
 - **Secrets**: Never commit `.env.local`, tokens, passwords, or real personal course data (`ICT.0112-NN` test-zone courses).
 
 ## Common Commands
