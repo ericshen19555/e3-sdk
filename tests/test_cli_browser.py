@@ -340,12 +340,16 @@ def test_cli_tui_dispatch_and_get_headless(monkeypatch, tmp_path: Path, capsys):
     assert cli.main([]) == 0
     assert seen == [("e3", None)]
 
-    # Explicit `e3 browse` with -o and with course query
+    # Explicit `e3 open` with -o and with course query
     seen.clear()
-    assert cli.main(["browse", "-o", str(tmp_path)]) == 0
-    assert cli.main(["browse", "42"]) == 0
+    assert cli.main(["open", "-o", str(tmp_path)]) == 0
+    assert cli.main(["open", "42"]) == 0
     assert [label for label, _ in seen] == ["e3", "Algorithms"]
     assert seen[0][1] == tmp_path
+
+    # Old `browse` subcommand is removed
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["browse"])
 
     # Bare `e3` on non-TTY prints help and does not launch TUI
     seen.clear()

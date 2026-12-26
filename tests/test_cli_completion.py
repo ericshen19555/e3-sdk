@@ -18,6 +18,7 @@ def complete(capsys, *words):
 def test_completes_commands_and_options(capsys):
     assert complete(capsys, "arc") == ["archive"]
     assert complete(capsys, "archive", "--no-g") == ["--no-git", "--no-grades"]
+    assert complete(capsys, "o") == ["open"]
     assert complete(capsys, "g") == ["get"]
     assert complete(capsys, "get", "t") == ["teaching"]
     assert complete(capsys, "get", "teaching", "r") == ["roster"]

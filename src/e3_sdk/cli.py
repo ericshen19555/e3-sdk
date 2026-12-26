@@ -93,7 +93,7 @@ def _browser_output_dir(args: argparse.Namespace) -> Path | None:
     return Path(raw) if raw else None
 
 
-def _cmd_browse(args: argparse.Namespace) -> int:
+def _cmd_open(args: argparse.Namespace) -> int:
     if not is_interactive(args) or not sys.stdout.isatty():
         raise E3Error("Interactive browser requires a TTY (and cannot be used with --no-input or --json).")
 
@@ -862,7 +862,7 @@ def _cmd_completion(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="e3",
-        description="Read-only interactive TUI (e3 / e3 browse) and headless CLI (e3 get, e3 archive, e3 ws) for NYCU E3 and compatible Moodle systems.",
+        description="Read-only interactive TUI (e3 / e3 open) and headless CLI (e3 get, e3 archive, e3 ws) for NYCU E3 and compatible Moodle systems.",
     )
     sub = parser.add_subparsers(dest="command", required=False)
 
@@ -910,12 +910,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cache_clear = cache_sub.add_parser("clear", help="Clear all cached responses")
     p_cache_clear.set_defaults(func=_cmd_cache_clear)
 
-    p_browse = sub.add_parser("browse", help="Open interactive Superfile-style browser over all E3 content")
-    _add_auth_args(p_browse)
-    p_browse.add_argument("course", nargs="?", metavar="COURSE", help="Optional course ID or query to open directly")
-    p_browse.add_argument("--include-test-zone", action="store_true", help="Include ICT.0112-NN test zone")
-    p_browse.add_argument("-o", "--output", help="Default download directory (default: ~/Downloads)")
-    p_browse.set_defaults(func=_cmd_browse)
+    p_open = sub.add_parser("open", help="Open interactive Superfile-style browser over all E3 content or a specific course")
+    _add_auth_args(p_open)
+    p_open.add_argument("course", nargs="?", metavar="COURSE", help="Optional course ID or query to open directly")
+    p_open.add_argument("--include-test-zone", action="store_true", help="Include ICT.0112-NN test zone")
+    p_open.add_argument("-o", "--output", help="Default download directory (default: ~/Downloads)")
+    p_open.set_defaults(func=_cmd_open)
 
     p_get = sub.add_parser("get", help="Query normalized E3 data (headless / --json)")
     get_sub = p_get.add_subparsers(dest="get_command", required=True)
@@ -1059,7 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command is None:
         if sys.stdin.isatty() and sys.stdout.isatty() and not is_no_input():
-            args = parser.parse_args(["browse"])
+            args = parser.parse_args(["open"])
         else:
             parser.print_help()
             return 0
