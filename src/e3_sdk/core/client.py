@@ -77,6 +77,26 @@ def _parse_batch_exception(raw_exc: Any) -> MoodleError:
     return MoodleError("Batch web service error", errorcode="batch_error")
 
 
+def _decode_batch_item(item: Any) -> Any:
+    if not isinstance(item, dict):
+        raise MoodleError("Malformed batch response item from Moodle.", errorcode="notmoodle")
+    if item.get("error"):
+        raise _parse_batch_exception(item.get("exception"))
+    raw_data = item.get("data")
+    if isinstance(raw_data, str):
+        if not raw_data:
+            return None
+        try:
+            decoded = json.loads(raw_data)
+        except json.JSONDecodeError as exc:
+            raise MoodleError(f"Invalid JSON in batch item: {exc}", errorcode="notmoodle") from exc
+    else:
+        decoded = raw_data
+    if is_moodle_error_payload(decoded):
+        raise MoodleError.from_payload(decoded)
+    return decoded
+
+
 def _maybe_raise_json_error(payload_bytes: bytes) -> None:
     stripped = payload_bytes.lstrip()
     if not stripped.startswith(b"{"):
@@ -271,7 +291,7 @@ class MoodleClient:
 
     def _execute_batch(
         self, requests_list: Sequence[tuple[str, Mapping[str, Any] | None]]
-    ) -> list[dict[str, Any]]:
+    ) -> list[Any]:
         packed = self._validate_batch_requests(requests_list)
         result = self._call_unchecked(_BATCH_WSFUNCTION, {"requests": packed})
         if not isinstance(result, dict) or not isinstance(result.get("responses"), list):
@@ -285,21 +305,12 @@ class MoodleClient:
         if not requests_list:
             return []
         responses = self._execute_batch(requests_list)
-        output: list[Any] = []
-        for item in responses:
-            if item.get("error"):
-                raise _parse_batch_exception(item.get("exception"))
-            raw_data = item.get("data")
-            if isinstance(raw_data, str):
-                decoded = json.loads(raw_data) if raw_data else None
-                if is_moodle_error_payload(decoded):
-                    raise MoodleError.from_payload(decoded)
-                output.append(decoded)
-            else:
-                if is_moodle_error_payload(raw_data):
-                    raise MoodleError.from_payload(raw_data)
-                output.append(raw_data)
-        return output
+        if len(responses) != len(requests_list):
+            raise MoodleError(
+                f"Batch response length mismatch: expected {len(requests_list)}, got {len(responses)}.",
+                errorcode="notmoodle",
+            )
+        return [_decode_batch_item(item) for item in responses]
 
     def call_many_safe(
         self, requests_list: Sequence[tuple[str, Mapping[str, Any] | None]]
@@ -312,24 +323,29 @@ class MoodleClient:
         if not requests_list:
             return []
         responses = self._execute_batch(requests_list)
+        expected = len(requests_list)
+        if len(responses) > expected:
+            raise MoodleError(
+                f"Batch response length mismatch: expected {expected}, got {len(responses)}.",
+                errorcode="notmoodle",
+            )
         output: list[dict[str, Any]] = []
-        for item in responses:
-            if item.get("error"):
-                output.append({"ok": False, "error": _parse_batch_exception(item.get("exception"))})
-                continue
-            raw_data = item.get("data")
-            try:
-                decoded = json.loads(raw_data) if isinstance(raw_data, str) and raw_data else raw_data
-            except json.JSONDecodeError as exc:
+        for idx in range(expected):
+            if idx >= len(responses):
                 output.append(
                     {
                         "ok": False,
-                        "error": MoodleError(f"Invalid JSON in batch item: {exc}", errorcode="notmoodle"),
+                        "error": MoodleError(
+                            f"Missing batch response item at index {idx} (expected {expected}, got {len(responses)}).",
+                            errorcode="notmoodle",
+                        ),
                     }
                 )
                 continue
-            if is_moodle_error_payload(decoded):
-                output.append({"ok": False, "error": MoodleError.from_payload(decoded)})
+            try:
+                decoded = _decode_batch_item(responses[idx])
+            except MoodleError as exc:
+                output.append({"ok": False, "error": exc})
             else:
                 output.append({"ok": True, "data": decoded})
         return output

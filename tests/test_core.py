@@ -361,6 +361,75 @@ def test_client_redacts_token_on_network_errors(tmp_path: Path) -> None:
     assert "token=***" in str(fetch_exc.value)
 
 
+def test_client_batch_validation_and_json_errors() -> None:
+    def _client_returning(responses: list[Any]) -> MoodleClient:
+        def handler(method: str, url: str, data: Any) -> _StubResponse:
+            return _StubResponse({"responses": responses})
+
+        return MoodleClient("https://e3p.nycu.edu.tw", token="TOK", session=_StubSession(handler))
+
+    two_reqs = [
+        ("core_course_get_contents", {"courseid": 1}),
+        ("core_course_get_contents", {"courseid": 2}),
+    ]
+    one_req = [("core_course_get_contents", {"courseid": 1})]
+
+    # Truncated batch response
+    trunc_client = _client_returning([{"error": False, "data": json.dumps([{"id": 1}])}])
+    with pytest.raises(MoodleError) as exc_info:
+        trunc_client.call_many(two_reqs)
+    assert exc_info.value.errorcode == "notmoodle"
+
+    safe_trunc = trunc_client.call_many_safe(two_reqs)
+    assert len(safe_trunc) == 2
+    assert safe_trunc[0] == {"ok": True, "data": [{"id": 1}]}
+    assert safe_trunc[1]["ok"] is False
+    assert isinstance(safe_trunc[1]["error"], MoodleError)
+    assert safe_trunc[1]["error"].errorcode == "notmoodle"
+
+    # Oversized batch response
+    over_client = _client_returning(
+        [
+            {"error": False, "data": "[]"},
+            {"error": False, "data": "[]"},
+        ]
+    )
+    with pytest.raises(MoodleError) as over_exc:
+        over_client.call_many(one_req)
+    assert over_exc.value.errorcode == "notmoodle"
+    with pytest.raises(MoodleError) as over_safe_exc:
+        over_client.call_many_safe(one_req)
+    assert over_safe_exc.value.errorcode == "notmoodle"
+
+    # Non-dict response item
+    nondict_client = _client_returning(["not-a-dict", {"error": False, "data": "[2]"}])
+    with pytest.raises(MoodleError) as nd_exc:
+        nondict_client.call_many(two_reqs)
+    assert nd_exc.value.errorcode == "notmoodle"
+
+    safe_nd = nondict_client.call_many_safe(two_reqs)
+    assert safe_nd[0]["ok"] is False
+    assert isinstance(safe_nd[0]["error"], MoodleError)
+    assert safe_nd[0]["error"].errorcode == "notmoodle"
+    assert safe_nd[1] == {"ok": True, "data": [2]}
+
+    # Malformed JSON in data field
+    bad_json_client = _client_returning([{"error": False, "data": "{not-json"}])
+    with pytest.raises(MoodleError) as json_exc:
+        bad_json_client.call_many(one_req)
+    assert json_exc.value.errorcode == "notmoodle"
+
+    safe_bad_json = bad_json_client.call_many_safe(one_req)
+    assert safe_bad_json[0]["ok"] is False
+    assert isinstance(safe_bad_json[0]["error"], MoodleError)
+    assert safe_bad_json[0]["error"].errorcode == "notmoodle"
+
+    # Empty raw_data normalizes to None in both methods
+    empty_client = _client_returning([{"error": False, "data": ""}])
+    assert empty_client.call_many(one_req) == [None]
+    assert empty_client.call_many_safe(one_req) == [{"ok": True, "data": None}]
+
+
 def test_sanitize_filename_truncates_long_cjk(tmp_path: Path) -> None:
     long_pdf = sanitize_filename("測" * 100 + ".pdf")
     assert len(long_pdf.encode("utf-8")) <= 200
