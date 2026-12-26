@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -144,7 +145,11 @@ def attach_token(url: str, token: str, base_url: str | None = None) -> str:
     )
 
 
-def sanitize_filename(name: str, replacement: str = "_") -> str:
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    return text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def sanitize_filename(name: str, replacement: str = "_", *, max_bytes: int = 200) -> str:
     """Sanitize a filename so it is safe on Windows, macOS, and Linux filesystems."""
     cleaned = _INVALID_FILENAME_CHARS_RE.sub(replacement, name)
     cleaned = cleaned.strip().rstrip(". ")
@@ -154,6 +159,25 @@ def sanitize_filename(name: str, replacement: str = "_") -> str:
     stem = cleaned.split(".", 1)[0].lower()
     if stem in _RESERVED_WINDOWS_NAMES:
         cleaned = f"{replacement}{cleaned}"
+
+    if max_bytes > 0 and len(cleaned.encode("utf-8")) > max_bytes:
+        dot = cleaned.rfind(".")
+        ext = cleaned[dot:] if dot > 0 else ""
+        if ext and (" " not in ext) and len(ext.encode("utf-8")) <= 20:
+            name_stem = cleaned[:dot]
+        else:
+            name_stem, ext = cleaned, ""
+        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:8]
+        suffix = f"_{digest}{ext}"
+        if len(suffix.encode("utf-8")) >= max_bytes:
+            cleaned = _truncate_utf8(cleaned, max_bytes).rstrip(". ") or (replacement or "_")
+        else:
+            budget = max_bytes - len(suffix.encode("utf-8"))
+            short_stem = _truncate_utf8(name_stem, budget).rstrip(". ")
+            cleaned = f"{short_stem}{suffix}" if short_stem else f"{digest}{ext}"
+        stem_after = cleaned.split(".", 1)[0].lower()
+        if stem_after in _RESERVED_WINDOWS_NAMES:
+            cleaned = f"{replacement}{cleaned}"
     return cleaned
 
 

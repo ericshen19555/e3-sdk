@@ -276,3 +276,21 @@ def test_client_redacts_token_on_network_errors(tmp_path: Path) -> None:
     assert fetch_exc.value.errorcode == "network"
     assert secret not in str(fetch_exc.value)
     assert "token=***" in str(fetch_exc.value)
+
+
+def test_sanitize_filename_truncates_long_cjk(tmp_path: Path) -> None:
+    long_pdf = sanitize_filename("測" * 100 + ".pdf")
+    assert len(long_pdf.encode("utf-8")) <= 200
+    assert long_pdf.endswith(".pdf")
+    (tmp_path / long_pdf).write_text("ok", encoding="utf-8")
+    assert (tmp_path / long_pdf).read_text(encoding="utf-8") == "ok"
+
+    a = sanitize_filename("測" * 95 + "甲")
+    b = sanitize_filename("測" * 95 + "乙")
+    assert a != b
+    assert len(a.encode("utf-8")) <= 200
+    assert len(b.encode("utf-8")) <= 200
+
+    dotted = sanitize_filename("測" * 90 + " 1.2 公告")
+    assert len(dotted.encode("utf-8")) <= 200
+    assert not dotted.endswith(".2 公告")
