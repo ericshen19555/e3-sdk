@@ -9,6 +9,7 @@ CLI-only two-tier read-only request cache (L1 session memory + L2 SQLite disk ca
 - **Deep-copy safety**: Returns `copy.deepcopy` from L1 so domain helpers that annotate returned dicts in-place (such as `announcements.py`) never mutate cached entries.
 - **Partial batch splitting**: `call_many_safe()` resolves L1/L2 hits locally and forwards only unique cache misses in a single batch call, merging results back in original order.
 - **In-flight deduplication**: Concurrent `call()` requests for the same key share a single HTTP call via `threading.Event`.
+- **Bounded shutdown**: `close()` marks the client closed under `_reval_cond`, wakes and joins `_reval_thread` with a bounded timeout (skipping self-join), and prevents post-close revalidation scheduling or store/callback writes before closing the inner client.
 - **Tiered TTL & SWR**:
   - Quasi-static metadata (`get_site_info`, `get_users_courses`, `get_forums_by_courses`, profiles, admin options): 15m fresh / 24h stale.
   - General course content (contents, folders, pages, discussions, posts, assignments, quizzes, roster): 3m fresh / 12h stale.

@@ -225,3 +225,63 @@ def test_caching_client_inflight_dedup_and_swr(tmp_path: Path):
         swr_client.close()
     finally:
         store.close()
+
+
+def test_caching_client_close_joins_inflight_reval_thread(tmp_path: Path):
+    db_path = tmp_path / "cache.db"
+    store = DiskCacheStore(db_path)
+    try:
+        entered = threading.Event()
+        release = threading.Event()
+        reval_cb = threading.Event()
+        events: list[str] = []
+        ev_lock = threading.Lock()
+
+        class _CoordinatedClient(_StubMoodleClient):
+            def call(self, wsfunction: str, params: dict[str, Any] | None = None) -> Any:
+                entered.set()
+                release.wait(timeout=2.0)
+                with ev_lock:
+                    events.append("call_end")
+                return {"seq": 42, "fn": wsfunction, "params": dict(params or {})}
+
+            def close(self) -> None:
+                with ev_lock:
+                    events.append("inner_close")
+
+        inner = _CoordinatedClient()
+        scope = make_scope(inner.base_url, inner.token)
+        key = make_cache_key("core_course_get_courses_by_field", {"field": "ids", "value": "7"})
+        store.put(
+            scope,
+            key,
+            "core_course_get_courses_by_field",
+            {"seq": 1},
+            fetched_at=time.time() - 1200.0,
+        )
+        swr_client = CachingMoodleClient(
+            inner,
+            disk_store=store,
+            allow_stale=True,
+            on_revalidate=lambda _k: reval_cb.set(),
+        )
+
+        assert swr_client.call("core_course_get_courses_by_field", {"field": "ids", "value": "7"}) == {"seq": 1}
+        assert entered.wait(timeout=2.0)
+        reval_thread = swr_client._reval_thread
+        assert reval_thread is not None
+
+        closer = threading.Thread(target=swr_client.close)
+        closer.start()
+        assert closer.is_alive()
+        with ev_lock:
+            assert "inner_close" not in events
+
+        release.set()
+        closer.join(timeout=2.0)
+        assert not closer.is_alive()
+        assert not reval_thread.is_alive()
+        assert events == ["call_end", "inner_close"]
+        assert not reval_cb.is_set()
+    finally:
+        store.close()

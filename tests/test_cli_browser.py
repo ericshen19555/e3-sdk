@@ -798,6 +798,119 @@ def test_async_refresh_calls_bypass_cache():
         loader.close()
 
 
+def test_browser_refresh_clears_vfs_closure_caches():
+    class _RefreshingClient:
+        base_url = "https://e3.example"
+        token = "tok"
+        read_only = True
+
+        def __init__(self) -> None:
+            self.section_name = "Week 1"
+            self.contents_calls = 0
+
+        def call(self, wsfunction: str, params: dict[str, Any] | None = None) -> Any:
+            if wsfunction == "core_course_get_contents":
+                self.contents_calls += 1
+                return [
+                    {
+                        "id": 1,
+                        "name": self.section_name,
+                        "modules": [
+                            {
+                                "id": 101,
+                                "instance": 1,
+                                "modname": "url",
+                                "name": f"Link {self.contents_calls}",
+                                "visible": 1,
+                                "url": "https://e3.example/mod/url/view.php?id=101",
+                                "contents": [{"fileurl": "https://example.edu"}],
+                            }
+                        ],
+                    }
+                ]
+            if wsfunction == "mod_page_get_pages_by_courses":
+                return {"pages": []}
+            return {}
+
+        def call_many_safe(self, requests_list):
+            return [{"ok": True, "data": self.call(fn, p)} for fn, p in requests_list]
+
+    client = _RefreshingClient()
+    mat_root = build_materials_root(client, 42)
+    state = BrowserState(root=mat_root)
+
+    first = state.raw_entries()
+    assert [n.label for n in first] == ["Week 1"]
+    assert client.contents_calls == 1
+
+    client.section_name = "Week 2"
+    state.refresh()
+
+    second = state.raw_entries()
+    assert [n.label for n in second] == ["Week 2"]
+    assert client.contents_calls == 2
+
+
+def test_async_loader_close_joins_workers_and_run_browser_handles_tcgetattr_error(monkeypatch):
+    import threading
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_cache import CachingMoodleClient
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _blocking_load() -> list[VfsNode]:
+        entered.set()
+        release.wait(timeout=2.0)
+        return [VfsNode(id="a", label="A", kind="file")]
+
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=_blocking_load)
+    loader = _cli_browser._AsyncVfsLoader(preview_debounce=0.0, preload_debounce=0.0)
+    loader.request_children(root, refresh=True)
+    assert entered.wait(timeout=2.0)
+
+    closer = threading.Thread(target=loader.close)
+    closer.start()
+    assert closer.is_alive()
+    release.set()
+    closer.join(timeout=2.0)
+    assert not closer.is_alive()
+    assert not loader._dir_thread.is_alive()
+    assert not loader._prev_thread.is_alive()
+    assert not loader._preload_thread.is_alive()
+
+    if _cli_browser.HAS_RICH and _cli_browser.termios is not None:
+        class _InnerClient:
+            base_url = "https://e3.example"
+            token = "tok"
+            timeout = 30.0
+            read_only = True
+            user_agent = None
+
+        def _orig_cb(_key: str) -> None:
+            pass
+
+        caching = CachingMoodleClient(_InnerClient(), allow_stale=False, on_revalidate=_orig_cb)
+
+        def _boom(_fd: int) -> Any:
+            raise OSError("not a tty")
+
+        class _FakeStdin:
+            def fileno(self) -> int:
+                return 0
+
+        monkeypatch.setattr(_cli_browser.sys, "stdin", _FakeStdin())
+        monkeypatch.setattr(_cli_browser.termios, "tcgetattr", _boom)
+        before_threads = {t.name for t in threading.enumerate()}
+        with pytest.raises(OSError, match="not a tty"):
+            _cli_browser.run_browser(caching, VfsNode(id="root", label="root", kind="dir", is_dir=True))
+        assert caching.allow_stale is False
+        assert caching.on_revalidate is _orig_cb
+        after_threads = {t.name for t in threading.enumerate()}
+        assert not ({"e3-vfs-dir", "e3-vfs-preview", "e3-vfs-preload"} & (after_threads - before_threads))
+
+
 def test_cli_cache_commands_and_no_cache_flag(monkeypatch, tmp_path: Path, capsys):
     from e3_sdk import _cli_cache
 

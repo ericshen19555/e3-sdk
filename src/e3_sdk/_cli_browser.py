@@ -171,6 +171,9 @@ class _AsyncVfsLoader:
             item = self._dir_queue.get()
             if item is None:
                 return
+            with self._lock:
+                if self._stopped:
+                    return
             node, version, refresh = item
             try:
                 entries = self._run_with_refresh(
@@ -273,6 +276,8 @@ class _AsyncVfsLoader:
         if not deduped:
             return
         with self._preload_cond:
+            if self._stopped:
+                return
             self._desired_preload = (deduped, time.monotonic())
             self._preload_cond.notify()
 
@@ -290,6 +295,8 @@ class _AsyncVfsLoader:
             if node._children_cache is not None and node.id not in self._dir_inflight:
                 return ("ready", list(node._children_cache), None)
             if node.id not in self._dir_inflight:
+                if self._stopped:
+                    return ("loading", [], None)
                 version = self._dir_versions.get(node.id, 0)
                 self._dir_inflight.add(node.id)
                 self._dir_queue.put((node, version, False))
@@ -299,6 +306,8 @@ class _AsyncVfsLoader:
         if not node.is_dir or node.children_loader is None:
             return
         with self._lock:
+            if self._stopped:
+                return
             version = self._dir_versions.get(node.id, 0) + 1
             self._dir_versions[node.id] = version
             self._dir_results.pop(node.id, None)
@@ -318,6 +327,8 @@ class _AsyncVfsLoader:
             if node._preview_cache is not None and node.id not in self._prev_inflight:
                 return ("ready", node._preview_cache)
             if node.id not in self._prev_inflight:
+                if self._stopped:
+                    return ("loading", "")
                 if self._desired_preview is None or self._desired_preview[0].id != node.id:
                     version = self._prev_versions.get(node.id, 0)
                     self._desired_preview = (node, version, False, time.monotonic())
@@ -328,6 +339,8 @@ class _AsyncVfsLoader:
         if node.preview_loader is None:
             return
         with self._prev_cond:
+            if self._stopped:
+                return
             version = self._prev_versions.get(node.id, 0) + 1
             self._prev_versions[node.id] = version
             self._prev_results.pop(node.id, None)
@@ -356,7 +369,19 @@ class _AsyncVfsLoader:
             self._desired_preload = None
             self._prev_cond.notify_all()
             self._preload_cond.notify_all()
+        while True:
+            try:
+                self._dir_queue.get_nowait()
+            except queue.Empty:
+                break
         self._dir_queue.put(None)
+        current = threading.current_thread()
+        deadline = time.monotonic() + 2.0
+        for thread in (self._dir_thread, self._prev_thread, self._preload_thread):
+            if thread is not current and thread.is_alive():
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    thread.join(timeout=remaining)
 
 
 def _fmt_short_date(ts: int | None) -> str:
@@ -1712,33 +1737,45 @@ def run_browser(
 ) -> int:
     """Launch the interactive filesystem browser rooted at *root*."""
     use_rich = HAS_RICH and termios is not None
-    loader = _AsyncVfsLoader(client=client) if use_rich else None
-    prev_allow_stale: bool | None = None
-    prev_on_revalidate: Any = None
-    if loader is not None and isinstance(client, CachingMoodleClient):
-        prev_allow_stale = bool(client.allow_stale)
-        prev_on_revalidate = client.on_revalidate
-        client.allow_stale = True
-        client.on_revalidate = lambda _key: loader.notify_revalidated()
-    state = BrowserState(root=root, output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR, loader=loader)
     if not use_rich:
+        state = BrowserState(root=root, output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR, loader=None)
         return _run_plain_browser(client, state)
 
     assert termios is not None
-    console = Console(markup=False, highlight=False)
-    fd = sys.stdin.fileno()
-    old_settings = termios.tcgetattr(fd)
-    resized = threading.Event()
+    loader: _AsyncVfsLoader | None = None
+    prev_allow_stale: bool | None = None
+    prev_on_revalidate: Any = None
     has_sigwinch = hasattr(signal, "SIGWINCH")
-    old_sigwinch = signal.getsignal(signal.SIGWINCH) if has_sigwinch else None
-
-    def _on_sigwinch(_signum: int, _frame: Any) -> None:
-        resized.set()
-
-    if has_sigwinch:
-        signal.signal(signal.SIGWINCH, _on_sigwinch)
-    differ = _FrameDiffer()
+    old_sigwinch: Any = None
+    sigwinch_installed = False
+    fd: int | None = None
+    old_settings: Any = None
     try:
+        console = Console(markup=False, highlight=False)
+        fd = sys.stdin.fileno()
+        old_settings = termios.tcgetattr(fd)
+        resized = threading.Event()
+        if has_sigwinch:
+            old_sigwinch = signal.getsignal(signal.SIGWINCH)
+
+            def _on_sigwinch(_signum: int, _frame: Any) -> None:
+                resized.set()
+
+            signal.signal(signal.SIGWINCH, _on_sigwinch)
+            sigwinch_installed = True
+        active_loader = _AsyncVfsLoader(client=client)
+        loader = active_loader
+        if isinstance(client, CachingMoodleClient):
+            prev_allow_stale = bool(client.allow_stale)
+            prev_on_revalidate = client.on_revalidate
+            client.allow_stale = True
+            client.on_revalidate = lambda _key: active_loader.notify_revalidated()
+        state = BrowserState(
+            root=root,
+            output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR,
+            loader=active_loader,
+        )
+        differ = _FrameDiffer()
         while True:
             action: str | None = None
             last_size = shutil.get_terminal_size((console.size.width, console.size.height))
@@ -1801,6 +1838,7 @@ def run_browser(
         if prev_allow_stale is not None and isinstance(client, CachingMoodleClient):
             client.allow_stale = prev_allow_stale
             client.on_revalidate = prev_on_revalidate
-        if has_sigwinch and old_sigwinch is not None:
+        if sigwinch_installed and has_sigwinch and old_sigwinch is not None:
             signal.signal(signal.SIGWINCH, old_sigwinch)
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        if fd is not None and old_settings is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)

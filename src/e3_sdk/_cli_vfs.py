@@ -19,7 +19,8 @@ from __future__ import annotations
 import json
 import os
 import posixpath
-from collections.abc import Callable, Sequence
+import threading
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -169,6 +170,39 @@ def _embedded_assets_md(
     return html_to_markdown(html_text, base_url=base_url, asset_rewriter=lambda u: url_map.get(u))
 
 
+class _ClosureCache:
+    """Thread-safe key-value cache that drops writes invalidated by clear()."""
+
+    def __init__(self, initial: Mapping[str, Any] | None = None) -> None:
+        self._lock = threading.Lock()
+        self._gen = 0
+        self._data: dict[str, Any] = dict(initial) if initial else {}
+
+    def get_or_load(self, key: str, loader: Callable[[], Any]) -> Any:
+        with self._lock:
+            if key in self._data:
+                return self._data[key]
+            gen = self._gen
+        value = loader()
+        with self._lock:
+            if self._gen == gen:
+                self._data[key] = value
+        return value
+
+    def has(self, key: str) -> bool:
+        with self._lock:
+            return key in self._data
+
+    def get(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            return self._data.get(key, default)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._gen += 1
+            self._data.clear()
+
+
 @dataclass
 class VfsNode:
     """Lazy virtual filesystem node for interactive browsing and selective export."""
@@ -186,6 +220,7 @@ class VfsNode:
     preview_loader: Callable[[], str] | None = None
     export_collector: Callable[[Path], ExportPlan] | None = None
     preload_request: tuple[str, dict[str, Any]] | None = None
+    on_clear: Callable[[], None] | None = None
     meta: dict[str, Any] = field(default_factory=dict)
 
     _children_cache: list[VfsNode] | None = field(default=None, init=False, repr=False)
@@ -207,8 +242,14 @@ class VfsNode:
         return self._preview_cache
 
     def clear_cache(self) -> None:
+        children = self._children_cache
         self._children_cache = None
         self._preview_cache = None
+        if self.on_clear is not None:
+            self.on_clear()
+        if children:
+            for child in children:
+                child.clear_cache()
 
     def default_preview(self) -> str:
         lines = [f"# {self.label}", ""]
@@ -352,7 +393,7 @@ def _material_item_node(
     course_id: int,
     item: MaterialItem,
     *,
-    page_cache: dict[str, dict[int, dict[str, Any]]],
+    page_cache: _ClosureCache,
 ) -> VfsNode:
     item_rel = _safe_segment(f"{item.cmid}_{item.title}", f"mod_{item.cmid}")
 
@@ -387,13 +428,16 @@ def _material_item_node(
     def _get_page_body() -> dict[str, Any] | None:
         if item.modname != "page":
             return None
-        if "pages" not in page_cache:
+
+        def _fetch_pages() -> dict[int, dict[str, Any]]:
             try:
                 pages = get_pages_by_courses(client, [course_id])
             except E3Error:
                 pages = []
-            page_cache["pages"] = {int(p.get("coursemodule") or 0): p for p in pages}
-        return page_cache["pages"].get(item.cmid)
+            return {int(p.get("coursemodule") or 0): p for p in pages}
+
+        pages_by_cmid: dict[int, dict[str, Any]] = page_cache.get_or_load("pages", _fetch_pages)
+        return pages_by_cmid.get(item.cmid)
 
     def _export_item(dest_root: Path) -> ExportPlan:
         plan = ExportPlan()
@@ -562,6 +606,7 @@ def _material_item_node(
             if item.modname == "page"
             else None
         ),
+        on_clear=page_cache.clear if item.modname == "page" else None,
     )
 
 
@@ -573,12 +618,15 @@ def build_materials_root(
     materials: CourseMaterials | None = None,
 ) -> VfsNode:
     """Build a VFS root for a course's materials organized by section."""
-    state: dict[str, Any] = {"materials": materials}
-    page_cache: dict[str, dict[int, dict[str, Any]]] = {}
+    state_cache = _ClosureCache({"materials": materials} if materials is not None else None)
+    page_cache = _ClosureCache()
+
+    def _clear() -> None:
+        state_cache.clear()
+        page_cache.clear()
 
     def _load() -> list[VfsNode]:
-        mat = state["materials"] or get_course_materials(client, course_id)
-        state["materials"] = mat
+        mat = state_cache.get_or_load("materials", lambda: get_course_materials(client, course_id))
         sections: dict[str, list[MaterialItem]] = {}
         order: list[str] = []
         for item in mat.items:
@@ -629,6 +677,7 @@ def build_materials_root(
         badge="MATERIALS",
         rel_path="materials",
         children_loader=_load,
+        on_clear=_clear,
     )
 
 
@@ -702,22 +751,22 @@ def _discussion_node(client: MoodleClient, disc: dict[str, Any], *, prefix: str,
     subject = str(disc.get("subject") or disc.get("name") or f"discussion_{disc_id}").strip()
     label = f"[{disc['course_name']}] {subject}" if show_course and disc.get("course_name") else subject
     ts = int(disc.get("post_time") or disc.get("timestart") or disc.get("created") or 0) or None
-    posts_cache: dict[str, list[dict[str, Any]]] = {}
+    posts_cache = _ClosureCache()
 
     has_inline_complete = "message" in disc and int(disc.get("numreplies") or 0) == 0
 
     def _get_posts() -> list[dict[str, Any]]:
-        if "posts" not in posts_cache:
+        def _fetch_posts() -> list[dict[str, Any]]:
             raw = disc.get("posts")
             if raw:
-                posts_cache["posts"] = list(raw)
-            elif has_inline_complete:
-                posts_cache["posts"] = []
-            elif disc_id:
-                posts_cache["posts"] = get_discussion_posts(client, disc_id)
-            else:
-                posts_cache["posts"] = []
-        return posts_cache["posts"]
+                return list(raw)
+            if has_inline_complete:
+                return []
+            if disc_id:
+                return get_discussion_posts(client, disc_id)
+            return []
+
+        return posts_cache.get_or_load("posts", _fetch_posts)
 
     def _preview() -> str:
         posts = _get_posts()
@@ -751,6 +800,7 @@ def _discussion_node(client: MoodleClient, disc: dict[str, Any], *, prefix: str,
         preview_loader=_preview,
         export_collector=_export,
         preload_request=preload_req,
+        on_clear=posts_cache.clear,
     )
 
 
@@ -1039,12 +1089,10 @@ def _quiz_node(client: MoodleClient, course_id: int, quiz: dict[str, Any]) -> Vf
     def _attempt_node(att: dict[str, Any]) -> VfsNode:
         att_id = int(att.get("id") or 0)
         att_num = att.get("attempt") or att_id
-        review_cache: dict[str, dict[str, Any]] = {}
+        review_cache = _ClosureCache()
 
         def _get_review() -> dict[str, Any]:
-            if "review" not in review_cache:
-                review_cache["review"] = get_attempt_review(client, att_id)
-            return review_cache["review"]
+            return review_cache.get_or_load("review", lambda: get_attempt_review(client, att_id))
 
         def _preview_att() -> str:
             lines = [
@@ -1107,6 +1155,7 @@ def _quiz_node(client: MoodleClient, course_id: int, quiz: dict[str, Any]) -> Vf
                 if att_id
                 else None
             ),
+            on_clear=review_cache.clear,
         )
 
     def _export_quiz(dest_root: Path) -> ExportPlan:
@@ -1177,17 +1226,18 @@ def build_course_grades_root(
 ) -> VfsNode:
     """Build a VFS root for a single course's grade items."""
     title = course_name or str(course_id)
-    cache: dict[str, list[dict[str, Any]]] = {}
+    cache = _ClosureCache()
 
     def _get_items() -> list[dict[str, Any]]:
-        if "items" not in cache:
-            cache["items"] = get_course_grade_items(
+        return cache.get_or_load(
+            "items",
+            lambda: get_course_grade_items(
                 client,
                 course_id,
                 include_hidden=include_hidden,
                 include_categories=include_categories,
-            )
-        return cache["items"]
+            ),
+        )
 
     def _load() -> list[VfsNode]:
         items = _get_items()
@@ -1251,6 +1301,7 @@ def build_course_grades_root(
         rel_path="grades",
         children_loader=_load,
         export_collector=_export,
+        on_clear=cache.clear,
     )
 
 
@@ -1311,12 +1362,10 @@ def build_mail_root(
     label: str = "mail",
 ) -> VfsNode:
     """Build a read-safe VFS root for the internal mail index (never opens messages)."""
-    cache: dict[str, dict[str, Any]] = {}
+    cache = _ClosureCache()
 
     def _fetch() -> dict[str, Any]:
-        if "data" not in cache:
-            cache["data"] = list_mail(client, folder=folder, limit=limit, plugin=plugin)
-        return cache["data"]
+        return cache.get_or_load("data", lambda: list_mail(client, folder=folder, limit=limit, plugin=plugin))
 
     def _serializable(data: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -1385,6 +1434,7 @@ def build_mail_root(
         rel_path="mail",
         children_loader=_load,
         export_collector=_export,
+        on_clear=cache.clear,
     )
 
 
@@ -1396,16 +1446,17 @@ def build_calendar_root(
     label: str = "calendar",
 ) -> VfsNode:
     """Build a VFS root for actionable or upcoming calendar events."""
-    cache: dict[str, list[dict[str, Any]]] = {}
+    cache = _ClosureCache()
 
     def _fetch() -> list[dict[str, Any]]:
-        if "events" not in cache:
-            cache["events"] = (
+        return cache.get_or_load(
+            "events",
+            lambda: (
                 get_upcoming_events(client, strip_course_images=True)
                 if upcoming
                 else get_action_events(client, limit=limit)
-            )
-        return cache["events"]
+            ),
+        )
 
     def _load() -> list[VfsNode]:
         events = _fetch()
@@ -1461,17 +1512,16 @@ def build_calendar_root(
                 )
             ]
         ),
+        on_clear=cache.clear,
     )
 
 
 def build_roster_root(client: MoodleClient, course_id: int, *, label: str = "roster") -> VfsNode:
     """Build a VFS root for a course's enrolled roster (teacher/TA)."""
-    cache: dict[str, list[dict[str, Any]]] = {}
+    cache = _ClosureCache()
 
     def _fetch() -> list[dict[str, Any]]:
-        if "roster" not in cache:
-            cache["roster"] = get_enrolled_roster(client, course_id)
-        return cache["roster"]
+        return cache.get_or_load("roster", lambda: get_enrolled_roster(client, course_id))
 
     def _load() -> list[VfsNode]:
         roster = _fetch()
@@ -1518,6 +1568,7 @@ def build_roster_root(client: MoodleClient, course_id: int, *, label: str = "ros
                 )
             ]
         ),
+        on_clear=cache.clear,
     )
 
 
@@ -1530,14 +1581,15 @@ def build_teaching_submissions_root(
     label: str = "submissions",
 ) -> VfsNode:
     """Build a VFS root for a teacher/TA assignment submission bundle."""
-    cache: dict[str, dict[str, Any]] = {}
+    cache = _ClosureCache()
 
     def _fetch() -> dict[str, Any]:
-        if "bundle" not in cache:
-            cache["bundle"] = get_assignment_teaching_bundle(
+        return cache.get_or_load(
+            "bundle",
+            lambda: get_assignment_teaching_bundle(
                 client, course_id, assign_id, fetch_statuses=fetch_statuses
-            )
-        return cache["bundle"]
+            ),
+        )
 
     def _participant_export(participant: dict[str, Any], dest_root: Path) -> ExportPlan:
         student_dir = dest_root / _safe_segment(folder_name(participant))
@@ -1661,21 +1713,23 @@ def build_teaching_submissions_root(
         rel_path="teaching",
         children_loader=_load,
         export_collector=_export,
+        on_clear=cache.clear,
     )
 
 
 def build_course_root(client: MoodleClient, course: ParsedCourse) -> VfsNode:
     """Build a VFS root for a single course with all archiveable domains."""
     archive_rel = build_archive_path(course)
-    state: dict[str, Any] = {}
+    state = _ClosureCache()
 
     def _roles() -> list[str]:
-        if "roles" not in state:
+        def _fetch_roles() -> list[str]:
             try:
-                state["roles"] = get_user_course_roles(client, course.id)
+                return get_user_course_roles(client, course.id)
             except E3Error:
-                state["roles"] = []
-        return state["roles"]
+                return []
+
+        return state.get_or_load("roles", _fetch_roles)
 
     def _course_meta() -> dict[str, Any]:
         return {
@@ -1731,8 +1785,8 @@ def build_course_root(client: MoodleClient, course: ParsedCourse) -> VfsNode:
             f"- Code: {course.code or '-'}",
             f"- Archive path: `{archive_rel}`",
         ]
-        if "roles" in state:
-            lines.append(f"- Roles: {', '.join(state['roles']) or '-'}")
+        if state.has("roles"):
+            lines.append(f"- Roles: {', '.join(state.get('roles') or []) or '-'}")
         return "\n".join(lines) + "\n"
 
     return VfsNode(
@@ -1744,6 +1798,7 @@ def build_course_root(client: MoodleClient, course: ParsedCourse) -> VfsNode:
         rel_path=archive_rel,
         children_loader=_load,
         preview_loader=_preview_course,
+        on_clear=state.clear,
     )
 
 

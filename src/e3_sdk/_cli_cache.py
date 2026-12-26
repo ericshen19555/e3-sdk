@@ -458,9 +458,11 @@ class CachingMoodleClient:
             self._disk.put_many(self._scope, items)
 
     def _schedule_revalidate(self, entries: Sequence[tuple[str, str, Mapping[str, Any] | None]]) -> None:
-        if not entries or self._closed:
+        if not entries:
             return
         with self._reval_cond:
+            if self._closed:
+                return
             added = False
             for key, wsfunction, params in entries:
                 if key not in self._reval_pending:
@@ -511,6 +513,9 @@ class CachingMoodleClient:
                 if changed:
                     changed_keys.append(key)
 
+            with self._reval_cond:
+                if self._closed:
+                    return
             self._store_many(to_store)
             cb = self.on_revalidate
             if cb is not None:
@@ -677,7 +682,10 @@ class CachingMoodleClient:
         with self._reval_cond:
             self._closed = True
             self._reval_pending.clear()
+            reval_thread = self._reval_thread
             self._reval_cond.notify_all()
+        if reval_thread is not None and reval_thread is not threading.current_thread():
+            reval_thread.join(timeout=2.0)
         if hasattr(self._inner, "close"):
             self._inner.close()
 
