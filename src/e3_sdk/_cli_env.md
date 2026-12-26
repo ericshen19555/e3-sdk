@@ -7,8 +7,8 @@ CLI-only env file loading, atomic `E3_TOKEN` persistence, and automatic relogin 
 - **Layer isolation**: Keeps all filesystem, credential, and request-cache wiring inside the CLI layer so `e3_sdk.core` and `e3_sdk.domains` remain stateless. `run_with_client` wraps `MoodleClient` in `CachingMoodleClient` (with `DiskCacheStore` when local env storage is enabled) unless `--no-cache` is passed.
 - **Precedence & missing-path semantics**: Resolution order is `CLI flags > os.environ > env file > default (nycu)`. A missing default path (`~/.config/e3-sdk/env`) is silently ignored, whereas a missing explicit `--env-file` / `E3_ENV_FILE` raises `E3Error`.
 - **No shell expansion**: `parse_env_text` parses `KEY=VALUE` literally without shell expansion. `E3_PASSWORD` is preserved verbatim (no quote or special-character stripping); other keys strip surrounding whitespace and one matching quote pair.
-- **Atomic private writes**: Updates write via same-directory `tempfile.mkstemp`, `chmod 0600`, and `os.replace`, creating new parent directories with mode `0700` while preserving comments, blank lines, and untouched key order.
-- **Permission warning**: Emits a Rich-aware `stderr` warning when `E3_PASSWORD` is present in a file with group/other access (`mode & 0o077 != 0`).
+- **Atomic private writes**: Updates reject `\n` and `\r` in keys and values with `E3Error` before touching disk, then write via same-directory `tempfile.mkstemp`, `chmod 0600`, and `os.replace` while preserving comments, blank lines, and untouched key order. On POSIX, `_ensure_private_parent` applies mode `0700` when creating a new parent directory or when writing to the managed config directory (`~/.config/e3-sdk`), without chmodding pre-existing custom parent directories.
+- **Permission warning**: On POSIX, emits a Rich-aware `stderr` warning when `E3_PASSWORD` and/or `E3_TOKEN` is present in a file with group/other access (`mode & 0o077 != 0`).
 
 ## Safety Invariants
 

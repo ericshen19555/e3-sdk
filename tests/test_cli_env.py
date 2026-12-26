@@ -135,10 +135,84 @@ def test_permissive_password_file_warns_to_stderr(isolated_env, capsys):
     err = capsys.readouterr().err
     assert "chmod 600" in err
     assert "E3_PASSWORD" in err
+    assert "E3_TOKEN" not in err
 
     os.chmod(env_file, 0o600)
     _cli_env.load_env_file(env_file)
     assert capsys.readouterr().err == ""
+
+
+def test_permissive_token_file_warns_to_stderr(isolated_env, capsys):
+    env_file = _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_SITE=nycu\nE3_TOKEN=live_tok\n",
+        mode=0o644,
+    )
+    _cli_env.load_env_file(env_file)
+    err = capsys.readouterr().err
+    assert "chmod 600" in err
+    assert "E3_TOKEN" in err
+    assert "E3_PASSWORD" not in err
+
+    _write_env(env_file, "E3_PASSWORD=secret\nE3_TOKEN=live_tok\n", mode=0o644)
+    _cli_env.load_env_file(env_file)
+    err = capsys.readouterr().err
+    assert "E3_PASSWORD" in err
+    assert "E3_TOKEN" in err
+
+    _write_env(env_file, "E3_SITE=nycu\n", mode=0o644)
+    _cli_env.load_env_file(env_file)
+    assert capsys.readouterr().err == ""
+
+    _write_env(env_file, "E3_TOKEN=live_tok\n", mode=0o600)
+    _cli_env.load_env_file(env_file)
+    assert capsys.readouterr().err == ""
+
+
+def test_update_env_file_tightens_managed_parent_only(isolated_env):
+    managed_dir = isolated_env / ".config" / "e3-sdk"
+    managed_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(managed_dir, 0o755)
+    assert stat.S_IMODE(managed_dir.stat().st_mode) == 0o755
+
+    _cli_env.update_env_file(managed_dir / "env", {"E3_TOKEN": "tok"})
+    assert stat.S_IMODE(managed_dir.stat().st_mode) == 0o700
+
+    custom_dir = isolated_env / "custom"
+    custom_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(custom_dir, 0o755)
+    custom_env = custom_dir / "custom.env"
+    _cli_env.update_env_file(custom_env, {"E3_TOKEN": "tok"})
+    assert stat.S_IMODE(custom_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE(custom_env.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("E3_TOKEN\nINJECTED", "tok"),
+        ("E3_TOKEN\rINJECTED", "tok"),
+        ("E3_TOKEN", "tok\nE3_URL=https://evil.example"),
+        ("E3_TOKEN", "tok\rE3_URL=https://evil.example"),
+        ("E3_PASSWORD", "pw\r\nE3_URL=https://evil.example"),
+    ],
+)
+def test_update_env_file_rejects_newlines_without_modifying_file(isolated_env, key, value):
+    env_file = _write_env(
+        isolated_env / ".config" / "e3-sdk" / "env",
+        "E3_SITE=nycu\nE3_TOKEN=orig\n",
+        mode=0o600,
+    )
+    with pytest.raises(E3Error, match="newlines") as exc_info:
+        _cli_env.update_env_file(env_file, {key: value})
+    if "evil.example" in value:
+        assert "evil.example" not in str(exc_info.value)
+    assert env_file.read_text(encoding="utf-8") == "E3_SITE=nycu\nE3_TOKEN=orig\n"
+
+    missing = isolated_env / "missing" / "env"
+    with pytest.raises(E3Error, match="newlines"):
+        _cli_env.update_env_file(missing, {key: value})
+    assert not missing.parent.exists()
 
 
 def test_update_env_file_preserves_comments_and_sets_0600(isolated_env):

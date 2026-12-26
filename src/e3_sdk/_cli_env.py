@@ -37,6 +37,7 @@ from e3_sdk.core.sites import SitePreset, find_site_by_url, get_site_preset
 
 _T = TypeVar("_T")
 _RAW_VALUE_KEYS: frozenset[str] = frozenset({"E3_PASSWORD"})
+_SECRET_KEYS: tuple[str, ...] = ("E3_PASSWORD", "E3_TOKEN")
 _RETRYABLE_ERRORCODES: frozenset[str] = frozenset({"notloggedin"})
 
 
@@ -110,22 +111,26 @@ def parse_env_text(text: str) -> dict[str, str]:
 
 
 def _check_password_permissions(path: Path, values: Mapping[str, str]) -> None:
-    if not values.get("E3_PASSWORD"):
+    if os.name != "posix":
+        return
+    present = [key for key in _SECRET_KEYS if values.get(key)]
+    if not present:
         return
     try:
         mode = stat.S_IMODE(path.stat().st_mode)
     except OSError:
         return
     if mode & 0o077:
+        keys = " and ".join(present)
         render_message(
-            f"{path} contains E3_PASSWORD with overly permissive mode "
+            f"{path} contains {keys} with overly permissive mode "
             f"({mode:04o}); run 'chmod 600 {path}'",
             level="warning",
         )
 
 
 def load_env_file(path: Path) -> dict[str, str]:
-    """Read and parse an env file, warning if ``E3_PASSWORD`` is group/world accessible."""
+    """Read and parse an env file, warning if secrets (``E3_PASSWORD`` / ``E3_TOKEN``) are group/world accessible."""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -259,22 +264,36 @@ def resolve_config(
     )
 
 
-def _ensure_private_parent(parent: Path) -> None:
-    if parent.exists():
-        return
-    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+def _is_managed_env_dir(parent: Path) -> bool:
     try:
-        os.chmod(parent, 0o700)
+        return parent.resolve() == default_env_path().parent.resolve()
     except OSError:
-        pass
+        return False
+
+
+def _ensure_private_parent(parent: Path) -> None:
+    created = not parent.exists()
+    if created:
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "posix" and (created or _is_managed_env_dir(parent)):
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
 
 
 def update_env_file(path: Path, updates: Mapping[str, str]) -> None:
     """Atomically update ``KEY=VALUE`` entries in ``path`` with mode ``0600``.
 
+    Rejects keys or values containing ``\\n`` or ``\\r`` before touching disk.
     Preserves comments, blank lines, and ordering of untouched keys.
     Never modifies ``path`` on failure.
     """
+    for key, value in updates.items():
+        if "\n" in key or "\r" in key:
+            raise E3Error(f"Invalid env key {key!r}: must not contain newlines.")
+        if "\n" in value or "\r" in value:
+            raise E3Error(f"Invalid value for env key {key!r}: must not contain newlines.")
     _ensure_private_parent(path.parent)
     existing_lines: list[str] = []
     if path.exists():
