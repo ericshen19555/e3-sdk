@@ -304,10 +304,11 @@ def update_env_file(path: Path, updates: Mapping[str, str]) -> None:
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            try:
-                os.fchmod(fh.fileno(), 0o600)
-            except OSError:
-                pass
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(fh.fileno(), 0o600)
+                except OSError:
+                    pass
             fh.write(content)
             fh.flush()
         try:
@@ -383,10 +384,11 @@ def clear_saved_credentials(path: Path) -> None:
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            try:
-                os.fchmod(fh.fileno(), 0o600)
-            except OSError:
-                pass
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(fh.fileno(), 0o600)
+                except OSError:
+                    pass
             fh.write(content)
             fh.flush()
         try:

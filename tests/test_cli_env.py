@@ -466,3 +466,16 @@ def test_sso_default_persists_url_and_token(isolated_env, monkeypatch, capsys):
     assert "E3_TOKEN=sso_tok" in content
     assert "E3_PASSWORD" not in content
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_env_writes_succeed_without_os_fchmod(isolated_env, monkeypatch):
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    env_file = isolated_env / ".config" / "e3-sdk" / "env"
+    _cli_env.update_env_file(env_file, {"E3_SITE": "nycu", "E3_TOKEN": "tok", "E3_PASSWORD": "pw"})
+    assert env_file.read_text(encoding="utf-8").splitlines() == [
+        "E3_SITE=nycu",
+        "E3_TOKEN=tok",
+        "E3_PASSWORD=pw",
+    ]
+    _cli_env.clear_saved_credentials(env_file)
+    assert env_file.read_text(encoding="utf-8").splitlines() == ["E3_SITE=nycu"]
