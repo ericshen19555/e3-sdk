@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import select
 import shutil
 import signal
@@ -25,8 +26,9 @@ import sys
 import termios
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -44,12 +46,10 @@ from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import E3Error
 
 if HAS_RICH:
-    from rich.cells import cell_len, set_cell_size
+    from rich.color import ColorSystem
     from rich.console import Console, Group
-    from rich.layout import Layout
     from rich.live import Live
     from rich.markdown import Heading, Markdown
-    from rich.panel import Panel
     from rich.progress import (
         BarColumn,
         DownloadColumn,
@@ -62,8 +62,7 @@ if HAS_RICH:
         TransferSpeedColumn,
     )
     from rich.segment import Segment
-    from rich.table import Table
-    from rich.text import Text
+    from rich.style import Style
 
     class _CompactHeading(Heading):
         """Left-aligned compact Markdown heading that avoids oversized H1 boxes."""
@@ -89,23 +88,19 @@ if HAS_RICH:
 
         elements = {**Markdown.elements, "heading_open": _CompactHeading}
 
-    class _SegmentLines:
-        """Rich renderable yielding pre-rendered, width-clamped segment lines."""
-
-        def __init__(self, lines: Sequence[list[Segment]]) -> None:
-            self._lines = lines
-
-        def __rich_console__(self, console: Console, options: Any) -> Any:
-            nl = Segment.line()
-            for idx, line in enumerate(self._lines):
-                if idx:
-                    yield nl
-                yield from line
-
 _TAIPEI_TZ = timezone(timedelta(hours=8))
 _DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads"
 _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _PREVIEW_CACHE_MAX = 32
+_RIGHT_MARGIN = 2
+
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_BIDI_CHARS: frozenset[str] = frozenset(
+    "\u061c\u200e\u200f"
+    "\u202a\u202b\u202c\u202d\u202e"
+    "\u2066\u2067\u2068\u2069"
+)
 
 
 class _AsyncVfsLoader:
@@ -850,6 +845,120 @@ def _should_render_markdown(node: VfsNode, text: str) -> bool:
     return True
 
 
+def _sanitize_terminal_text(text: str, *, multiline: bool = True) -> str:
+    """Strip terminal control/escape/bidi sequences without altering emojis or normal text."""
+    if not text:
+        return ""
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\x1b", "")
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "")
+    if not multiline:
+        cleaned = cleaned.replace("\n", " ").replace("\t", " ")
+    out: list[str] = []
+    for ch in cleaned:
+        if ch in _BIDI_CHARS:
+            continue
+        cp = ord(ch)
+        if cp < 0x20:
+            if multiline and ch in ("\n", "\t"):
+                out.append(ch)
+            continue
+        if 0x7F <= cp <= 0x9F:
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _is_regional_indicator(cp: int) -> bool:
+    return 0x1F1E6 <= cp <= 0x1F1FF
+
+
+def _is_skin_tone_modifier(cp: int) -> bool:
+    return 0x1F3FB <= cp <= 0x1F3FF
+
+
+def _is_variation_selector(cp: int) -> bool:
+    return (0xFE00 <= cp <= 0xFE0F) or (0xE0100 <= cp <= 0xE01EF)
+
+
+def _is_tag_char(cp: int) -> bool:
+    return 0xE0020 <= cp <= 0xE007F
+
+
+def _is_cluster_extender(ch: str) -> bool:
+    cp = ord(ch)
+    if _is_variation_selector(cp) or _is_skin_tone_modifier(cp) or cp == 0x20E3 or _is_tag_char(cp):
+        return True
+    return unicodedata.category(ch) in ("Mn", "Me", "Mc")
+
+
+def _iter_graphemes(text: str) -> Iterator[str]:
+    """Yield approximate extended grapheme clusters using only Python stdlib."""
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        cp = ord(ch)
+        cluster = [ch]
+        i += 1
+        # Pair Regional Indicator symbols two-by-two (e.g., 🇹🇼).
+        if _is_regional_indicator(cp) and i < n and _is_regional_indicator(ord(text[i])):
+            cluster.append(text[i])
+            i += 1
+        while i < n:
+            nxt = text[i]
+            if nxt == "\u200d":
+                # ZWJ sequence (e.g., 👨‍👩‍👧‍👦): bind ZWJ + following codepoint if present.
+                cluster.append(nxt)
+                i += 1
+                if i < n:
+                    cluster.append(text[i])
+                    i += 1
+                continue
+            if _is_cluster_extender(nxt):
+                cluster.append(nxt)
+                i += 1
+                continue
+            break
+        yield "".join(cluster)
+
+
+def _grapheme_width(cluster: str) -> int:
+    """Return a conservative terminal cell width for one grapheme *cluster*."""
+    if not cluster:
+        return 0
+    if len(cluster) == 1:
+        cp = ord(cluster)
+        if cp < 0x20 or 0x7F <= cp <= 0x9F:
+            return 0
+        if unicodedata.category(cluster) in ("Mn", "Me", "Cf"):
+            return 0
+        return 2 if unicodedata.east_asian_width(cluster) in ("W", "F") else 1
+    if (
+        "\ufe0f" in cluster
+        or "\u200d" in cluster
+        or "\u20e3" in cluster
+        or _is_regional_indicator(ord(cluster[0]))
+        or any(_is_skin_tone_modifier(ord(ch)) for ch in cluster)
+    ):
+        return 2
+    return _grapheme_width(cluster[0])
+
+
+def _display_width(text: str) -> int:
+    """Return total approximate terminal cell width of *text*."""
+    return sum(_grapheme_width(g) for g in _iter_graphemes(text))
+
+
+def _content_budget(pane_width: int, *, margin: int = _RIGHT_MARGIN) -> int:
+    """Return usable content width inside a pane after borders, padding, and right margin."""
+    inner = max(0, pane_width - 4)
+    if inner - margin >= 8:
+        return inner - margin
+    return max(4, min(8, inner)) if inner >= 4 else max(1, inner)
+
+
 def _render_markdown_lines(
     text: str,
     width: int,
@@ -857,12 +966,13 @@ def _render_markdown_lines(
     cache: OrderedDict[tuple[str, int, str | None, bool], list[list[Segment]]] | None = None,
 ) -> list[list[Segment]]:
     """Off-screen render Markdown *text* into width-clamped Rich segment lines with LRU caching."""
+    clean = _sanitize_terminal_text(text, multiline=True)
     max_w = max(8, width)
-    key = (text, max_w, console.color_system, console.no_color)
+    key = (clean, max_w, console.color_system, console.no_color)
     if cache is not None and key in cache:
         cache.move_to_end(key)
         return cache[key]
-    md = _PreviewMarkdown(text, hyperlinks=True)
+    md = _PreviewMarkdown(clean, hyperlinks=True)
     raw_lines = console.render_lines(md, options=console.options.update_width(max_w), pad=False)
     clamped = [Segment.adjust_line_length(line, max_w, pad=False) for line in raw_lines]
     if not clamped:
@@ -875,45 +985,76 @@ def _render_markdown_lines(
 
 
 def _wrap_visual_lines(text: str, width: int) -> list[str]:
-    """Wrap *text* into lines guaranteed to fit within *width* terminal cells."""
+    """Wrap *text* into lines fitting within *width* cells without splitting grapheme clusters."""
+    clean = _sanitize_terminal_text(text, multiline=True)
     max_w = max(8, width)
     out: list[str] = []
-    for raw_line in text.splitlines() or [""]:
+    for raw_line in clean.splitlines() or [""]:
         if not raw_line:
             out.append("")
             continue
         expanded = raw_line.expandtabs(4)
-        cur = ""
+        clusters = list(_iter_graphemes(expanded))
+        cur: list[str] = []
         cur_w = 0
-        for ch in expanded:
-            ch_w = cell_len(ch)
-            if ch_w <= 0:
-                cur += ch
-                continue
-            if cur_w + ch_w > max_w:
-                out.append(cur)
-                cur = ch
-                cur_w = ch_w
+        last_space_idx = -1
+        for g in clusters:
+            g_w = _grapheme_width(g)
+            if cur_w + g_w > max_w and cur:
+                if last_space_idx >= 0 and not g.isspace():
+                    prefix = "".join(cur[:last_space_idx]).rstrip()
+                    remainder = cur[last_space_idx + 1 :]
+                    rem_w = sum(_grapheme_width(item) for item in remainder)
+                    if prefix and rem_w + g_w <= max_w:
+                        out.append(prefix)
+                        cur = remainder + [g]
+                        cur_w = rem_w + g_w
+                        last_space_idx = -1
+                        for idx_c, item in enumerate(cur):
+                            if item.isspace():
+                                last_space_idx = idx_c
+                        continue
+                out.append("".join(cur))
+                if g.isspace():
+                    cur = []
+                    cur_w = 0
+                    last_space_idx = -1
+                else:
+                    cur = [g]
+                    cur_w = g_w
+                    last_space_idx = -1
             else:
-                cur += ch
-                cur_w += ch_w
-        out.append(cur)
+                if g.isspace() and cur:
+                    last_space_idx = len(cur)
+                cur.append(g)
+                cur_w += g_w
+        out.append("".join(cur))
     return out
 
 
 def _truncate_cells(text: str, width: int) -> str:
-    """Truncate *text* to fit strictly within *width* terminal cells."""
+    """Truncate *text* to fit within *width* cells without splitting grapheme clusters."""
+    clean = _sanitize_terminal_text(text, multiline=False)
     if width <= 0:
         return ""
-    if cell_len(text) <= width:
-        return text
+    if _display_width(clean) <= width:
+        return clean
     if width == 1:
         return "…"
-    return set_cell_size(text, width - 1) + "…"
+    budget = width - 1
+    parts: list[str] = []
+    used = 0
+    for g in _iter_graphemes(clean):
+        g_w = _grapheme_width(g)
+        if used + g_w > budget:
+            break
+        parts.append(g)
+        used += g_w
+    return "".join(parts) + "…"
 
 
 def _format_list_row(node: VfsNode, *, is_sel: bool, inner_width: int) -> tuple[str, str, str]:
-    """Format one left-pane row so mark + name + info fit strictly in *inner_width*."""
+    """Format one left-pane row with grapheme-safe truncation and right-margin breathing room."""
     chk = "[x]" if is_sel else (" · " if not node.downloadable else "[ ]")
     icon = _node_icon(node)
     info_parts = []
@@ -925,29 +1066,128 @@ def _format_list_row(node: VfsNode, *, is_sel: bool, inner_width: int) -> tuple[
     dt = _fmt_short_date(node.timestamp)
     if dt:
         info_parts.append(dt)
-    info = " ".join(info_parts)
+    info = _sanitize_terminal_text(" ".join(info_parts), multiline=False)
 
-    # Reserve: mark (3) + gap (1) + optional gap before info (1) + info
+    # Reserve: mark (3) + gap (1) + optional gap/margin before info + info
     mark_w = 3
     avail = max(4, inner_width - mark_w - 1)
-    max_info_w = max(0, min(cell_len(info), avail // 2))
+    margin_gap = _RIGHT_MARGIN if avail - _RIGHT_MARGIN >= 8 else 0
+    max_info_w = max(0, min(_display_width(info), avail // 2))
     info_str = _truncate_cells(info, max_info_w) if max_info_w >= 3 else ""
-    info_w = cell_len(info_str)
-    name_w = max(2, avail - (info_w + 1 if info_w else 0))
-    name_str = _truncate_cells(f"{icon} {node.label}", name_w)
+    info_w = _display_width(info_str)
+    if info_w:
+        name_w = max(2, avail - info_w - 1 - margin_gap)
+    else:
+        name_w = max(2, avail - margin_gap)
+    label = _sanitize_terminal_text(node.label, multiline=False)
+    name_str = _truncate_cells(f"{icon} {label}", name_w)
     return chk, name_str, info_str
 
 
-def _render_rich(state: BrowserState, console: Console) -> Layout:
-    size = shutil.get_terminal_size((console.size.width, console.size.height))
-    term_w = max(24, size.columns)
-    term_h = max(12, size.lines)
+_COLOR_SYSTEM_MAP: dict[str, ColorSystem] | None = None
+if HAS_RICH:
+    _COLOR_SYSTEM_MAP = {
+        "standard": ColorSystem.STANDARD,
+        "256": ColorSystem.EIGHT_BIT,
+        "truecolor": ColorSystem.TRUECOLOR,
+        "windows": ColorSystem.WINDOWS,
+    }
+
+
+def _console_color_system(console: Console) -> ColorSystem | None:
+    if console.no_color or not console.color_system or _COLOR_SYSTEM_MAP is None:
+        return None
+    return _COLOR_SYSTEM_MAP.get(console.color_system)
+
+
+def _style_str(text: str, style_spec: str, console: Console) -> str:
+    if not text or not style_spec:
+        return text
+    color_sys = _console_color_system(console)
+    if color_sys is None:
+        return text
+    return Style.parse(style_spec).render(text, color_system=color_sys)
+
+
+def _render_segment_line(segments: Sequence[Segment], console: Console) -> str:
+    """Convert one Rich Segment line to ANSI, stripping control chars and keeping links/SGR."""
+    color_sys = _console_color_system(console)
+    out: list[str] = []
+    emitted_style = False
+    for seg in segments:
+        if seg.control is not None:
+            continue
+        clean = _sanitize_terminal_text(seg.text, multiline=False)
+        if not clean:
+            continue
+        if seg.style is not None and color_sys is not None:
+            out.append(seg.style.render(clean, color_system=color_sys))
+            emitted_style = True
+        else:
+            out.append(clean)
+    if emitted_style:
+        out.append("\x1b[0m")
+    return "".join(out)
+
+
+def _box_top_row(
+    row: int,
+    x: int,
+    w: int,
+    border_style: str,
+    title: str | None,
+    console: Console,
+) -> str:
+    parts = [
+        f"\x1b[{row};{x}H"
+        + _style_str("╭" + ("─" * max(0, w - 2)) + "╮", border_style, console)
+    ]
+    if title and w >= 8:
+        inner = w - 6
+        title_w = inner - _RIGHT_MARGIN if inner - _RIGHT_MARGIN >= 4 else max(1, inner)
+        clean_title = _truncate_cells(title, title_w)
+        if clean_title:
+            parts.append(f"\x1b[{row};{x + 2}H {clean_title} ")
+            parts.append(
+                f"\x1b[{row};{x + w - 2}H\x1b[0m\x1b[K"
+                + _style_str("─╮", border_style, console)
+            )
+    return "".join(parts) + "\x1b[0m"
+
+
+def _box_bottom_row(
+    row: int,
+    x: int,
+    w: int,
+    border_style: str,
+    console: Console,
+) -> str:
+    return (
+        f"\x1b[{row};{x}H"
+        + _style_str("╰" + ("─" * max(0, w - 2)) + "╯", border_style, console)
+        + "\x1b[0m"
+    )
+
+
+def _build_frame_rows(
+    state: BrowserState,
+    console: Console,
+    *,
+    size: tuple[int, int] | None = None,
+) -> tuple[list[str], tuple[int, int]]:
+    """Build self-contained absolute-positioned ANSI row strings for the current frame."""
+    if size is None:
+        term_sz = shutil.get_terminal_size((console.size.width, console.size.height))
+        cols, lines = term_sz.columns, term_sz.lines
+    else:
+        cols, lines = size
+    term_w = max(24, cols)
+    term_h = max(12, lines)
     header_h = 3
     footer_h = 3
     body_h = max(6, term_h - header_h - footer_h)
     inner_h = max(4, body_h - 2)  # top + bottom panel border
 
-    # Split body width explicitly so neither pane can overflow.
     if state.wide_preview or state.show_help or term_w < 56:
         left_w = 0
         right_w = term_w
@@ -955,70 +1195,99 @@ def _render_rich(state: BrowserState, console: Console) -> Layout:
         left_w = max(24, int(term_w * 0.45))
         right_w = term_w - left_w
 
-    layout = Layout()
-    layout.split_column(
-        Layout(name="header", size=header_h),
-        Layout(name="body", size=body_h),
-        Layout(name="footer", size=footer_h),
-    )
+    rows: list[str] = []
 
+    # Header (rows 1..3)
     sel_count = len(state.selected)
     header_prefix = "e3:// "
     header_suffix_parts = []
     if state.frame.filter_query or state.filtering:
-        header_suffix_parts.append(f"[/{state.frame.filter_query}{'_' if state.filtering else ''}]")
+        clean_filter = _sanitize_terminal_text(state.frame.filter_query, multiline=False)
+        header_suffix_parts.append(f"[/{clean_filter}{'_' if state.filtering else ''}]")
     if sel_count:
         header_suffix_parts.append(f"[{sel_count} selected]")
-    header_suffix = ("  " + "  ".join(header_suffix_parts)) if header_suffix_parts else ""
-    header_inner_w = max(10, term_w - 4)  # borders + padding(0, 1)
-    crumbs_budget = max(4, header_inner_w - cell_len(header_prefix) - cell_len(header_suffix))
-    header_text = Text(no_wrap=True, overflow="ellipsis")
-    header_text.append(header_prefix, style="bold cyan")
-    header_text.append(_truncate_cells(state.breadcrumbs, crumbs_budget), style="bold white")
-    if header_suffix:
-        header_text.append(header_suffix, style="bold green" if sel_count else "bold yellow")
-    layout["header"].update(Panel(header_text, border_style="cyan", padding=(0, 1), height=header_h))
+    header_suffix = "  ".join(header_suffix_parts)
+    header_inner_w = _content_budget(term_w)
+    suffix_reserve = (_display_width(header_suffix) + 2) if header_suffix else 0
+    crumbs_budget = max(4, header_inner_w - _display_width(header_prefix) - suffix_reserve)
+    crumbs_str = _truncate_cells(state.breadcrumbs, crumbs_budget)
 
+    rows.append("\x1b[1;1H\x1b[0m\x1b[2K" + _box_top_row(1, 1, term_w, "cyan", None, console))
+    header_row = [
+        "\x1b[2;1H\x1b[0m\x1b[2K",
+        f"\x1b[2;1H{_style_str('│', 'cyan', console)}",
+        f"\x1b[2;3H{_style_str(header_prefix, 'bold cyan', console)}",
+        _style_str(crumbs_str, "bold white", console),
+    ]
+    if header_suffix:
+        suffix_col = max(3, term_w - 1 - _display_width(header_suffix))
+        suffix_style = "bold green" if sel_count else "bold yellow"
+        header_row.append(
+            f"\x1b[2;{suffix_col}H\x1b[0m\x1b[K{_style_str(header_suffix, suffix_style, console)}"
+        )
+    header_row.append(f"\x1b[2;{term_w}H\x1b[0m\x1b[K{_style_str('│', 'cyan', console)}\x1b[0m")
+    rows.append("".join(header_row))
+    rows.append("\x1b[3;1H\x1b[0m\x1b[2K" + _box_bottom_row(3, 1, term_w, "cyan", console))
+
+    body_top_row = header_h + 1
+    body_bot_row = body_top_row + body_h - 1
+
+    # Body
     if state.show_help:
-        help_lines = _wrap_visual_lines(_help_text(), max(10, term_w - 6))[:inner_h]
-        layout["body"].update(
-            Panel(
-                Text("\n".join(help_lines), no_wrap=True),
-                title=_truncate_cells("Keybindings (press any key to close)", max(10, term_w - 6)),
-                border_style="magenta",
-                padding=(0, 1),
-                height=body_h,
+        help_lines = _wrap_visual_lines(_help_text(), _content_budget(term_w))[:inner_h]
+        rows.append(
+            f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
+            + _box_top_row(
+                body_top_row,
+                1,
+                term_w,
+                "magenta",
+                "Keybindings (press any key to close)",
+                console,
             )
         )
+        for offset in range(inner_h):
+            r = body_top_row + 1 + offset
+            text_line = help_lines[offset] if offset < len(help_lines) else ""
+            rows.append(
+                f"\x1b[{r};1H\x1b[0m\x1b[2K"
+                f"\x1b[{r};1H{_style_str('│', 'magenta', console)}"
+                f"\x1b[{r};3H{text_line}"
+                f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', 'magenta', console)}\x1b[0m"
+            )
+        rows.append(
+            f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
+            + _box_bottom_row(body_bot_row, 1, term_w, "magenta", console)
+        )
     else:
-        right_inner_w = max(8, right_w - 4)  # panel borders + padding(0, 1)
+        preview_content_w = _content_budget(right_w)
         target = state.highlighted or state.current_node
         preview_text = state.current_preview_text()
         use_markdown = (not state.raw_preview) and _should_render_markdown(target, preview_text)
-        preview_body: Any | None = None
+        rendered_preview: list[str] | None = None
         total_lines = 0
         max_scroll = 0
         if use_markdown:
             try:
                 md_lines = _render_markdown_lines(
-                    preview_text, right_inner_w, console, state._preview_render_cache
+                    preview_text, preview_content_w, console, state._preview_render_cache
                 )
                 total_lines = len(md_lines)
                 max_scroll = max(0, total_lines - inner_h)
                 if state.preview_scroll > max_scroll:
                     state.preview_scroll = max_scroll
                 visible_md = md_lines[state.preview_scroll : state.preview_scroll + inner_h]
-                preview_body = _SegmentLines(visible_md)
+                rendered_preview = [_render_segment_line(seg_line, console) for seg_line in visible_md]
             except Exception:
-                preview_body = None
-        if preview_body is None:
-            preview_lines = _wrap_visual_lines(preview_text, right_inner_w)
+                rendered_preview = None
+        if rendered_preview is None:
+            preview_lines = _wrap_visual_lines(preview_text, preview_content_w)
             total_lines = len(preview_lines)
             max_scroll = max(0, total_lines - inner_h)
             if state.preview_scroll > max_scroll:
                 state.preview_scroll = max_scroll
-            visible_preview = preview_lines[state.preview_scroll : state.preview_scroll + inner_h]
-            preview_body = Text("\n".join(visible_preview), no_wrap=True)
+            rendered_preview = preview_lines[state.preview_scroll : state.preview_scroll + inner_h]
+
         loading_preview = state.is_loading_preview(target)
         raw_preview_title = f"Preview: {target.label}"
         if state.raw_preview:
@@ -1027,17 +1296,25 @@ def _render_rich(state: BrowserState, console: Console) -> Layout:
             raw_preview_title += " (loading...)"
         elif max_scroll > 0:
             raw_preview_title += f" ({state.preview_scroll + 1}/{total_lines})"
-        preview_title = _truncate_cells(raw_preview_title, max(8, right_w - 6))
-        preview_panel = Panel(
-            preview_body,
-            title=preview_title,
-            border_style="blue",
-            padding=(0, 1),
-            height=body_h,
-        )
 
         if left_w == 0:
-            layout["body"].update(preview_panel)
+            rows.append(
+                f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
+                + _box_top_row(body_top_row, 1, term_w, "blue", raw_preview_title, console)
+            )
+            for offset in range(inner_h):
+                r = body_top_row + 1 + offset
+                p_line = rendered_preview[offset] if offset < len(rendered_preview) else ""
+                rows.append(
+                    f"\x1b[{r};1H\x1b[0m\x1b[2K"
+                    f"\x1b[{r};1H{_style_str('│', 'blue', console)}"
+                    f"\x1b[{r};3H{p_line}"
+                    f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', 'blue', console)}\x1b[0m"
+                )
+            rows.append(
+                f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
+                + _box_bottom_row(body_bot_row, 1, term_w, "blue", console)
+            )
         else:
             left_inner_w = max(12, left_w - 4)  # borders + left/right padding
             entries = state.current_entries()
@@ -1048,81 +1325,174 @@ def _render_rich(state: BrowserState, console: Console) -> Layout:
                 state.frame.scroll = state.frame.cursor - inner_h + 1
             window = entries[state.frame.scroll : state.frame.scroll + inner_h]
 
-            list_lines: list[Text] = []
             loading_entries = state.is_loading_entries()
+            list_title_raw = (
+                f"{state.current_node.label} (loading...)"
+                if loading_entries
+                else f"{state.current_node.label} ({len(entries)})"
+            )
+            right_x = left_w + 1
+            rows.append(
+                f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
+                + _box_top_row(body_top_row, 1, left_w, "cyan", list_title_raw, console)
+                + _box_top_row(body_top_row, right_x, right_w, "blue", raw_preview_title, console)
+            )
+
+            left_msg_w = _content_budget(left_w)
+            left_special: tuple[str, str] | None = None
             if state.current_error:
-                msg = _truncate_cells(f"Error: {state.current_error}", left_inner_w)
-                list_lines.append(Text(msg, style="bold red", no_wrap=True))
-            elif loading_entries:
-                msg = _truncate_cells(
-                    f"{state.spinner_char()} Loading {state.current_node.label}...",
-                    left_inner_w,
+                left_special = (
+                    _truncate_cells(f"Error: {state.current_error}", left_msg_w),
+                    "bold red",
                 )
-                list_lines.append(Text(msg, style="bold cyan", no_wrap=True))
+            elif loading_entries:
+                left_special = (
+                    _truncate_cells(
+                        f"{state.spinner_char()} Loading {state.current_node.label}...",
+                        left_msg_w,
+                    ),
+                    "bold cyan",
+                )
             elif not entries:
-                empty_msg = "(no matches)" if state.frame.filter_query else "(empty)"
-                list_lines.append(Text(empty_msg, style="dim", no_wrap=True))
-            else:
-                for offset, node in enumerate(window):
+                left_special = (
+                    "(no matches)" if state.frame.filter_query else "(empty)",
+                    "dim",
+                )
+
+            for offset in range(inner_h):
+                r = body_top_row + 1 + offset
+                parts = [
+                    f"\x1b[{r};1H\x1b[0m\x1b[2K",
+                    f"\x1b[{r};1H{_style_str('│', 'cyan', console)}",
+                ]
+                if left_special is not None:
+                    if offset == 0:
+                        msg, msg_style = left_special
+                        parts.append(f"\x1b[{r};3H{_style_str(msg, msg_style, console)}")
+                elif offset < len(window):
+                    node = window[offset]
                     idx = state.frame.scroll + offset
                     is_cur = idx == state.frame.cursor
                     is_sel = node.id in state.selected
                     chk, name_str, info_str = _format_list_row(
                         node, is_sel=is_sel, inner_width=left_inner_w
                     )
-                    gap_count = max(
-                        1, left_inner_w - cell_len(chk) - 1 - cell_len(name_str) - cell_len(info_str)
-                    ) if info_str else 0
-                    row_style = (
-                        "reverse bold cyan"
-                        if is_cur
-                        else ("green" if is_sel else ("dim" if not node.downloadable else ""))
-                    )
-                    line = Text(no_wrap=True)
-                    line.append(
-                        chk,
-                        style=(
-                            "reverse bold cyan"
-                            if is_cur
-                            else ("bold green" if is_sel else ("dim" if not node.downloadable else ""))
-                        ),
-                    )
-                    line.append(" ", style=row_style if is_cur else "")
-                    line.append(name_str, style=row_style)
-                    if info_str:
-                        line.append(" " * gap_count, style=row_style if is_cur else "")
-                        line.append(info_str, style=row_style if is_cur else "dim")
-                    list_lines.append(line)
+                    if is_cur:
+                        cur_style = "reverse bold cyan"
+                        fill_w = max(0, left_w - 4)
+                        parts.append(f"\x1b[{r};3H{_style_str(' ' * fill_w, cur_style, console)}")
+                        parts.append(
+                            f"\x1b[{r};3H{_style_str(f'{chk} {name_str}', cur_style, console)}"
+                        )
+                        if info_str:
+                            info_col = max(3, left_w - 1 - _display_width(info_str))
+                            if info_col > 3:
+                                parts.append(
+                                    f"\x1b[{r};{info_col - 1}H{_style_str(' ' + info_str, cur_style, console)}"
+                                )
+                            else:
+                                parts.append(
+                                    f"\x1b[{r};{info_col}H{_style_str(info_str, cur_style, console)}"
+                                )
+                    else:
+                        chk_style = (
+                            "bold green"
+                            if is_sel
+                            else ("dim" if not node.downloadable else "")
+                        )
+                        name_style = (
+                            "green"
+                            if is_sel
+                            else ("dim" if not node.downloadable else "")
+                        )
+                        parts.append(
+                            f"\x1b[{r};3H{_style_str(chk, chk_style, console)}"
+                            " "
+                            f"{_style_str(name_str, name_style, console)}"
+                        )
+                        if info_str:
+                            info_col = max(3, left_w - 1 - _display_width(info_str))
+                            if info_col > 3:
+                                parts.append(
+                                    f"\x1b[{r};{info_col - 1}H\x1b[0m\x1b[K "
+                                    + _style_str(info_str, "dim", console)
+                                )
+                            else:
+                                parts.append(
+                                    f"\x1b[{r};{info_col}H\x1b[0m\x1b[K"
+                                    + _style_str(info_str, "dim", console)
+                                )
 
-            list_body = Text("\n").join(list_lines) if list_lines else Text("")
-            list_title_raw = (
-                f"{state.current_node.label} (loading...)"
-                if loading_entries
-                else f"{state.current_node.label} ({len(entries)})"
-            )
-            list_title = _truncate_cells(list_title_raw, max(8, left_w - 6))
-            layout["body"].split_row(
-                Layout(
-                    Panel(
-                        list_body,
-                        title=list_title,
-                        border_style="cyan",
-                        padding=(0, 1),
-                        height=body_h,
-                    ),
-                    size=left_w,
-                ),
-                Layout(preview_panel, size=right_w),
+                # Isolation barrier: wipe left spillover before painting left right-border.
+                parts.append(f"\x1b[{r};{left_w}H\x1b[0m\x1b[K{_style_str('│', 'cyan', console)}")
+                parts.append(f"\x1b[{r};{right_x}H{_style_str('│', 'blue', console)}")
+                p_line = rendered_preview[offset] if offset < len(rendered_preview) else ""
+                parts.append(f"\x1b[{r};{right_x + 2}H{p_line}")
+                parts.append(
+                    f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', 'blue', console)}\x1b[0m"
+                )
+                rows.append("".join(parts))
+
+            rows.append(
+                f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
+                + _box_bottom_row(body_bot_row, 1, left_w, "cyan", console)
+                + _box_bottom_row(body_bot_row, right_x, right_w, "blue", console)
             )
 
-    footer_inner_w = max(10, term_w - 4)
+    # Footer (rows term_h - 2 .. term_h)
+    footer_top = term_h - 2
+    footer_mid = term_h - 1
+    footer_bot = term_h
+    footer_inner_w = _content_budget(term_w)
     if state.status:
-        footer_text = Text(_truncate_cells(state.status, footer_inner_w), style="bold yellow", no_wrap=True)
+        footer_text = _style_str(
+            _truncate_cells(state.status, footer_inner_w), "bold yellow", console
+        )
     else:
-        hints = "↑/↓ move · →/Enter open · ←/h back · Space sel · a all · d dl · D batch · / filter · ? help · q quit"
-        footer_text = Text(_truncate_cells(hints, footer_inner_w), style="dim", no_wrap=True)
-    layout["footer"].update(Panel(footer_text, border_style="dim", padding=(0, 1), height=footer_h))
-    return layout
+        hints = "↑/↓ move · →/Enter open · ←/h back · Space sel · a all · d dl · D batch · / filter · m raw · ? help · q quit"
+        footer_text = _style_str(_truncate_cells(hints, footer_inner_w), "dim", console)
+    rows.append(
+        f"\x1b[{footer_top};1H\x1b[0m\x1b[2K"
+        + _box_top_row(footer_top, 1, term_w, "dim", None, console)
+    )
+    rows.append(
+        f"\x1b[{footer_mid};1H\x1b[0m\x1b[2K"
+        f"\x1b[{footer_mid};1H{_style_str('│', 'dim', console)}"
+        f"\x1b[{footer_mid};3H{footer_text}"
+        f"\x1b[{footer_mid};{term_w}H\x1b[0m\x1b[K{_style_str('│', 'dim', console)}\x1b[0m"
+    )
+    rows.append(
+        f"\x1b[{footer_bot};1H\x1b[0m\x1b[2K"
+        + _box_bottom_row(footer_bot, 1, term_w, "dim", console)
+    )
+    return rows, (term_w, term_h)
+
+
+def _render_frame(
+    state: BrowserState,
+    console: Console,
+    *,
+    size: tuple[int, int] | None = None,
+    clear_screen: bool = False,
+) -> str:
+    """Render one complete synchronized ANSI frame with DECAWM disabled during drawing."""
+    rows, _ = _build_frame_rows(state, console, size=size)
+    prefix = "\x1b[?2026h\x1b[?7l\x1b[?25l" + ("\x1b[2J" if clear_screen else "")
+    suffix = "\x1b[0m\x1b[?7h\x1b[?2026l"
+    return prefix + "".join(rows) + suffix
+
+
+def _write_frame(payload: str) -> None:
+    """Write a complete frame payload to stdout in a single call and flush."""
+    if not payload:
+        return
+    buf = getattr(sys.stdout, "buffer", None)
+    if buf is not None:
+        buf.write(payload.encode("utf-8", errors="replace"))
+        buf.flush()
+    else:
+        sys.stdout.write(payload)
+        sys.stdout.flush()
 
 
 def _prompt_output_dir(default_dir: Path, input_fn: Callable[[str], str] = input) -> Path | None:
@@ -1331,28 +1701,41 @@ def run_browser(
             action: str | None = None
             last_size = shutil.get_terminal_size((console.size.width, console.size.height))
             _set_input_raw_keep_opost(fd)
-            with Live(
-                _render_rich(state, console),
-                console=console,
-                screen=True,
-                auto_refresh=False,
-                refresh_per_second=15,
-            ) as live:
+            _write_frame("\x1b[?1049h\x1b[?25l\x1b[2J")
+            try:
+                _write_frame(
+                    _render_frame(
+                        state, console, size=(last_size.columns, last_size.lines), clear_screen=False
+                    )
+                )
                 while True:
                     key = _read_key(fd, timeout=0.08)
                     cur_size = shutil.get_terminal_size((console.size.width, console.size.height))
                     if resized.is_set() or cur_size != last_size:
                         resized.clear()
                         last_size = cur_size
-                        console.clear()
-                        live.update(_render_rich(state, console), refresh=True)
+                        _write_frame(
+                            _render_frame(
+                                state,
+                                console,
+                                size=(cur_size.columns, cur_size.lines),
+                                clear_screen=True,
+                            )
+                        )
                     if key is None:
                         dirty = loader is not None and loader.consume_dirty()
                         active = loader is not None and loader.has_active_loads()
                         if active:
                             state.spinner_tick += 1
                         if dirty or active:
-                            live.update(_render_rich(state, console), refresh=True)
+                            _write_frame(
+                                _render_frame(
+                                    state,
+                                    console,
+                                    size=(cur_size.columns, cur_size.lines),
+                                    clear_screen=False,
+                                )
+                            )
                         continue
                     if key == "EOF":
                         return 0
@@ -1361,7 +1744,16 @@ def run_browser(
                         break
                     if loader is not None and loader.consume_dirty():
                         pass
-                    live.update(_render_rich(state, console), refresh=True)
+                    _write_frame(
+                        _render_frame(
+                            state,
+                            console,
+                            size=(cur_size.columns, cur_size.lines),
+                            clear_screen=False,
+                        )
+                    )
+            finally:
+                _write_frame("\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
             if action == "quit":
                 return 0

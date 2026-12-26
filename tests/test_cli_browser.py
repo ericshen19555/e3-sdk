@@ -369,10 +369,149 @@ def test_cli_tui_dispatch_and_no_tui_bypass(monkeypatch, tmp_path: Path):
     assert seen == []
 
 
+def _apply_ansi_to_grid(
+    ansi: str,
+    cols: int,
+    lines: int,
+    grid: list[list[str]] | None = None,
+    *,
+    width_fn: Any = None,
+) -> list[list[str]]:
+    """Minimal VT100/ANSI screen simulator for coordinate-level TUI assertions."""
+    import re
+    from e3_sdk import _cli_browser
+
+    if width_fn is None:
+        width_fn = _cli_browser._grapheme_width
+    buf = (
+        [row[:] for row in grid]
+        if grid is not None and len(grid) == lines and all(len(r) == cols for r in grid)
+        else [[" " for _ in range(cols)] for _ in range(lines)]
+    )
+    token_re = re.compile(
+        r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC (e.g. OSC-8 hyperlinks)
+        r"|\x1b\[([?]?)([0-9;]*)([A-Za-z])"   # CSI
+        r"|([^\x1b]+)"                        # printable text run
+    )
+    row = 0
+    col = 0
+    autowrap = True
+    for m in token_re.finditer(ansi):
+        priv, params, cmd, text = m.group(1), m.group(2), m.group(3), m.group(4)
+        if cmd:
+            if priv == "?":
+                if cmd == "l" and params == "7":
+                    autowrap = False
+                elif cmd == "h" and params == "7":
+                    autowrap = True
+                continue
+            if cmd in ("H", "f"):
+                parts = params.split(";") if params else []
+                r_val = int(parts[0]) if len(parts) >= 1 and parts[0] else 1
+                c_val = int(parts[1]) if len(parts) >= 2 and parts[1] else 1
+                row = max(0, min(lines - 1, r_val - 1))
+                col = max(0, min(cols - 1, c_val - 1))
+            elif cmd == "K":
+                mode = int(params) if params else 0
+                if mode == 2:
+                    buf[row] = [" " for _ in range(cols)]
+                elif mode == 0:
+                    for c_idx in range(col, cols):
+                        buf[row][c_idx] = " "
+                elif mode == 1:
+                    for c_idx in range(0, min(col + 1, cols)):
+                        buf[row][c_idx] = " "
+            elif cmd == "J" and params == "2":
+                buf = [[" " for _ in range(cols)] for _ in range(lines)]
+            continue
+        if text is None:
+            continue
+        for g in _cli_browser._iter_graphemes(text):
+            if g == "\n":
+                if row < lines - 1:
+                    row += 1
+                col = 0
+                continue
+            if g == "\r":
+                col = 0
+                continue
+            w = width_fn(g)
+            if w <= 0:
+                continue
+            if col >= cols:
+                if autowrap:
+                    col = 0
+                    if row < lines - 1:
+                        row += 1
+                else:
+                    continue
+            # Clear overwritten continuation cells if landing inside a wide glyph.
+            if buf[row][col] == "":
+                back = col - 1
+                while back >= 0 and buf[row][back] == "":
+                    buf[row][back] = " "
+                    back -= 1
+                if back >= 0:
+                    buf[row][back] = " "
+            # Clear partner continuation cells of any wide glyph starting at col.
+            nxt = col + 1
+            while nxt < cols and buf[row][nxt] == "":
+                buf[row][nxt] = " "
+                nxt += 1
+            buf[row][col] = g
+            for extra in range(1, w):
+                if col + extra < cols:
+                    buf[row][col + extra] = ""
+            col += w
+            if not autowrap and col >= cols:
+                col = cols
+    return buf
+
+
+def _grid_text(grid: list[list[str]]) -> str:
+    return "\n".join("".join(cell for cell in row if cell != "") for row in grid)
+
+
+def _assert_frame_borders(grid: list[list[str]], cols: int, lines: int, *, dual: bool) -> None:
+    assert len(grid) == lines
+    assert all(len(r) == cols for r in grid)
+    # Header box (rows 0..2)
+    assert grid[0][0] == "╭" and grid[0][cols - 1] == "╮"
+    assert grid[1][0] == "│" and grid[1][cols - 1] == "│"
+    assert grid[2][0] == "╰" and grid[2][cols - 1] == "╯"
+    # Footer box (rows lines-3..lines-1)
+    assert grid[lines - 3][0] == "╭" and grid[lines - 3][cols - 1] == "╮"
+    assert grid[lines - 2][0] == "│" and grid[lines - 2][cols - 1] == "│"
+    assert grid[lines - 1][0] == "╰" and grid[lines - 1][cols - 1] == "╯"
+    # Body box (rows 3..lines-4)
+    body_top = 3
+    body_bot = lines - 4
+    if dual:
+        left_w = max(24, int(cols * 0.45))
+        assert grid[body_top][0] == "╭"
+        assert grid[body_top][left_w - 1] == "╮"
+        assert grid[body_top][left_w] == "╭"
+        assert grid[body_top][cols - 1] == "╮"
+        assert grid[body_bot][0] == "╰"
+        assert grid[body_bot][left_w - 1] == "╯"
+        assert grid[body_bot][left_w] == "╰"
+        assert grid[body_bot][cols - 1] == "╯"
+        for r in range(body_top + 1, body_bot):
+            assert grid[r][0] == "│", f"row {r} left outer border broken: {grid[r][0]!r}"
+            assert grid[r][left_w - 1] == "│", f"row {r} left inner border broken: {grid[r][left_w - 1]!r}"
+            assert grid[r][left_w] == "│", f"row {r} right inner border broken: {grid[r][left_w]!r}"
+            assert grid[r][cols - 1] == "│", f"row {r} right outer border broken: {grid[r][cols - 1]!r}"
+    else:
+        assert grid[body_top][0] == "╭" and grid[body_top][cols - 1] == "╮"
+        assert grid[body_bot][0] == "╰" and grid[body_bot][cols - 1] == "╯"
+        for r in range(body_top + 1, body_bot):
+            assert grid[r][0] == "│"
+            assert grid[r][cols - 1] == "│"
+
+
 def test_render_rich_respects_terminal_bounds_and_resize(monkeypatch):
     pytest.importorskip("rich")
     import os
-    from rich.cells import cell_len
     from rich.console import Console
 
     from e3_sdk import _cli_browser
@@ -392,13 +531,11 @@ def test_render_rich_respects_terminal_bounds_and_resize(monkeypatch):
     for cols, lines in ((100, 28), (72, 20), (48, 16)):
         monkeypatch.setattr(_cli_browser.shutil, "get_terminal_size", lambda fallback, _c=cols, _l=lines: os.terminal_size((_c, _l)))
         console = Console(width=cols, height=lines, force_terminal=True, color_system=None, record=True)
-        layout = _cli_browser._render_rich(state, console)
-        with console.capture() as cap:
-            console.print(layout, end="")
-        rendered_lines = cap.get().splitlines()
-        assert len(rendered_lines) == lines, f"expected {lines} lines for {cols}x{lines}, got {len(rendered_lines)}"
-        for line in rendered_lines:
-            assert cell_len(line) <= cols, f"line overflowed {cols} cells: {cell_len(line)} > {cols}"
+        frame = _cli_browser._render_frame(state, console)
+        assert frame.startswith("\x1b[?2026h\x1b[?7l\x1b[?25l")
+        assert frame.endswith("\x1b[0m\x1b[?7h\x1b[?2026l")
+        grid = _apply_ansi_to_grid(frame, cols, lines)
+        _assert_frame_borders(grid, cols, lines, dual=(cols >= 56))
 
 
 def test_set_input_raw_keep_opost_preserves_onlcr(monkeypatch):
@@ -520,12 +657,10 @@ def test_async_vfs_loader_keeps_keys_non_blocking_with_loading_state(monkeypatch
     try:
         state = BrowserState(root=root, loader=loader)
         t0 = time.monotonic()
-        layout = _cli_browser._render_rich(state, console)
+        frame = _cli_browser._render_frame(state, console)
         assert time.monotonic() - t0 < 0.2
         assert state.is_loading_entries() is True
-        with console.capture() as cap:
-            console.print(layout, end="")
-        assert "Loading" in cap.get()
+        assert "Loading" in _grid_text(_apply_ansi_to_grid(frame, 80, 24))
 
         # Key presses must return immediately even while loaders are blocked.
         t1 = time.monotonic()
@@ -676,7 +811,6 @@ def test_cli_cache_commands_and_no_cache_flag(monkeypatch, tmp_path: Path, capsy
 def test_markdown_preview_styles_hyperlinks_and_bounds(monkeypatch):
     pytest.importorskip("rich")
     import os
-    from rich.cells import cell_len
     from rich.console import Console
 
     from e3_sdk import _cli_browser
@@ -699,17 +833,14 @@ def test_markdown_preview_styles_hyperlinks_and_bounds(monkeypatch):
         _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((100, 28))
     )
     color_console = Console(width=100, height=28, force_terminal=True, color_system="truecolor")
-    color_layout = _cli_browser._render_rich(state, color_console)
-    with color_console.capture() as cap:
-        color_console.print(color_layout, end="")
-    ansi_out = cap.get()
+    ansi_out = _cli_browser._render_frame(state, color_console)
     assert "\x1b]8;" in ansi_out
     assert "https://e3.nycu.edu.tw" in ansi_out
     assert "\x1b[1m" in ansi_out
     assert "\x1b[3m" in ansi_out
     assert ansi_out.count("╭") == 4  # header + footer + left + right panels only
 
-    # Verify strict height and cell width clamping across terminal sizes.
+    # Verify strict height and border coordinate invariants across terminal sizes.
     for cols, lines in ((100, 28), (72, 20), (48, 16)):
         monkeypatch.setattr(
             _cli_browser.shutil,
@@ -717,13 +848,9 @@ def test_markdown_preview_styles_hyperlinks_and_bounds(monkeypatch):
             lambda fallback, _c=cols, _l=lines: os.terminal_size((_c, _l)),
         )
         console = Console(width=cols, height=lines, force_terminal=True, color_system=None)
-        layout = _cli_browser._render_rich(state, console)
-        with console.capture() as cap:
-            console.print(layout, end="")
-        rendered_lines = cap.get().splitlines()
-        assert len(rendered_lines) == lines, f"expected {lines} lines for {cols}x{lines}"
-        for line in rendered_lines:
-            assert cell_len(line) <= cols, f"line overflowed {cols} cells: {cell_len(line)} > {cols}"
+        frame = _cli_browser._render_frame(state, console)
+        grid = _apply_ansi_to_grid(frame, cols, lines)
+        _assert_frame_borders(grid, cols, lines, dual=(cols >= 56))
 
 
 def test_markdown_preview_cache_reuses_rendered_lines(monkeypatch):
@@ -752,14 +879,14 @@ def test_markdown_preview_cache_reuses_rendered_lines(monkeypatch):
     state = BrowserState(root=root)
     console = Console(width=80, height=20, force_terminal=True, color_system=None)
 
-    _cli_browser._render_rich(state, console)
+    _cli_browser._render_frame(state, console)
     assert calls == 1
     assert len(state._preview_render_cache) == 1
 
     state.handle_key("J")
-    _cli_browser._render_rich(state, console)
+    _cli_browser._render_frame(state, console)
     state.handle_key("K")
-    _cli_browser._render_rich(state, console)
+    _cli_browser._render_frame(state, console)
     assert calls == 1
 
 
@@ -787,9 +914,7 @@ def test_markdown_preview_raw_toggle_and_json_gating(monkeypatch):
     state = BrowserState(root=root)
 
     # Default: Markdown strips ** markers
-    with console.capture() as cap:
-        console.print(_cli_browser._render_rich(state, console), end="")
-    rendered = cap.get()
+    rendered = _grid_text(_apply_ansi_to_grid(_cli_browser._render_frame(state, console), 90, 22))
     assert "**bold**" not in rendered
     assert "bold" in rendered
 
@@ -798,9 +923,7 @@ def test_markdown_preview_raw_toggle_and_json_gating(monkeypatch):
     state.handle_key("m")
     assert state.raw_preview is True
     assert state.preview_scroll == 0
-    with console.capture() as cap:
-        console.print(_cli_browser._render_rich(state, console), end="")
-    raw_out = cap.get()
+    raw_out = _grid_text(_apply_ansi_to_grid(_cli_browser._render_frame(state, console), 90, 22))
     assert "[RAW]" in raw_out
     assert "**bold**" in raw_out
 
@@ -809,16 +932,13 @@ def test_markdown_preview_raw_toggle_and_json_gating(monkeypatch):
     assert state.raw_preview is False
     state.handle_key("DOWN")
     assert _cli_browser._should_render_markdown(json_node, json_node.load_preview()) is False
-    with console.capture() as cap:
-        console.print(_cli_browser._render_rich(state, console), end="")
-    json_out = cap.get()
+    json_out = _grid_text(_apply_ansi_to_grid(_cli_browser._render_frame(state, console), 90, 22))
     assert "**keep_literal**" in json_out
 
 
 def test_markdown_preview_falls_back_to_plain_text_on_error(monkeypatch):
     pytest.importorskip("rich")
     import os
-    from rich.cells import cell_len
     from rich.console import Console
 
     from e3_sdk import _cli_browser
@@ -836,10 +956,106 @@ def test_markdown_preview_falls_back_to_plain_text_on_error(monkeypatch):
     root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [node])
     state = BrowserState(root=root)
 
-    with console.capture() as cap:
-        console.print(_cli_browser._render_rich(state, console), end="")
-    out = cap.get()
-    assert "Fallback **body**" in out
-    rendered_lines = out.splitlines()
-    assert len(rendered_lines) == 20
-    assert all(cell_len(line) <= 80 for line in rendered_lines)
+    frame = _cli_browser._render_frame(state, console)
+    grid = _apply_ansi_to_grid(frame, 80, 20)
+    assert "Fallback **body**" in _grid_text(grid)
+    _assert_frame_borders(grid, 80, 20, dual=True)
+
+
+def test_emoji_and_control_chars_never_shift_borders(monkeypatch):
+    pytest.importorskip("rich")
+    import os
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    nasty_preview = (
+        "⚠️ Warning 1️⃣ Family 👨‍👩‍👧‍👦 Flag 🇹🇼 Skin 👍🏽\n"
+        + ("⚠️" * 40)
+        + "\n"
+        + "Injected \x1b[31mRED\x1b[0m and\rCR and \u202eBIDI"
+    )
+    emoji_node = VfsNode(
+        id="em",
+        label="⚠️ 1️⃣ 公告 👨‍👩‍👧‍👦 🇹🇼 👍🏽",
+        kind="page",
+        badge="NEW",
+        size=2048,
+        timestamp=1700000000,
+        preview_loader=lambda: nasty_preview,
+    )
+    plain_node = VfsNode(
+        id="pl",
+        label="plain.txt",
+        kind="file",
+        badge="OK",
+        size=1024,
+        timestamp=1700000000,
+        preview_loader=lambda: "safe",
+    )
+    root = VfsNode(
+        id="r",
+        label="⚠️ 課程根目錄 🇹🇼",
+        kind="dir",
+        is_dir=True,
+        children_loader=lambda: [emoji_node, plain_node],
+    )
+    state = BrowserState(root=root)
+    state.raw_preview = True
+
+    cols, lines = 84, 22
+    left_w = max(24, int(cols * 0.45))
+    monkeypatch.setattr(
+        _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((cols, lines))
+    )
+    console = Console(width=cols, height=lines, force_terminal=True, color_system=None)
+    frame = _cli_browser._render_frame(state, console)
+
+    # Emojis preserved; raw injected escape/control/bidi stripped.
+    assert "⚠️" in frame
+    assert "1️⃣" in frame
+    assert "👨‍👩‍👧‍👦" in frame
+    assert "🇹🇼" in frame
+    assert "👍🏽" in frame
+    assert "\x1b[31m" not in frame
+    assert "\r" not in frame
+    assert "\u202e" not in frame
+
+    # Normal terminal width model: all borders and right-aligned info match exact columns.
+    grid = _apply_ansi_to_grid(frame, cols, lines)
+    _assert_frame_borders(grid, cols, lines, dual=True)
+    # Both rows' info strings end strictly at col left_w - 2 (0-based left_w - 3).
+    row0_info = "NEW 2.0K 11-15"
+    row1_info = "OK 1.0K 11-15"
+    assert "".join(grid[4][left_w - 2 - len(row0_info) : left_w - 2]) == row0_info
+    assert "".join(grid[5][left_w - 2 - len(row1_info) : left_w - 2]) == row1_info
+
+    # Adversarial terminal width model: every emoji renders 3 cells wide.
+    def _adversarial_width(cluster: str) -> int:
+        if any(ord(c) > 0x2000 for c in cluster) and cluster not in ("╭", "╮", "╰", "╯", "─", "│", "…"):
+            return 3
+        return _cli_browser._grapheme_width(cluster)
+
+    adv_grid = _apply_ansi_to_grid(frame, cols, lines, width_fn=_adversarial_width)
+    _assert_frame_borders(adv_grid, cols, lines, dual=True)
+
+
+def test_grapheme_wrap_and_truncate_never_split_emoji():
+    from e3_sdk import _cli_browser
+
+    samples = ["⚠️", "1️⃣", "👨‍👩‍👧‍👦", "🇹🇼", "👍🏽"]
+    text = " ".join(samples * 4)
+    wrapped = _cli_browser._wrap_visual_lines(text, 10)
+    for line in wrapped:
+        assert not line.startswith("\u200d")
+        assert not line.startswith("\ufe0f")
+        assert not line.startswith("\u20e3")
+        assert not line.endswith("\u200d")
+    rejoined = "".join(wrapped).replace(" ", "")
+    assert rejoined == "".join(samples * 4)
+
+    for s in samples:
+        trunc = _cli_browser._truncate_cells(f"a{s}b{s}c", 5)
+        assert "\u200d" not in trunc[-2:] or s == "👨‍👩‍👧‍👦"
+        assert _cli_browser._display_width(trunc) <= 5
+        assert s in trunc
