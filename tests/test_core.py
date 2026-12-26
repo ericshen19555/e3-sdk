@@ -24,6 +24,7 @@ from typing import Any
 from urllib.parse import parse_qs
 
 import pytest
+import requests
 
 from e3_sdk.core import (
     BUILTIN_SITES,
@@ -242,3 +243,27 @@ def test_client_errors_batch_and_download(tmp_path: Path) -> None:
     with pytest.raises(MoodleError):
         client.download_stream("https://e3p.nycu.edu.tw/pluginfile.php/1/error.pdf", tmp_path / "bad.pdf")
     assert not (tmp_path / "bad.pdf").exists()
+
+
+def test_client_redacts_token_on_network_errors(tmp_path: Path) -> None:
+    secret = "SECRET_TOK_123"
+
+    def handler(method: str, url: str, data: Any) -> _StubResponse:
+        raise requests.ConnectionError(f"Connection failed for {url}")
+
+    client = MoodleClient("https://e3p.nycu.edu.tw", token=secret, session=_StubSession(handler))
+    dest = tmp_path / "slide.pdf"
+
+    with pytest.raises(MoodleError) as dl_exc:
+        client.download_stream("https://e3p.nycu.edu.tw/pluginfile.php/1/slide.pdf", dest)
+    assert dl_exc.value.errorcode == "network"
+    assert secret not in str(dl_exc.value)
+    assert "token=***" in str(dl_exc.value)
+    assert not dest.exists()
+    assert not Path(f"{dest}.part").exists()
+
+    with pytest.raises(MoodleError) as fetch_exc:
+        client.fetch_bytes("https://e3p.nycu.edu.tw/pluginfile.php/1/slide.pdf")
+    assert fetch_exc.value.errorcode == "network"
+    assert secret not in str(fetch_exc.value)
+    assert "token=***" in str(fetch_exc.value)

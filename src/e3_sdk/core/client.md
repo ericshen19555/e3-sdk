@@ -14,6 +14,7 @@ Adapted from EM3 commit `bca683c05101d1ab11494aab4adf8e5e6ba99d2d`:
 - **Strictly read-only by default**: Omits `uploadToDraft()`, enforces `guard.assert_read_only()` inside `call()`, and validates every inner function in `call_many()` / `call_many_safe()` (blocking nested batch calls).
 - **Structured batch failures**: `call_many_safe()` returns `{"ok": True, "data": ...}` or `{"ok": False, "error": MoodleError}` instead of collapsing failures to `null`, so a single failing course never aborts a batch sync.
 - **Atomic streaming downloads**: `download_stream()` writes to `<dest_path>.part` and atomically replaces `dest_path`, advertising progress-callback support via `MoodleClient.SUPPORTS_PROGRESS`.
+- **Credential redaction in errors**: Network and HTTP error messages raised by `download_stream()`, `fetch_bytes()`, and `_call_unchecked()` redact `token`/`wstoken` query parameters and raw token strings to prevent credential leaks in logs and tracebacks.
 - **Session ownership**: Caller-supplied `requests.Session` instances are never closed by `MoodleClient.close()`.
 
 ## Moodle 4.5 Quirks

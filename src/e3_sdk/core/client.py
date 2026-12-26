@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,14 @@ from .site import is_same_site, join_site_url, normalize_base_url
 _BATCH_WSFUNCTION = "tool_mobile_call_external_functions"
 _PLUGINFILE_MARKER = "/webservice/pluginfile.php/"
 _JSON_SNIFF_LIMIT = 65536
+_TOKEN_QUERY_RE = re.compile(r"([?&](?:ws)?token=)[^&\s'\"<>]+", re.IGNORECASE)
+
+
+def _redact_token(text: str, token: str | None = None) -> str:
+    redacted = _TOKEN_QUERY_RE.sub(r"\1***", text)
+    if token:
+        redacted = redacted.replace(token, "***")
+    return redacted
 
 
 def _parse_batch_exception(raw_exc: Any) -> MoodleError:
@@ -216,7 +225,10 @@ class MoodleClient:
                 timeout=self.timeout,
             )
         except requests.RequestException as exc:
-            raise MoodleError(f"Network error calling {wsfunction}: {exc}", errorcode="network") from exc
+            raise MoodleError(
+                f"Network error calling {wsfunction}: {_redact_token(str(exc), self.token)}",
+                errorcode="network",
+            ) from exc
 
         if not response.ok:
             raise MoodleError(f"HTTP {response.status_code} calling {wsfunction}", errorcode="http")
@@ -362,7 +374,7 @@ class MoodleClient:
             ) as response:
                 if not response.ok:
                     raise MoodleError(
-                        f"HTTP {response.status_code} downloading {fileurl}",
+                        f"HTTP {response.status_code} downloading {_redact_token(fileurl, self.token)}",
                         errorcode="http",
                     )
 
@@ -412,7 +424,10 @@ class MoodleClient:
                     part_path.unlink()
                 except OSError:
                     pass
-            raise MoodleError(f"Network error downloading {fileurl}: {exc}", errorcode="network") from exc
+            raise MoodleError(
+                f"Network error downloading {_redact_token(fileurl, self.token)}: {_redact_token(str(exc), self.token)}",
+                errorcode="network",
+            ) from exc
         except BaseException:
             if part_path.exists():
                 try:
@@ -435,7 +450,7 @@ class MoodleClient:
             ) as response:
                 if not response.ok:
                     raise MoodleError(
-                        f"HTTP {response.status_code} fetching {fileurl}",
+                        f"HTTP {response.status_code} fetching {_redact_token(fileurl, self.token)}",
                         errorcode="http",
                     )
                 buf = bytearray()
@@ -449,7 +464,10 @@ class MoodleClient:
                         )
                     buf.extend(chunk)
         except requests.RequestException as exc:
-            raise MoodleError(f"Network error fetching {fileurl}: {exc}", errorcode="network") from exc
+            raise MoodleError(
+                f"Network error fetching {_redact_token(fileurl, self.token)}: {_redact_token(str(exc), self.token)}",
+                errorcode="network",
+            ) from exc
 
         data = bytes(buf)
         _maybe_raise_json_error(data)
