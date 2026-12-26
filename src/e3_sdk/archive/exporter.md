@@ -10,7 +10,7 @@ High-level, strictly read-only course archiver orchestrating downloads, Markdown
 
 ## Design Decisions & Trade-offs
 
-- **Local-only sync state**: Git archives store synchronization state in `.git/e3-archive-state.json` (migrating legacy `.e3-archive-state.json` on load) so watermarks and run timestamps never create Git commits.
+- **Local-only sync state & per-course checkpointing**: Git archives store synchronization state in `.git/e3-archive-state.json` (migrating legacy `.e3-archive-state.json` on load) so watermarks and run timestamps never create Git commits. Initial setup/site-news/mail batches commit before the course loop, and each course commits its own batch and saves sync state immediately upon completion so interrupting a run preserves finished courses.
 - **Retry on incomplete runs**: Courses that hit a failed download or domain read retain their previous sync timestamp and are retried on the next run even when `updates_since` reports no changes.
 - **Course selection semantics**: Selection runs before per-course sync. `course_ids=None` selects all enrolled courses; `course_ids=[]` selects none. Exclusions always take precedence, and existing archived files are preserved when a course is excluded.
 - **Selective commits**: Commits only files generated or updated by the run, leaving unrelated working-tree files and staged changes untouched. Batches are grouped as `[course](type): msg`.

@@ -787,9 +787,9 @@ class CourseArchiver:
         for course_id in local_exclusions:
             state["courses"].pop(str(course_id), None)
         now_ts = int(time.time())
-        commits: list[PendingCommit] = []
+        initial_commits: list[PendingCommit] = []
         if self.options.git_commit and not had_gitignore and gitignore.exists():
-            commits.append(PendingCommit("archive", "sync", "initialize ignore rules", (".gitignore",)))
+            initial_commits.append(PendingCommit("archive", "sync", "initialize ignore rules", (".gitignore",)))
 
         self._emit("Fetching enrolled courses...")
         raw_courses = get_enrolled_courses(
@@ -803,11 +803,16 @@ class CourseArchiver:
 
         self._emit_event({"type": "courses_listed", "total": len(raw_courses)})
         if self.options.include_site_news:
-            self._archive_site_news(report, commits)
+            self._archive_site_news(report, initial_commits)
         if self.options.include_mail:
-            self._archive_mail_index(report, commits)
+            self._archive_mail_index(report, initial_commits)
+
+        if self.options.git_commit and initial_commits:
+            self._emit_event({"type": "git_start", "count": len(initial_commits)})
+            report.commits.extend(self.git.commit_all_grouped(initial_commits))
 
         for index, raw_course in enumerate(raw_courses):
+            course_commits: list[PendingCommit] = []
             parsed = parse_course(raw_course)
             archive_path = build_archive_path(parsed)
             cid_key = str(parsed.id)
@@ -875,40 +880,40 @@ class CourseArchiver:
             try:
                 self._emit_event({"type": "course_stage", "course": parsed.display_title, "stage": "materials"})
                 materials = get_course_materials(self.client, parsed.id)
-                self._archive_materials(parsed, course_dir, materials, report, commits)
-                self._archive_pages(parsed, course_dir, materials, report, commits)
+                self._archive_materials(parsed, course_dir, materials, report, course_commits)
+                self._archive_pages(parsed, course_dir, materials, report, course_commits)
             except E3Error as exc:
                 report.warnings.append(f"Materials skipped for course {parsed.id}: {exc}")
 
             try:
                 self._emit_event({"type": "course_stage", "course": parsed.display_title, "stage": "announcements"})
-                self._archive_announcements(parsed, course_dir, report, commits)
+                self._archive_announcements(parsed, course_dir, report, course_commits)
             except E3Error as exc:
                 report.warnings.append(f"Announcements skipped for course {parsed.id}: {exc}")
 
             try:
                 self._emit_event({"type": "course_stage", "course": parsed.display_title, "stage": "assignments"})
-                self._archive_assignments(parsed, course_dir, is_staff, report, commits)
+                self._archive_assignments(parsed, course_dir, is_staff, report, course_commits)
             except E3Error as exc:
                 report.warnings.append(f"Assignments skipped for course {parsed.id}: {exc}")
 
             if self.options.include_quizzes:
                 try:
                     self._emit_event({"type": "course_stage", "course": parsed.display_title, "stage": "quizzes"})
-                    self._archive_quizzes(parsed, course_dir, report, commits)
+                    self._archive_quizzes(parsed, course_dir, report, course_commits)
                 except E3Error as exc:
                     report.warnings.append(f"Quizzes skipped for course {parsed.id}: {exc}")
 
             if self.options.include_grades:
                 try:
                     self._emit_event({"type": "course_stage", "course": parsed.display_title, "stage": "grades"})
-                    self._archive_grades(parsed, course_dir, commits)
+                    self._archive_grades(parsed, course_dir, course_commits)
                 except E3Error as exc:
                     report.warnings.append(f"Grades skipped for course {parsed.id}: {exc}")
 
             incomplete = len(report.warnings) > warning_count or report.files_failed > failed_count
             if metadata_paths:
-                commits.append(PendingCommit(
+                course_commits.append(PendingCommit(
                     self._course_label(parsed),
                     localize_change_type("course", self.options.commit_locale),
                     "update course metadata",
@@ -919,14 +924,14 @@ class CourseArchiver:
                 "archive_path": archive_path,
                 "needs_retry": incomplete,
             }
+            if self.options.git_commit and course_commits:
+                self._emit_event({"type": "git_start", "count": len(course_commits)})
+                report.commits.extend(self.git.commit_all_grouped(course_commits))
+            self._save_state(state)
             report.courses_processed += 1
             self._emit_event({"type": "course_done", "course": parsed.display_title})
 
         state["last_run"] = now_ts
         self._save_state(state)
-
-        if self.options.git_commit:
-            self._emit_event({"type": "git_start", "count": len(commits)})
-            report.commits.extend(self.git.commit_all_grouped(commits))
 
         return report

@@ -37,3 +37,51 @@ def test_legacy_state_is_migrated_without_losing_course_watermarks(tmp_path, mon
     assert not legacy.exists()
     state = json.loads((tmp_path / ".git" / "e3-archive-state.json").read_text())
     assert state["courses"]["10"] == {"last_sync": 123, "needs_retry": True}
+
+
+def test_archive_checkpoints_commit_and_state_after_each_course(tmp_path, monkeypatch):
+    import pytest
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    monkeypatch.setattr(exporter.time, "time", lambda: 500)
+    monkeypatch.setattr(exporter, "get_enrolled_courses", lambda *a, **kw: [
+        {"id": 1, "shortname": "1151.101", "fullname": "1151.101.First"},
+        {"id": 2, "shortname": "1151.202", "fullname": "1151.202.Second"},
+    ])
+    monkeypatch.setattr(exporter, "get_user_course_roles", lambda *a: ["student"])
+
+    def fake_materials(client, course_id):
+        if course_id == 2:
+            raise KeyboardInterrupt
+        return None
+
+    monkeypatch.setattr(exporter, "get_course_materials", fake_materials)
+
+    class MinimalArchiver(CourseArchiver):
+        def _archive_materials(self, *args):
+            pass
+
+        def _archive_pages(self, *args):
+            pass
+
+        def _archive_announcements(self, *args):
+            pass
+
+        def _archive_assignments(self, *args):
+            pass
+
+    archiver = MinimalArchiver(object(), ArchiveOptions(
+        tmp_path, include_site_news=False, include_quizzes=False, include_grades=False,
+    ))
+    with pytest.raises(KeyboardInterrupt):
+        archiver.run()
+
+    state = json.loads((tmp_path / ".git" / "e3-archive-state.json").read_text())
+    assert state["courses"]["1"]["last_sync"] == 500
+    assert "2" not in state["courses"]
+
+    log = subprocess.check_output(["git", "log", "--format=%s"], cwd=tmp_path, text=True)
+    assert "First" in log
+    assert "Second" not in log
