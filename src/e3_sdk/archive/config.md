@@ -1,11 +1,9 @@
-# Archive configuration
+# `e3_sdk.archive.config`
 
-`load_archive_config(path) -> dict` reads a TOML `[archive]` table and validates its keys and values. Relative `output_dir` paths are resolved relative to the configuration file.
+TOML archive configuration loader and repository-local exclusion policy reader.
 
-Supported keys include `output_dir`, `max_workers`, `include_course_ids`, `exclude_course_ids`, `commit_locale`, `incremental`, `include_test_zone`, `include_site_news`, `include_quizzes`, `include_grades`, `include_mail`, `include_teaching`, `git_commit`, and `skip_existing_files`.
+## Design Decisions & Trade-offs
 
-The CLI translates `include_course_ids` to `ArchiveOptions.course_ids`. Explicit CLI include IDs replace the configured allowlist, while CLI exclusions are added to configured exclusions. Explicit CLI options override corresponding configuration values. Configuration is loaded only when `--config` is supplied.
-
-## Repository-local exclusions
-
-Git archives automatically read `.git/e3-archive-policy.toml` when present. This file must contain only an `[archive]` table with `exclude_course_ids`. Its exclusions apply even when CLI or SDK options explicitly include those IDs. Invalid policies stop the run before course listing. Local policy exclusions also remove their synchronization watermarks from local state.
+- **Opt-in config loading**: Loads `[archive]` configuration only when `--config` is supplied. Relative `output_dir` values resolve relative to the TOML file's directory, not the caller's working directory.
+- **CLI precedence**: Explicit CLI include IDs (`--course-id`/`--course`) replace `include_course_ids`, CLI exclusions are added to `exclude_course_ids`, and explicit CLI options override matching TOML values.
+- **Repository-local policy override**: Git archives automatically read `.git/e3-archive-policy.toml` when present. It may contain only an `[archive]` table with `exclude_course_ids`, overrides even explicit CLI or SDK includes, fails fast before course listing if invalid, and prunes excluded courses' sync watermarks from local state.

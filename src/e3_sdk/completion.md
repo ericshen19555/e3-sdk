@@ -1,9 +1,8 @@
 # `e3_sdk.completion`
 
-Provides offline shell completion for the CLI.
+Offline shell completion generator and candidate resolver for the `e3` CLI.
 
-- `SHELLS` lists supported shells.
-- `shell_script(shell)` returns a Bash, Zsh, or Fish registration script.
-- `candidates(parser, words)` completes the final word using argparse definitions (including nested subcommands such as `e3 auth` and `e3 teaching`), built-in site IDs, mail values, and local output directories.
+## Design Decisions & Trade-offs
 
-The shell scripts call the internal `e3 __complete --` entrypoint. Completion never contacts Moodle or requires credentials. This module is original to e3-sdk.
+- **Original to `e3-sdk`, strictly offline**: Runs locally via the internal `e3 __complete --` entrypoint without credentials or network access.
+- **Single source of truth**: Derives completion candidates directly from `argparse` definitions (including nested subcommands like `e3 auth` and `e3 teaching`), built-in site IDs, mail values, and local output directories so completions stay in sync with the CLI parser.

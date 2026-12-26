@@ -1,18 +1,11 @@
 # `e3_sdk._cli_ui`
 
-Optional terminal presentation for CLI commands and external archive runners. Rich is loaded when installed and used on TTY streams. Plain text remains available without the `[cli]` extra.
+Optional terminal presentation layer for CLI commands and external archive runners.
 
-## API
+## Design Decisions & Trade-offs
 
-- `render_sites`, `render_courses`, `render_mail`, and `render_calendar` format command results.
-- `render_discussions(..., show_forum=False, show_course=False, show_posts=False, short=False)`, `render_discussion_posts`, `render_materials`, `render_assignments`, `render_quizzes`, `render_quiz_review`, `render_grades_overview`, `render_grade_items`, `render_teaching_courses`, `render_roster`, and `render_teaching_submissions` format read-only query commands. `short=True` emits compact single-line `git log`-style discussion entries.
-- `render_json_pretty` formats JSON for terminal display.
-- `render_message(message, *, level, file=None)` prints success, note, warning, and error messages with Rich styling on TTY streams, and plain text elsewhere.
-- `run_archive_with_ui(client, options, *, quiet=False, json_output=False)` displays live progress on stderr and returns an archive report. Existing event callbacks are preserved.
-- `render_archive_summary(report)` prints the final summary and sends warnings to stderr.
-
-The live display serializes events from download workers and resets byte progress on retries. Status messages use `render_message` so warnings and errors are colored only on a TTY; redirected and machine-readable output stays plain.
-
-Human-readable views omit numeric database IDs across all tables (`courses`, `teaching courses`, `mail`, `calendar`, `news`, `announcements`, `materials`, `assignments`, `quizzes`, `roster`, `submissions`, and `grades` overview) and display resolved course/assignment names when available (falling back to numeric IDs). Only the human-readable site slug in `sites` (`--site <id>`) remains visible. `--json` output retains all IDs.
-
-The archive runner is imported only when the archive UI is invoked.
+- **Optional Rich dependency**: Rich is loaded only when installed and used only on TTY streams; redirected output, machine-readable streams, and installations without the `[cli]` extra fall back to plain text.
+- **Shared status renderer**: `render_message` centralizes success, note, warning, and error formatting so ANSI styling never leaks into non-TTY output while preserving stdout/stderr contracts.
+- **Lazy archive import**: The archive runner is imported only when the archive UI is invoked.
+- **Thread-safe live progress**: Live archive display writes to `stderr`, serializes events emitted concurrently by download workers, resets byte progress on retries, and preserves existing event callbacks.
+- **ID hiding in human views**: Non-JSON tables omit internal numeric database IDs and display resolved course/assignment names when available (falling back to numeric IDs). Only human-readable site slugs (`--site <id>`) remain visible; `--json` retains all IDs.

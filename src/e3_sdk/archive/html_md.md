@@ -1,16 +1,13 @@
 # `e3_sdk.archive.html_md`
 
-Converts Moodle HTML fragments (forum posts, folder introductions, assignment descriptions, feedback) into clean, diff-friendly Markdown using BeautifulSoup4.
+Converts Moodle HTML fragments into clean, diff-friendly Markdown using BeautifulSoup4.
 
-## Public API
+## Design Decisions & Trade-offs
 
-- `is_pluginfile_url(url) -> bool`: detects `/pluginfile.php/` and `/webservice/pluginfile.php/` references.
-- `extract_pluginfile_urls(html_text) -> list[str]`: collects unique embedded link and image URLs pointing to Moodle pluginfile endpoints so callers can download them before rendering Markdown.
-- `clean_html(html_text, *, base_url=None, asset_rewriter=None, linkify=True) -> BeautifulSoup`: removes `<script>`/`<style>`/`<noscript>`, strips inline style/class/data attributes, rewrites pluginfile URLs, and linkifies bare HTTP(S) URLs outside `<a>`/`<code>`/`<pre>`.
-- `html_to_markdown(html_text, *, base_url=None, asset_rewriter=None, linkify=True) -> str`: renders headings, paragraphs, lists, blockquotes, code blocks, links, images, horizontal rules, and GFM tables into normalized Markdown.
+- **Minimal dependency**: Uses only `beautifulsoup4`; no extra HTML-to-Markdown packages.
+- **Diff-friendly cleanup**: Removes `<script>`/`<style>`/`<noscript>`, strips inline style/class/data attributes, and linkifies bare HTTP(S) URLs outside `<a>`/`<code>`/`<pre>`.
+- **LaTeX preservation**: Leaves math delimiters (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) untouched.
 
-## Notes
+## Moodle 4.5 / E3 Quirks
 
-- Zero extra dependencies beyond `beautifulsoup4`.
-- Preserves LaTeX delimiters (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) untouched.
-- Embedded URLs in E3 forum posts, folder intros, and assignment intros never use `@@PLUGINFILE@@` and often omit the `token=` query parameter; `asset_rewriter` lets the exporter substitute downloaded relative paths cleanly.
+- Embedded URLs in forum posts, folder intros, and assignment intros never use `@@PLUGINFILE@@` and often omit the `token=` query parameter; callers extract pluginfile URLs, download them first, and rewrite them to relative local paths via `asset_rewriter`.

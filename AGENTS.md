@@ -4,7 +4,7 @@
 
 ## Layout & Decentralized Docs
 
-Knowledge lives next to the code. Every `.py` file has a sibling `.md` file documenting its purpose, public API, upstream EM3 origin, and Moodle quirks. Whenever you modify a source file, update its sibling `.md` doc in the same change.
+Knowledge lives next to the code. Every non-trivial source module under `src/` and `scripts/` (skipping `tests/` and pure re-export `__init__.py` files) has a sibling `.md` file that captures **design decisions, trade-offs, upstream EM3 origins, and Moodle quirks**—not boilerplate API docs or line-by-line code summaries. **Always read a file's sibling `.md` before modifying the code** to preserve hidden constraints, and update it in the same commit whenever decisions or quirks change.
 
 - `src/e3_sdk/core/`: stateless Moodle Core SDK (no DOM/UI/FS/Git coupling)
 - `src/e3_sdk/domains/`: pure domain APIs and parsers returning normalized dicts/dataclasses
