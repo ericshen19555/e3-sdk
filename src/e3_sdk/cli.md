@@ -17,13 +17,13 @@ Headless `argparse`-based CLI entrypoint installed as the `e3` command with opti
 - `e3 calendar`: lists unsubmitted action events or upcoming calendar view (with base64 images stripped).
 - `e3 news`: lists site-wide announcements (`forumid=1`) with optional `--posts`, `--limit`, `--include-expired`, `--all-pages`, and `--json`.
 - `e3 materials [course]`: lists course materials, links, pages, and skipped `mod_supervideo` entries (`--pages` also fetches Moodle page bodies). Accepts a numeric course ID, a case-insensitive subsequence query, or opens an interactive course selector when omitted on a TTY.
-- `e3 announcements [course]`: lists course announcements and optional Q&A forums (`--qa`, `--posts`, `--include-expired`, `--all-pages`), or prints a single thread via `--discussion-id`.
+- `e3 announcements [course]`: lists course announcements and optional Q&A forums (`--qa`, `--posts`, `--include-expired`, `--all-pages`), opens a matching discussion with `--topic [QUERY]` (interactive when ambiguous), or prints a single thread via `--discussion-id`.
 - `e3 assignments [course]`: lists assignments and submission status (`--no-status` skips status lookups).
-- `e3 quizzes [course]`: lists course quizzes and optional `--attempts`, or shows a read-only attempt review via `--review <ATTEMPT_ID>` (never calls `mod_quiz_get_attempt_data`).
+- `e3 quizzes [course]`: lists course quizzes and optional `--attempts`, or shows a read-only attempt review via `--review [ATTEMPT_ID|QUIZ]` (accepts numeric attempt IDs directly, quiz name queries, or interactive selection; never calls `mod_quiz_get_attempt_data`).
 - `e3 grades [course]`: shows cross-course overview grades when `course` is omitted, or per-course grade items when provided (`--no-hidden`, `--include-categories`).
 - `e3 teaching courses`: lists courses where the account has teaching permissions.
 - `e3 teaching roster [course]`: lists enrolled course roster (teacher/TA role).
-- `e3 teaching submissions [course] [assign_id]`: lists assignment submission bundle (`--with-statuses` fetches per-student status details); selects course and assignment interactively when omitted on a TTY.
+- `e3 teaching submissions [course] [assignment]`: lists assignment submission bundle (`--with-statuses` fetches per-student status details); accepts an assignment ID or name query and selects interactively when omitted on a TTY.
 
 ## Shell completion
 
@@ -83,4 +83,4 @@ Non-JSON views hide internal-only numeric IDs and resolve course/assignment name
 
 ## Archive configuration
 
-Use `e3 archive --config archive.toml` to load the `[archive]` table. Repeat `--course-id` to replace the configured allowlist and `--exclude-course-id` to add exclusions. Exclusions take precedence. Other explicitly supplied CLI flags override matching settings. See `archive/config.md` for supported keys.
+Use `e3 archive --config archive.toml` to load the `[archive]` table. Repeat `--course-id` or `--course` to replace the configured allowlist and `--exclude-course-id` or `--exclude-course` to add exclusions. Exclusions take precedence. Other explicitly supplied CLI flags override matching settings. See `archive/config.md` for supported keys.

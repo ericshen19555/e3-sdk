@@ -109,11 +109,11 @@ def render_sites(sites: Sequence[Any]) -> None:
 
 def render_courses(courses: Sequence[Any]) -> None:
     if _can_rich_tty():
-        _table(f"Enrolled Courses ({len(courses)})", ("ID", "Term", "Code", "Title", "Archive Path"),
-               [(str(c.id), c.term or "-", c.code or "-", c.display_title, c.archive_path) for c in courses])
+        _table(f"Enrolled Courses ({len(courses)})", ("Term", "Code", "Title", "Archive Path"),
+               [(c.term or "-", c.code or "-", c.display_title, c.archive_path) for c in courses])
     else:
         for c in courses:
-            print(f"{c.id:<8} {c.archive_path:<32} {c.display_title}")
+            print(f"{c.archive_path:<32} {c.display_title}")
 
 
 def render_mail(result: dict[str, Any]) -> None:
@@ -158,11 +158,6 @@ def _discussion_author(item: dict[str, Any]) -> str:
     return str(raw).strip() if raw else "-"
 
 
-def _discussion_id(item: dict[str, Any]) -> str:
-    did = item.get("discussion") or item.get("id")
-    return str(did) if did is not None else "-"
-
-
 def _plain_excerpt(html_text: str, limit: int = 240) -> str:
     if not html_text:
         return ""
@@ -196,26 +191,24 @@ def render_discussions(
     show_posts: bool = False,
 ) -> None:
     if _can_rich_tty():
-        columns = ("ID", "Forum", "Subject", "Author", "Time") if show_forum else ("ID", "Subject", "Author", "Time")
+        columns = ("Forum", "Subject", "Author", "Time") if show_forum else ("Subject", "Author", "Time")
         rows = []
         for disc in discussions:
-            did = _discussion_id(disc)
             subject = str(disc.get("subject") or disc.get("name") or "-")
             author = _discussion_author(disc)
             ts = _fmt_ts(disc.get("timestart") or disc.get("created"))
             if show_forum:
-                rows.append((did, str(disc.get("forum_name") or disc.get("forum_type") or "-"), subject, author, ts))
+                rows.append((str(disc.get("forum_name") or disc.get("forum_type") or "-"), subject, author, ts))
             else:
-                rows.append((did, subject, author, ts))
+                rows.append((subject, author, ts))
         _table(f"{title} ({len(discussions)})", columns, rows)
     else:
         for disc in discussions:
-            did = _discussion_id(disc)
             subject = str(disc.get("subject") or disc.get("name") or "-")
             author = _discussion_author(disc)
             ts = _fmt_ts(disc.get("timestart") or disc.get("created"))
             forum = f"[{disc.get('forum_name') or disc.get('forum_type')}] " if show_forum else ""
-            print(f"{did:<8} {ts}  {forum}{subject}  ({author})")
+            print(f"{ts}  {forum}{subject}  ({author})")
     if show_posts:
         from e3_sdk.domains.announcements import flatten_thread
 
@@ -319,7 +312,6 @@ def render_assignments(
         if assign.get("due_is_midnight"):
             due += " *"
         rows.append((
-            str(assign.get("id") or "-"),
             str(assign.get("state") or "-"),
             due,
             "yes" if assign.get("is_late") else "no",
@@ -330,12 +322,12 @@ def render_assignments(
     if _can_rich_tty():
         _table(
             f"Assignments — {label} ({len(rows)})",
-            ("ID", "State", "Due", "Late", "Grade", "Name"),
+            ("State", "Due", "Late", "Grade", "Name"),
             rows,
         )
     else:
-        for aid, state, due, late, grade, name in rows:
-            print(f"{aid:<8} {state:<10} {due:<18} late={late:<3} grade={grade:<10} {name}")
+        for state, due, late, grade, name in rows:
+            print(f"{state:<10} {due:<18} late={late:<3} grade={grade:<10} {name}")
 
 
 def render_quizzes(
@@ -373,7 +365,7 @@ def render_quizzes(
             print(f"\nAttempts for {quiz.get('name') or quiz.get('id')}:")
             for att in attempts:
                 print(
-                    f"  #{att.get('attempt')} id={att.get('id')} state={att.get('state')} "
+                    f"  #{att.get('attempt')} state={att.get('state')} "
                     f"sumgrades={att.get('sumgrades')} finished={_fmt_ts(att.get('timefinish'))}"
                 )
 
@@ -462,16 +454,15 @@ def render_teaching_courses(courses: Sequence[dict[str, Any]]) -> None:
     rows = []
     for c in courses:
         rows.append((
-            str(c.get("id") or "-"),
             str(c.get("archive_path") or "-"),
             "yes" if c.get("can_manage") else "no",
             str(c.get("display_title") or c.get("shortname") or "-"),
         ))
     if _can_rich_tty():
-        _table(f"Teaching Courses ({len(rows)})", ("ID", "Archive Path", "Manage", "Title"), rows)
+        _table(f"Teaching Courses ({len(rows)})", ("Archive Path", "Manage", "Title"), rows)
     else:
-        for cid, path, manage, title in rows:
-            print(f"{cid:<8} {path:<32} manage={manage:<3} {title}")
+        for path, manage, title in rows:
+            print(f"{path:<32} manage={manage:<3} {title}")
 
 
 def render_roster(

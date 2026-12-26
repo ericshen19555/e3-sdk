@@ -25,7 +25,7 @@ from typing import Any
 
 from e3_sdk import _cli_env
 from e3_sdk._cli_env import resolve_config, run_with_client, save_login_token
-from e3_sdk._cli_prompt import is_interactive, is_no_input, resolve_course_id, select_option
+from e3_sdk._cli_prompt import is_interactive, is_no_input, resolve_course_id, resolve_item
 from e3_sdk._cli_ui import (
     render_archive_summary,
     render_assignments,
@@ -279,7 +279,7 @@ def _cmd_archive(args: argparse.Namespace) -> int:
     include_ids = settings.pop("include_course_ids", None)
     exclude_ids = settings.pop("exclude_course_ids", [])
     if args.course_id is not None:
-        include_ids = args.course_id
+        include_ids = list(args.course_id)
     exclude_ids = list(dict.fromkeys([*exclude_ids, *(args.exclude_course_id or [])]))
     if any(cid <= 0 for cid in [*(include_ids or []), *exclude_ids]):
         raise E3Error("Course IDs must be positive integers.")
@@ -305,16 +305,49 @@ def _cmd_archive(args: argparse.Namespace) -> int:
     ):
         if flag:
             settings[option] = value
-    options = ArchiveOptions(
-        **settings,
-        course_ids=include_ids,
-        exclude_course_ids=exclude_ids,
-        progress_callback=None if args.quiet else lambda msg: print(msg, file=sys.stderr),
-    )
-    report = run_with_client(
-        args,
-        lambda client: run_archive_with_ui(client, options, quiet=args.quiet, json_output=args.json),
-    )
+    interactive = is_interactive(args)
+    course_queries = args.course or []
+    exclude_queries = args.exclude_course or []
+    include_test_zone = bool(settings.get("include_test_zone", False))
+
+    def _run_archive(client: MoodleClient) -> Any:
+        resolved_include = list(include_ids) if include_ids is not None else ([] if course_queries else None)
+        if course_queries:
+            resolved_include = list(dict.fromkeys([
+                *(resolved_include or []),
+                *(
+                    resolve_course_id(
+                        client,
+                        query,
+                        interactive=interactive,
+                        include_test_zone=include_test_zone,
+                    )
+                    for query in course_queries
+                ),
+            ]))
+        resolved_exclude = list(exclude_ids)
+        if exclude_queries:
+            resolved_exclude = list(dict.fromkeys([
+                *resolved_exclude,
+                *(
+                    resolve_course_id(
+                        client,
+                        query,
+                        interactive=interactive,
+                        include_test_zone=include_test_zone,
+                    )
+                    for query in exclude_queries
+                ),
+            ]))
+        options = ArchiveOptions(
+            **settings,
+            course_ids=resolved_include,
+            exclude_course_ids=resolved_exclude,
+            progress_callback=None if args.quiet else lambda msg: print(msg, file=sys.stderr),
+        )
+        return run_archive_with_ui(client, options, quiet=args.quiet, json_output=args.json)
+
+    report = run_with_client(args, _run_archive)
 
     if args.json:
         _print_json(
@@ -435,7 +468,7 @@ def _cmd_announcements(args: argparse.Namespace) -> int:
         return 0
     interactive = is_interactive(args)
 
-    def _fetch(client: MoodleClient) -> tuple[int, dict[str, Any], str | None]:
+    def _fetch(client: MoodleClient) -> tuple[int, dict[str, Any], str | None, int | None, list[dict[str, Any]] | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
         data = get_course_announcements(
             client,
@@ -446,9 +479,29 @@ def _cmd_announcements(args: argparse.Namespace) -> int:
             all_pages=args.all_pages,
         )
         course_name = None if args.json else _course_display_name(client, course_id)
-        return course_id, data, course_name
+        if args.topic is not None:
+            discussions = data.get("discussions") or []
+            selected = resolve_item(
+                discussions,
+                args.topic or None,
+                interactive=interactive,
+                title=f"Select a discussion ({course_name or course_id})",
+                label_fn=lambda d: str(d.get("subject") or d.get("name") or d.get("discussion") or d.get("id") or "-"),
+                id_fn=lambda d: d.get("discussion") or d.get("id"),
+                kind="discussion",
+            )
+            did = int(selected.get("discussion") or selected.get("id"))
+            posts = get_discussion_posts(client, did)
+            return course_id, data, course_name, did, posts
+        return course_id, data, course_name, None, None
 
-    course_id, data, course_name = run_with_client(args, _fetch)
+    course_id, data, course_name, discussion_id, posts = run_with_client(args, _fetch)
+    if discussion_id is not None and posts is not None:
+        if args.json:
+            _print_json(posts)
+        else:
+            render_discussion_posts(posts, discussion_id=discussion_id)
+        return 0
     if args.json:
         _print_json(data)
     else:
@@ -479,22 +532,54 @@ def _cmd_assignments(args: argparse.Namespace) -> int:
 
 
 def _cmd_quizzes(args: argparse.Namespace) -> int:
-    if args.review is not None:
-        review = run_with_client(args, lambda client: get_attempt_review(client, args.review))
+    if args.review is not None and args.review.isdigit() and args.course is None:
+        attempt_id = int(args.review)
+        review = run_with_client(args, lambda client: get_attempt_review(client, attempt_id))
         if args.json:
             _print_json(review)
         else:
-            render_quiz_review(review, attempt_id=args.review)
+            render_quiz_review(review, attempt_id=attempt_id)
         return 0
     interactive = is_interactive(args)
 
-    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]], str | None]:
+    def _fetch(client: MoodleClient) -> tuple[int, list[dict[str, Any]], str | None, int | None, dict[str, Any] | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
         quizzes = get_course_quizzes(client, course_id, include_reviews=False)
         course_name = None if args.json else _course_display_name(client, course_id)
-        return course_id, quizzes, course_name
+        if args.review is not None:
+            quiz = resolve_item(
+                quizzes,
+                args.review or None,
+                interactive=interactive,
+                title=f"Select a quiz ({course_name or course_id})",
+                label_fn=lambda q: str(q.get("name") or q.get("id") or "-"),
+                id_fn=lambda q: q.get("id"),
+                kind="quiz",
+            )
+            attempts = quiz.get("attempts_list") or []
+            if not attempts:
+                raise E3Error(f"No attempts found for quiz {quiz.get('name') or quiz.get('id')}.")
+            attempt = resolve_item(
+                attempts,
+                None,
+                interactive=interactive,
+                title=f"Select an attempt ({quiz.get('name') or quiz.get('id')})",
+                label_fn=lambda a: f"#{a.get('attempt')} state={a.get('state')} sumgrades={a.get('sumgrades')}",
+                id_fn=lambda a: a.get("id"),
+                kind="attempt",
+            )
+            attempt_id = int(attempt["id"])
+            review = get_attempt_review(client, attempt_id)
+            return course_id, quizzes, course_name, attempt_id, review
+        return course_id, quizzes, course_name, None, None
 
-    course_id, quizzes, course_name = run_with_client(args, _fetch)
+    course_id, quizzes, course_name, attempt_id, review = run_with_client(args, _fetch)
+    if attempt_id is not None and review is not None:
+        if args.json:
+            _print_json(review)
+        else:
+            render_quiz_review(review, attempt_id=attempt_id)
+        return 0
     if args.json:
         _print_json(quizzes)
     else:
@@ -586,34 +671,38 @@ def _cmd_teaching_submissions(args: argparse.Namespace) -> int:
 
     def _fetch(client: MoodleClient) -> tuple[dict[str, Any], str | None, str | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
-        assign_id = args.assign_id
+        course_name = None if args.json else _course_display_name(client, course_id)
+        raw_assignment = args.assignment
         assign_name: str | None = None
-        if assign_id is None:
-            if not interactive:
-                raise E3Error("Assignment ID is required in non-interactive mode (--no-input).")
+        if raw_assignment is not None and raw_assignment.strip().isdigit():
+            assign_id = int(raw_assignment.strip())
+            if not args.json:
+                try:
+                    for assign in get_course_assignments(client, course_id, include_status=False):
+                        if assign.get("id") == assign_id:
+                            assign_name = assign.get("name") or None
+                            break
+                except E3Error:
+                    pass
+        else:
             assignments = get_course_assignments(client, course_id, include_status=False)
-            selected = select_option(
+            selected = resolve_item(
                 assignments,
-                title=f"Select an assignment (course {course_id})",
-                label_fn=lambda a: f"{a.get('id')} — {a.get('name') or '-'}",
+                raw_assignment,
+                interactive=interactive,
+                title=f"Select an assignment ({course_name or course_id})",
+                label_fn=lambda a: str(a.get("name") or a.get("id") or "-"),
+                id_fn=lambda a: a.get("id"),
+                kind="assignment",
             )
             assign_id = int(selected["id"])
             assign_name = selected.get("name") or None
-        elif not args.json:
-            try:
-                for assign in get_course_assignments(client, course_id, include_status=False):
-                    if assign.get("id") == assign_id:
-                        assign_name = assign.get("name") or None
-                        break
-            except E3Error:
-                pass
         bundle = get_assignment_teaching_bundle(
             client,
             course_id,
             assign_id,
             fetch_statuses=args.with_statuses,
         )
-        course_name = None if args.json else _course_display_name(client, course_id)
         return bundle, course_name, assign_name
 
     bundle, course_name, assign_name = run_with_client(args, _fetch)
@@ -710,6 +799,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_archive.add_argument("-o", "--output", help="Archive output directory")
     p_archive.add_argument("--workers", type=int, help="Max concurrent downloads (default: 4)")
     p_archive.add_argument("--config", type=Path, help="Load archive options from a TOML file")
+    p_archive.add_argument("--course", action="append", metavar="COURSE", help="Archive only matching course(s) (ID or query)")
+    p_archive.add_argument("--exclude-course", action="append", metavar="COURSE", help="Exclude matching course(s) (ID or query)")
     p_archive.add_argument("--exclude-course-id", type=int, action="append", help="Exclude course ID(s)")
     p_archive.add_argument("--course-id", type=int, action="append", help="Archive only specific course ID(s)")
     p_archive.add_argument("--full", action="store_true", help="Ignore incremental updates_since state")
@@ -768,6 +859,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ann.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
     p_ann.add_argument("--qa", action="store_true", help="Include general and Q&A forums")
     p_ann.add_argument("--posts", action="store_true", help="Include post contents")
+    p_ann.add_argument("--topic", nargs="?", const="", metavar="QUERY", help="Open posts for a discussion matching title (or pick interactively)")
     p_ann.add_argument("--discussion-id", type=int, help="Fetch posts for a single discussion")
     p_ann.add_argument("--include-expired", action="store_true", help="Include expired discussions")
     p_ann.add_argument("--all-pages", action="store_true", help="Fetch all discussion pages")
@@ -785,7 +877,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_auth_args(p_quiz)
     p_quiz.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
     p_quiz.add_argument("--attempts", action="store_true", help="Show attempt list per quiz")
-    p_quiz.add_argument("--review", type=int, metavar="ATTEMPT_ID", help="Read-only review for a single attempt")
+    p_quiz.add_argument("--review", nargs="?", const="", metavar="ATTEMPT_ID_OR_QUIZ", help="Read-only review by attempt ID, quiz name, or interactive selection")
     p_quiz.add_argument("--json", action="store_true", help="Output JSON")
     p_quiz.set_defaults(func=_cmd_quizzes)
 
@@ -815,7 +907,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_t_subs = teaching_sub.add_parser("submissions", help="List assignment submission bundle (teacher/TA)")
     _add_auth_args(p_t_subs)
     p_t_subs.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
-    p_t_subs.add_argument("assign_id", nargs="?", type=int, metavar="ASSIGN_ID", help="Assignment ID")
+    p_t_subs.add_argument("assignment", nargs="?", metavar="ASSIGNMENT", help="Assignment ID or name query")
     p_t_subs.add_argument("--with-statuses", action="store_true", help="Fetch per-student submission status details")
     p_t_subs.add_argument("--json", action="store_true", help="Output JSON")
     p_t_subs.set_defaults(func=_cmd_teaching_submissions)

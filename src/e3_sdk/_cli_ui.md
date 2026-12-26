@@ -13,6 +13,6 @@ Optional terminal presentation for CLI commands and external archive runners. Ri
 
 The live display serializes events from download workers and resets byte progress on retries. Status messages use `render_message` so warnings and errors are colored only on a TTY; redirected and machine-readable output stays plain.
 
-Human-readable views omit internal-only IDs (`mail` ID, `calendar` `cmid`, `materials` `cmid`, `quizzes` ID, roster/submissions `User ID`) and display resolved course/assignment names in `grades` overview and table titles when available (falling back to numeric IDs). IDs accepted directly as CLI arguments remain visible (`sites`, `courses`, `teaching courses`, `news`/`announcements` discussions, `assignments`, and quiz attempt IDs under `--attempts`).
+Human-readable views omit numeric database IDs across all tables (`courses`, `teaching courses`, `mail`, `calendar`, `news`, `announcements`, `materials`, `assignments`, `quizzes`, `roster`, `submissions`, and `grades` overview) and display resolved course/assignment names when available (falling back to numeric IDs). Only the human-readable site slug in `sites` (`--site <id>`) remains visible. `--json` output retains all IDs.
 
 The archive runner is imported only when the archive UI is invoked.

@@ -215,3 +215,47 @@ def resolve_course_id(
         output=output,
     )
     return selected.id
+
+
+def resolve_item(
+    items: Sequence[T],
+    query: str | None,
+    *,
+    interactive: bool,
+    title: str,
+    label_fn: Callable[[T], str],
+    id_fn: Callable[[T], Any] | None = None,
+    kind: str = "item",
+    input_fn: Callable[[str], str] = input,
+    output: Any = None,
+) -> T:
+    """Resolve an item by exact ID, subsequence query, or interactive selection."""
+    if not items:
+        raise E3Error(f"No {kind}s available.")
+    cleaned = query.strip() if query is not None else ""
+    if cleaned and cleaned.isdigit() and id_fn is not None:
+        exact = [item for item in items if str(id_fn(item)) == cleaned]
+        if len(exact) == 1:
+            return exact[0]
+    if not cleaned:
+        if len(items) == 1:
+            return items[0]
+        if not interactive:
+            raise E3Error(f"Multiple {kind}s available; pass a {kind} name or ID in non-interactive mode (--no-input).")
+        return select_option(items, title=title, label_fn=label_fn, input_fn=input_fn, output=output)
+
+    matches = [item for item in items if is_subsequence(cleaned, label_fn(item))]
+    if not matches:
+        raise E3Error(f"No {kind}s match {cleaned!r}.")
+    if len(matches) == 1:
+        return matches[0]
+    if not interactive:
+        preview = ", ".join(label_fn(item) for item in matches[:5])
+        raise E3Error(f"Multiple {kind}s match {cleaned!r}: {preview}. Pass a more specific query or ID.")
+    return select_option(
+        matches,
+        title=f"Multiple {kind}s match {cleaned!r}",
+        label_fn=label_fn,
+        input_fn=input_fn,
+        output=output,
+    )

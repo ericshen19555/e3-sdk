@@ -196,6 +196,11 @@ def test_announcements_list_and_single_discussion(monkeypatch, capsys):
     assert "TA" in out
     assert "See slide 5." in out
 
+    assert cli.main(["announcements", "42", "--topic", "hw1"]) == 0
+    out = capsys.readouterr().out
+    assert "TA" in out
+    assert "See slide 5." in out
+
     assert cli.main(["announcements"]) == 1
     assert "Course ID" in capsys.readouterr().err
 
@@ -241,7 +246,8 @@ def test_assignments_and_quizzes(monkeypatch, capsys):
     assert cli.main(["quizzes", "42", "--attempts"]) == 0
     out = capsys.readouterr().out
     assert "Midterm Quiz" in out
-    assert "id=500" in out
+    assert "#1 state=finished" in out
+    assert "id=500" not in out
 
     monkeypatch.setattr(
         cli,
@@ -253,6 +259,11 @@ def test_assignments_and_quizzes(monkeypatch, capsys):
         },
     )
     assert cli.main(["quizzes", "--review", "500"]) == 0
+    out = capsys.readouterr().out
+    assert "Quiz attempt 500" in out
+    assert "Correct" in out
+
+    assert cli.main(["quizzes", "42", "--review", "midterm"]) == 0
     out = capsys.readouterr().out
     assert "Quiz attempt 500" in out
     assert "Correct" in out
@@ -301,7 +312,9 @@ def test_teaching_subcommands(monkeypatch, capsys):
         lambda client, cids: {42: {"can_manage": True}},
     )
     assert cli.main(["teaching", "courses"]) == 0
-    assert "42" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "CS101 Algorithms" in out
+    assert "42" not in out
 
     monkeypatch.setattr(
         cli,
@@ -350,6 +363,11 @@ def test_teaching_subcommands(monkeypatch, capsys):
     assert "1140001" in out
     assert "95" in out
     assert "\n7 " not in out
+
+    assert cli.main(["teaching", "submissions", "42", "homew", "--with-statuses"]) == 0
+    out = capsys.readouterr().out
+    assert "1140001" in out
+    assert "95" in out
 
 
 def test_rich_tables_hide_internal_ids_and_show_names(monkeypatch, capsys):
