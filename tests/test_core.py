@@ -46,6 +46,7 @@ from e3_sdk.core import (
     get_site_preset,
     guess_extension,
     is_read_only,
+    is_same_site,
     is_video_filename,
     linkify_bare_urls,
     normalize_base_url,
@@ -117,6 +118,37 @@ def test_sites_and_normalization() -> None:
         normalize_base_url("http://e3p.nycu.edu.tw")
     with pytest.raises(InvalidSiteError):
         normalize_base_url("https://e3p.nycu.edu.tw/?foo=bar")
+
+
+def test_is_same_site() -> None:
+    root_base = "https://e3p.nycu.edu.tw"
+    sub_base = "https://moodle.nutn.edu.tw/moodle"
+
+    # Malformed ports return False instead of raising ValueError.
+    assert is_same_site("https://e3p.nycu.edu.tw:99999/x", root_base) is False
+    assert is_same_site("https://e3p.nycu.edu.tw:abc/x", root_base) is False
+
+    # Default port normalization and port mismatches.
+    assert is_same_site("https://e3p.nycu.edu.tw:443/x", root_base) is True
+    assert is_same_site("https://e3p.nycu.edu.tw:8443/x", root_base) is False
+
+    # Root-relative paths on subdirectory sites must stay under base_path.
+    assert is_same_site("/otherapp/file", sub_base) is False
+    assert is_same_site("/moodle/pluginfile.php/1", sub_base) is True
+    assert is_same_site("/moodle", sub_base) is True
+    assert is_same_site("/moodle/", sub_base) is True
+    assert is_same_site("/moodle2/x", sub_base) is False
+    assert is_same_site("/moodle/../otherapp/file", sub_base) is False
+    assert is_same_site("/moodle/a/../pluginfile.php/1", sub_base) is True
+    assert is_same_site("https://moodle.nutn.edu.tw/moodle/../otherapp/file", sub_base) is False
+
+    # Non-root relative URLs resolve against base_url and stay allowed.
+    assert is_same_site("pluginfile.php/1", sub_base) is True
+    assert is_same_site("?id=1", sub_base) is True
+
+    # Root deployment allows root-relative paths; protocol-relative cross-origin is rejected.
+    assert is_same_site("/otherapp/file", root_base) is True
+    assert is_same_site("//evil.example/moodle/x", sub_base) is False
 
 
 def test_encode_moodle_params() -> None:

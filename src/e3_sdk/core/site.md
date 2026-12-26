@@ -12,7 +12,7 @@ Adapted from EM3 commit `bca683c05101d1ab11494aab4adf8e5e6ba99d2d`:
 - **Strict validation**: Rejects query strings, fragments, and embedded credentials with `InvalidSiteError` instead of silently stripping them.
 - **HTTPS-only**: Enforces HTTPS with no localhost HTTP exception.
 - **Headless core**: Drops UI localization and `siteName()` logic.
-- **Canonical comparisons**: Lowercases hostnames, normalizes default port `:443`, and requires matching origin + subdirectory path prefix in `is_same_site`.
+- **Canonical comparisons**: Lowercases hostnames, normalizes default port `:443`, validates `target.port` (returning `False` on malformed ports), and requires matching origin + normalized subdirectory path prefix (via `posixpath.normpath`) in `is_same_site`. Root-relative URLs (leading `/`) must stay within the base path prefix, while non-root relative URLs resolve against `base_url` and stay allowed.
 
 ## Moodle 4.5 Quirks
 

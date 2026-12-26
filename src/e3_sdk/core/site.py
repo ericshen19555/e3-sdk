@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import re
 from urllib.parse import urlsplit, urlunsplit
 
@@ -99,22 +100,27 @@ def is_same_site(url: str, base_url: str) -> bool:
     base_parsed = urlsplit(normalized)
     try:
         target = urlsplit(url.strip())
+        target_port = target.port
     except ValueError:
         return False
 
-    if not target.scheme and not target.netloc:
-        # Relative URL resolves against base_url.
-        return True
-    if target.scheme.lower() != base_parsed.scheme:
-        return False
-    target_netloc = target.netloc.lower()
-    if target.port == 443 and target.hostname:
-        host = f"[{target.hostname.lower()}]" if ":" in target.hostname else target.hostname.lower()
-        target_netloc = host
-    if target_netloc != base_parsed.netloc:
-        return False
-
     base_path = base_parsed.path.rstrip("/")
-    if not base_path:
-        return True
-    return target.path == base_path or target.path.startswith(f"{base_path}/")
+
+    if not target.scheme and not target.netloc:
+        if not base_path or not target.path.startswith("/"):
+            # Relative URL resolves against base_url.
+            return True
+    else:
+        if target.scheme.lower() != base_parsed.scheme:
+            return False
+        target_netloc = target.netloc.lower()
+        if target_port == 443 and target.hostname:
+            host = f"[{target.hostname.lower()}]" if ":" in target.hostname else target.hostname.lower()
+            target_netloc = host
+        if target_netloc != base_parsed.netloc:
+            return False
+        if not base_path:
+            return True
+
+    target_path = posixpath.normpath(target.path)
+    return target_path == base_path or target_path.startswith(f"{base_path}/")
