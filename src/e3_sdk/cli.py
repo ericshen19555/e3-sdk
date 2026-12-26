@@ -931,6 +931,28 @@ def _cmd_cache_clear(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_schedule_install(args: argparse.Namespace) -> int:
+    from e3_sdk._cli_schedule import install_schedule
+
+    return install_schedule(
+        every=args.every,
+        config_path=args.config,
+        env_file=args.env_file,
+    )
+
+
+def _cmd_schedule_status(_args: argparse.Namespace) -> int:
+    from e3_sdk._cli_schedule import schedule_status
+
+    return schedule_status()
+
+
+def _cmd_schedule_uninstall(_args: argparse.Namespace) -> int:
+    from e3_sdk._cli_schedule import uninstall_schedule
+
+    return uninstall_schedule()
+
+
 def _add_auth_args(parser: argparse.ArgumentParser) -> None:
     _add_site_args(parser)
     parser.add_argument("--token", help="Moodle mobile token (or E3_TOKEN env)")
@@ -1044,6 +1066,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_archive.add_argument("--quiet", action="store_true", help="Suppress progress output")
     p_archive.add_argument("--json", action="store_true", help="Print JSON summary report")
     p_archive.set_defaults(func=_cmd_archive)
+
+    p_schedule = sub.add_parser("schedule", help="Install, inspect, or remove periodic background archive sync")
+    schedule_sub = p_schedule.add_subparsers(dest="schedule_command", required=True)
+    p_sched_install = schedule_sub.add_parser("install", help="Install a periodic background archive schedule")
+    p_sched_install.add_argument("--every", default="30m", help="Sync interval (e.g. 30m, 2h, 1d; default: 30m)")
+    p_sched_install.add_argument("--config", type=Path, help="Optional archive TOML config path to forward")
+    p_sched_install.add_argument("--env-file", type=Path, help="Optional env file path to forward")
+    p_sched_install.set_defaults(func=_cmd_schedule_install)
+    p_sched_status = schedule_sub.add_parser("status", help="Show the installed schedule status")
+    p_sched_status.set_defaults(func=_cmd_schedule_status)
+    p_sched_uninstall = schedule_sub.add_parser("uninstall", help="Remove the installed schedule")
+    p_sched_uninstall.set_defaults(func=_cmd_schedule_uninstall)
 
     p_ws = sub.add_parser("ws", help="Call a read-only Moodle Web Service function directly")
     _add_auth_args(p_ws)
