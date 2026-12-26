@@ -25,6 +25,7 @@ import sys
 import termios
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -47,6 +48,7 @@ if HAS_RICH:
     from rich.console import Console, Group
     from rich.layout import Layout
     from rich.live import Live
+    from rich.markdown import Heading, Markdown
     from rich.panel import Panel
     from rich.progress import (
         BarColumn,
@@ -59,12 +61,51 @@ if HAS_RICH:
         TimeRemainingColumn,
         TransferSpeedColumn,
     )
+    from rich.segment import Segment
     from rich.table import Table
     from rich.text import Text
+
+    class _CompactHeading(Heading):
+        """Left-aligned compact Markdown heading that avoids oversized H1 boxes."""
+
+        LEVEL_ALIGN = {f"h{i}": "left" for i in range(1, 7)}
+        _STYLES: dict[str, str] = {
+            "h1": "bold cyan underline",
+            "h2": "bold cyan",
+            "h3": "bold",
+            "h4": "bold dim",
+            "h5": "dim",
+            "h6": "dim italic",
+        }
+
+        def __rich_console__(self, console: Console, options: Any) -> Any:
+            text = self.text.copy()
+            text.justify = "left"
+            text.stylize(self._STYLES.get(self.tag, "bold"))
+            yield text
+
+    class _PreviewMarkdown(Markdown):
+        """Markdown renderable using compact headings for narrow preview panes."""
+
+        elements = {**Markdown.elements, "heading_open": _CompactHeading}
+
+    class _SegmentLines:
+        """Rich renderable yielding pre-rendered, width-clamped segment lines."""
+
+        def __init__(self, lines: Sequence[list[Segment]]) -> None:
+            self._lines = lines
+
+        def __rich_console__(self, console: Console, options: Any) -> Any:
+            nl = Segment.line()
+            for idx, line in enumerate(self._lines):
+                if idx:
+                    yield nl
+                yield from line
 
 _TAIPEI_TZ = timezone(timedelta(hours=8))
 _DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads"
 _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+_PREVIEW_CACHE_MAX = 32
 
 
 class _AsyncVfsLoader:
@@ -383,6 +424,7 @@ class BrowserState:
     filtering: bool = False
     preview_scroll: int = 0
     wide_preview: bool = False
+    raw_preview: bool = False
     show_help: bool = False
     status: str = ""
     pending_action: str | None = None
@@ -390,6 +432,9 @@ class BrowserState:
     spinner_tick: int = 0
     _entries_cache: dict[str, list[VfsNode]] = field(default_factory=dict, repr=False)
     _errors: dict[str, str] = field(default_factory=dict, repr=False)
+    _preview_render_cache: OrderedDict[tuple[str, int, str | None, bool], list[list[Any]]] = field(
+        default_factory=OrderedDict, repr=False
+    )
 
     def __post_init__(self) -> None:
         if not self.stack:
@@ -676,6 +721,11 @@ class BrowserState:
         if key == "TAB":
             self.wide_preview = not self.wide_preview
             return None
+        if key == "m":
+            self.raw_preview = not self.raw_preview
+            self.preview_scroll = 0
+            self.status = "Preview: raw text" if self.raw_preview else "Preview: Markdown"
+            return None
         if key in ("PGDN", "J"):
             self.scroll_preview(8)
             return None
@@ -769,6 +819,7 @@ def _help_text() -> str:
         "  g / G             Jump to top / bottom\n"
         "  J/K or PgDn/PgUp  Scroll preview pane\n"
         "  Tab               Toggle wide preview\n"
+        "  m                 Toggle raw / Markdown preview\n"
         "\n"
         "Search & Selection\n"
         "  /                 Filter current folder (subsequence)\n"
@@ -784,6 +835,43 @@ def _help_text() -> str:
         "  ?                 Toggle this help\n"
         "  q / Ctrl-C        Quit\n"
     )
+
+
+def _should_render_markdown(node: VfsNode, text: str) -> bool:
+    """Return True when *text* for *node* should be rendered as Markdown."""
+    if not text.strip() or text.startswith("Preview unavailable:"):
+        return False
+    if (
+        node.kind == "meta"
+        or node.label.casefold().endswith(".json")
+        or node.rel_path.casefold().endswith(".json")
+    ):
+        return False
+    return True
+
+
+def _render_markdown_lines(
+    text: str,
+    width: int,
+    console: Console,
+    cache: OrderedDict[tuple[str, int, str | None, bool], list[list[Segment]]] | None = None,
+) -> list[list[Segment]]:
+    """Off-screen render Markdown *text* into width-clamped Rich segment lines with LRU caching."""
+    max_w = max(8, width)
+    key = (text, max_w, console.color_system, console.no_color)
+    if cache is not None and key in cache:
+        cache.move_to_end(key)
+        return cache[key]
+    md = _PreviewMarkdown(text, hyperlinks=True)
+    raw_lines = console.render_lines(md, options=console.options.update_width(max_w), pad=False)
+    clamped = [Segment.adjust_line_length(line, max_w, pad=False) for line in raw_lines]
+    if not clamped:
+        clamped = [[]]
+    if cache is not None:
+        cache[key] = clamped
+        while len(cache) > _PREVIEW_CACHE_MAX:
+            cache.popitem(last=False)
+    return clamped
 
 
 def _wrap_visual_lines(text: str, width: int) -> list[str]:
@@ -904,21 +992,44 @@ def _render_rich(state: BrowserState, console: Console) -> Layout:
         )
     else:
         right_inner_w = max(8, right_w - 4)  # panel borders + padding(0, 1)
-        preview_lines = _wrap_visual_lines(state.current_preview_text(), right_inner_w)
-        max_scroll = max(0, len(preview_lines) - inner_h)
-        if state.preview_scroll > max_scroll:
-            state.preview_scroll = max_scroll
-        visible_preview = preview_lines[state.preview_scroll : state.preview_scroll + inner_h]
         target = state.highlighted or state.current_node
+        preview_text = state.current_preview_text()
+        use_markdown = (not state.raw_preview) and _should_render_markdown(target, preview_text)
+        preview_body: Any | None = None
+        total_lines = 0
+        max_scroll = 0
+        if use_markdown:
+            try:
+                md_lines = _render_markdown_lines(
+                    preview_text, right_inner_w, console, state._preview_render_cache
+                )
+                total_lines = len(md_lines)
+                max_scroll = max(0, total_lines - inner_h)
+                if state.preview_scroll > max_scroll:
+                    state.preview_scroll = max_scroll
+                visible_md = md_lines[state.preview_scroll : state.preview_scroll + inner_h]
+                preview_body = _SegmentLines(visible_md)
+            except Exception:
+                preview_body = None
+        if preview_body is None:
+            preview_lines = _wrap_visual_lines(preview_text, right_inner_w)
+            total_lines = len(preview_lines)
+            max_scroll = max(0, total_lines - inner_h)
+            if state.preview_scroll > max_scroll:
+                state.preview_scroll = max_scroll
+            visible_preview = preview_lines[state.preview_scroll : state.preview_scroll + inner_h]
+            preview_body = Text("\n".join(visible_preview), no_wrap=True)
         loading_preview = state.is_loading_preview(target)
         raw_preview_title = f"Preview: {target.label}"
+        if state.raw_preview:
+            raw_preview_title += " [RAW]"
         if loading_preview:
             raw_preview_title += " (loading...)"
         elif max_scroll > 0:
-            raw_preview_title += f" ({state.preview_scroll + 1}/{len(preview_lines)})"
+            raw_preview_title += f" ({state.preview_scroll + 1}/{total_lines})"
         preview_title = _truncate_cells(raw_preview_title, max(8, right_w - 6))
         preview_panel = Panel(
-            Text("\n".join(visible_preview), no_wrap=True),
+            preview_body,
             title=preview_title,
             border_style="blue",
             padding=(0, 1),
