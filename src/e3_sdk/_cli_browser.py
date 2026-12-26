@@ -17,13 +17,15 @@
 from __future__ import annotations
 
 import os
+import queue
 import select
 import shutil
 import signal
 import sys
 import termios
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -62,6 +64,259 @@ if HAS_RICH:
 
 _TAIPEI_TZ = timezone(timedelta(hours=8))
 _DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads"
+_SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+
+class _AsyncVfsLoader:
+    """Non-blocking background loader for VFS directory listings, previews, and preloads.
+
+    Directory listings run FIFO on one daemon thread. Previews use a
+    latest-wins debounced slot on a second daemon thread so rapidly scrolling
+    past items skips intermediate network requests. Windowed batch preloads use
+    a third single-slot latest-wins worker with a longer pause debounce so
+    continuous scrolling never builds a request queue.
+    """
+
+    def __init__(
+        self,
+        *,
+        client: Any = None,
+        preview_debounce: float = 0.08,
+        preload_debounce: float = 0.25,
+    ) -> None:
+        self._client = client
+        self._preview_debounce = max(0.0, float(preview_debounce))
+        self._preload_debounce = max(0.0, float(preload_debounce))
+        self._lock = threading.Lock()
+        self._dirty = threading.Event()
+        self._stopped = False
+
+        self._dir_queue: queue.Queue[tuple[VfsNode, int, bool] | None] = queue.Queue()
+        self._dir_versions: dict[str, int] = {}
+        self._dir_results: dict[str, list[VfsNode]] = {}
+        self._dir_errors: dict[str, str] = {}
+        self._dir_inflight: set[str] = set()
+
+        self._prev_cond = threading.Condition(self._lock)
+        self._prev_versions: dict[str, int] = {}
+        self._prev_results: dict[str, str] = {}
+        self._prev_errors: dict[str, str] = {}
+        self._prev_inflight: set[str] = set()
+        self._desired_preview: tuple[VfsNode, int, bool, float] | None = None
+
+        self._preload_cond = threading.Condition(self._lock)
+        self._desired_preload: tuple[list[tuple[str, dict[str, Any]]], float] | None = None
+
+        self._dir_thread = threading.Thread(
+            target=self._dir_worker, name="e3-vfs-dir", daemon=True
+        )
+        self._prev_thread = threading.Thread(
+            target=self._preview_worker, name="e3-vfs-preview", daemon=True
+        )
+        self._preload_thread = threading.Thread(
+            target=self._preload_worker, name="e3-vfs-preload", daemon=True
+        )
+        self._dir_thread.start()
+        self._prev_thread.start()
+        self._preload_thread.start()
+
+    def _run_with_refresh(self, refresh: bool, fn: Callable[[], Any]) -> Any:
+        if refresh and self._client is not None and hasattr(self._client, "bypass_cache"):
+            with self._client.bypass_cache():
+                return fn()
+        return fn()
+
+    def _dir_worker(self) -> None:
+        while True:
+            item = self._dir_queue.get()
+            if item is None:
+                return
+            node, version, refresh = item
+            try:
+                entries = self._run_with_refresh(
+                    refresh, lambda: node.load_children(refresh=refresh)
+                )
+                err: str | None = None
+            except E3Error as exc:
+                entries = []
+                err = str(exc)
+            except Exception as exc:  # pragma: no cover - defensive guard
+                entries = []
+                err = str(exc)
+            with self._lock:
+                if self._dir_versions.get(node.id, 0) == version:
+                    self._dir_inflight.discard(node.id)
+                    if err is not None:
+                        self._dir_errors[node.id] = err
+                        self._dir_results.pop(node.id, None)
+                    else:
+                        self._dir_results[node.id] = entries
+                        self._dir_errors.pop(node.id, None)
+                    self._dirty.set()
+                self._preload_cond.notify()
+
+    def _preview_worker(self) -> None:
+        while True:
+            with self._prev_cond:
+                while not self._stopped and self._desired_preview is None:
+                    self._prev_cond.wait()
+                if self._stopped:
+                    return
+                node, version, refresh, requested_at = self._desired_preview  # type: ignore[misc]
+                wait = self._preview_debounce - (time.monotonic() - requested_at)
+                if wait > 0:
+                    self._prev_cond.wait(timeout=wait)
+                    continue
+                self._desired_preview = None
+                if self._prev_versions.get(node.id, 0) != version:
+                    continue
+                self._prev_inflight.add(node.id)
+            try:
+                text = self._run_with_refresh(
+                    refresh, lambda: node.load_preview(refresh=refresh)
+                )
+                err: str | None = None
+            except E3Error as exc:
+                text = ""
+                err = f"Preview unavailable: {exc}"
+            except Exception as exc:  # pragma: no cover - defensive guard
+                text = ""
+                err = f"Preview unavailable: {exc}"
+            with self._lock:
+                if self._prev_versions.get(node.id, 0) == version:
+                    self._prev_inflight.discard(node.id)
+                    if err is not None:
+                        self._prev_errors[node.id] = err
+                        self._prev_results.pop(node.id, None)
+                    else:
+                        self._prev_results[node.id] = text
+                        self._prev_errors.pop(node.id, None)
+                    self._dirty.set()
+                self._preload_cond.notify()
+
+    def _preload_worker(self) -> None:
+        while True:
+            with self._preload_cond:
+                while not self._stopped and self._desired_preload is None:
+                    self._preload_cond.wait()
+                if self._stopped:
+                    return
+                if self._dir_inflight or self._prev_inflight or self._desired_preview is not None:
+                    self._preload_cond.wait(timeout=0.05)
+                    continue
+                reqs, requested_at = self._desired_preload  # type: ignore[misc]
+                wait = self._preload_debounce - (time.monotonic() - requested_at)
+                if wait > 0:
+                    self._preload_cond.wait(timeout=wait)
+                    continue
+                self._desired_preload = None
+            if not reqs or self._client is None or not hasattr(self._client, "call_many_safe"):
+                continue
+            try:
+                self._client.call_many_safe(reqs)
+            except Exception:
+                pass
+
+    def schedule_preload(self, requests: Sequence[tuple[str, dict[str, Any]]]) -> None:
+        if not requests or self._client is None or not hasattr(self._client, "call_many_safe"):
+            return
+        deduped: list[tuple[str, dict[str, Any]]] = []
+        seen: set[tuple[str, str]] = set()
+        for fn, params in requests:
+            key = (fn, repr(sorted((params or {}).items())))
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append((fn, dict(params) if params else {}))
+            if len(deduped) >= 12:
+                break
+        if not deduped:
+            return
+        with self._preload_cond:
+            self._desired_preload = (deduped, time.monotonic())
+            self._preload_cond.notify()
+
+    def notify_revalidated(self) -> None:
+        self._dirty.set()
+
+    def get_children_state(self, node: VfsNode) -> tuple[str, list[VfsNode], str | None]:
+        if not node.is_dir or node.children_loader is None:
+            return ("ready", [], None)
+        with self._lock:
+            if node.id in self._dir_results:
+                return ("ready", list(self._dir_results[node.id]), None)
+            if node.id in self._dir_errors:
+                return ("error", [], self._dir_errors[node.id])
+            if node._children_cache is not None and node.id not in self._dir_inflight:
+                return ("ready", list(node._children_cache), None)
+            if node.id not in self._dir_inflight:
+                version = self._dir_versions.get(node.id, 0)
+                self._dir_inflight.add(node.id)
+                self._dir_queue.put((node, version, False))
+            return ("loading", [], None)
+
+    def request_children(self, node: VfsNode, *, refresh: bool = True) -> None:
+        if not node.is_dir or node.children_loader is None:
+            return
+        with self._lock:
+            version = self._dir_versions.get(node.id, 0) + 1
+            self._dir_versions[node.id] = version
+            self._dir_results.pop(node.id, None)
+            self._dir_errors.pop(node.id, None)
+            self._dir_inflight.add(node.id)
+            self._dir_queue.put((node, version, refresh))
+            self._dirty.set()
+
+    def get_preview_state(self, node: VfsNode) -> tuple[str, str]:
+        if node.preview_loader is None:
+            return ("ready", node.default_preview())
+        with self._prev_cond:
+            if node.id in self._prev_results:
+                return ("ready", self._prev_results[node.id])
+            if node.id in self._prev_errors:
+                return ("error", self._prev_errors[node.id])
+            if node._preview_cache is not None and node.id not in self._prev_inflight:
+                return ("ready", node._preview_cache)
+            if node.id not in self._prev_inflight:
+                if self._desired_preview is None or self._desired_preview[0].id != node.id:
+                    version = self._prev_versions.get(node.id, 0)
+                    self._desired_preview = (node, version, False, time.monotonic())
+                    self._prev_cond.notify()
+            return ("loading", "")
+
+    def request_preview(self, node: VfsNode, *, refresh: bool = True) -> None:
+        if node.preview_loader is None:
+            return
+        with self._prev_cond:
+            version = self._prev_versions.get(node.id, 0) + 1
+            self._prev_versions[node.id] = version
+            self._prev_results.pop(node.id, None)
+            self._prev_errors.pop(node.id, None)
+            self._prev_inflight.discard(node.id)
+            self._desired_preview = (node, version, refresh, time.monotonic())
+            self._prev_cond.notify()
+            self._dirty.set()
+
+    def has_active_loads(self) -> bool:
+        with self._lock:
+            return bool(
+                self._dir_inflight or self._prev_inflight or self._desired_preview is not None
+            )
+
+    def consume_dirty(self) -> bool:
+        if self._dirty.is_set():
+            self._dirty.clear()
+            return True
+        return False
+
+    def close(self) -> None:
+        with self._prev_cond:
+            self._stopped = True
+            self._desired_preview = None
+            self._desired_preload = None
+            self._prev_cond.notify_all()
+            self._preload_cond.notify_all()
+        self._dir_queue.put(None)
 
 
 def _fmt_short_date(ts: int | None) -> str:
@@ -131,12 +386,17 @@ class BrowserState:
     show_help: bool = False
     status: str = ""
     pending_action: str | None = None
+    loader: _AsyncVfsLoader | None = field(default=None, repr=False)
+    spinner_tick: int = 0
     _entries_cache: dict[str, list[VfsNode]] = field(default_factory=dict, repr=False)
     _errors: dict[str, str] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if not self.stack:
             self.stack.append(_Frame(node=self.root))
+
+    def spinner_char(self) -> str:
+        return _SPINNER_FRAMES[self.spinner_tick % len(_SPINNER_FRAMES)]
 
     @property
     def frame(self) -> _Frame:
@@ -150,8 +410,41 @@ class BrowserState:
     def breadcrumbs(self) -> str:
         return " / ".join(f.node.label for f in self.stack)
 
+    def is_loading_entries(self) -> bool:
+        if self.loader is None:
+            return False
+        status, _, _ = self.loader.get_children_state(self.current_node)
+        return status == "loading"
+
+    def is_loading_preview(self, target: VfsNode | None = None) -> bool:
+        if self.loader is None:
+            return False
+        node = target if target is not None else (self.highlighted or self.current_node)
+        status, _ = self.loader.get_preview_state(node)
+        return status == "loading"
+
     def raw_entries(self, *, refresh: bool = False) -> list[VfsNode]:
         node = self.current_node
+        if self.loader is not None:
+            if refresh:
+                self._entries_cache.pop(node.id, None)
+                self._errors.pop(node.id, None)
+                self.loader.request_children(node, refresh=True)
+                return []
+            status, entries, err = self.loader.get_children_state(node)
+            if status == "ready":
+                self._errors.pop(node.id, None)
+                prev_cached = self._entries_cache.get(node.id)
+                self._entries_cache[node.id] = entries
+                if prev_cached is None:
+                    self._schedule_window_preload(entries)
+                return entries
+            if status == "error":
+                self._errors[node.id] = err or "Failed to load"
+                self._entries_cache[node.id] = []
+                return []
+            self._errors.pop(node.id, None)
+            return []
         if refresh or node.id not in self._entries_cache:
             self._errors.pop(node.id, None)
             try:
@@ -189,6 +482,24 @@ class BrowserState:
         self.clamp_cursor()
         return entries[self.frame.cursor]
 
+    def _schedule_window_preload(self, entries: list[VfsNode] | None = None) -> None:
+        if self.loader is None:
+            return
+        if entries is None:
+            entries = self._entries_cache.get(self.current_node.id)
+        if not entries:
+            return
+        cur = max(0, min(self.frame.cursor, len(entries) - 1))
+        start = max(0, cur - 5)
+        end = min(len(entries), cur + 6)
+        reqs = [
+            n.preload_request
+            for n in entries[start:end]
+            if n.preload_request is not None
+        ]
+        if reqs:
+            self.loader.schedule_preload(reqs)
+
     def move(self, delta: int) -> None:
         entries = self.current_entries()
         if not entries:
@@ -197,18 +508,21 @@ class BrowserState:
         if new_cursor != self.frame.cursor:
             self.frame.cursor = new_cursor
             self.preview_scroll = 0
+            self._schedule_window_preload(entries)
 
     def jump_top(self) -> None:
         if self.frame.cursor != 0:
             self.frame.cursor = 0
             self.frame.scroll = 0
             self.preview_scroll = 0
+            self._schedule_window_preload()
 
     def jump_bottom(self) -> None:
         entries = self.current_entries()
         if entries:
             self.frame.cursor = len(entries) - 1
             self.preview_scroll = 0
+            self._schedule_window_preload(entries)
 
     def enter(self) -> None:
         target = self.highlighted
@@ -232,7 +546,19 @@ class BrowserState:
             self.status = ""
 
     def refresh(self) -> None:
+        target = self.highlighted
         self.current_node.clear_cache()
+        if self.loader is not None:
+            self._entries_cache.pop(self.current_node.id, None)
+            self._errors.pop(self.current_node.id, None)
+            self.loader.request_children(self.current_node, refresh=True)
+            if target is not None and not target.is_dir and target.preview_loader is not None:
+                target.clear_cache()
+                self.loader.request_preview(target, refresh=True)
+            self.clamp_cursor()
+            self.preview_scroll = 0
+            self.status = "Refreshing..."
+            return
         self.raw_entries(refresh=True)
         self.clamp_cursor()
         self.preview_scroll = 0
@@ -278,6 +604,11 @@ class BrowserState:
 
     def current_preview_text(self) -> str:
         target = self.highlighted or self.current_node
+        if self.loader is not None:
+            status, payload = self.loader.get_preview_state(target)
+            if status == "loading":
+                return f"{target.default_preview()}\n\n{self.spinner_char()} Loading preview..."
+            return payload
         try:
             return target.load_preview()
         except E3Error as exc:
@@ -579,8 +910,11 @@ def _render_rich(state: BrowserState, console: Console) -> Layout:
             state.preview_scroll = max_scroll
         visible_preview = preview_lines[state.preview_scroll : state.preview_scroll + inner_h]
         target = state.highlighted or state.current_node
+        loading_preview = state.is_loading_preview(target)
         raw_preview_title = f"Preview: {target.label}"
-        if max_scroll > 0:
+        if loading_preview:
+            raw_preview_title += " (loading...)"
+        elif max_scroll > 0:
             raw_preview_title += f" ({state.preview_scroll + 1}/{len(preview_lines)})"
         preview_title = _truncate_cells(raw_preview_title, max(8, right_w - 6))
         preview_panel = Panel(
@@ -604,9 +938,16 @@ def _render_rich(state: BrowserState, console: Console) -> Layout:
             window = entries[state.frame.scroll : state.frame.scroll + inner_h]
 
             list_lines: list[Text] = []
+            loading_entries = state.is_loading_entries()
             if state.current_error:
                 msg = _truncate_cells(f"Error: {state.current_error}", left_inner_w)
                 list_lines.append(Text(msg, style="bold red", no_wrap=True))
+            elif loading_entries:
+                msg = _truncate_cells(
+                    f"{state.spinner_char()} Loading {state.current_node.label}...",
+                    left_inner_w,
+                )
+                list_lines.append(Text(msg, style="bold cyan", no_wrap=True))
             elif not entries:
                 empty_msg = "(no matches)" if state.frame.filter_query else "(empty)"
                 list_lines.append(Text(empty_msg, style="dim", no_wrap=True))
@@ -643,9 +984,12 @@ def _render_rich(state: BrowserState, console: Console) -> Layout:
                     list_lines.append(line)
 
             list_body = Text("\n").join(list_lines) if list_lines else Text("")
-            list_title = _truncate_cells(
-                f"{state.current_node.label} ({len(entries)})", max(8, left_w - 6)
+            list_title_raw = (
+                f"{state.current_node.label} (loading...)"
+                if loading_entries
+                else f"{state.current_node.label} ({len(entries)})"
             )
+            list_title = _truncate_cells(list_title_raw, max(8, left_w - 6))
             layout["body"].split_row(
                 Layout(
                     Panel(
@@ -849,7 +1193,15 @@ def run_browser(
     output_dir: Path | None = None,
 ) -> int:
     """Launch the interactive filesystem browser rooted at *root*."""
-    state = BrowserState(root=root, output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR)
+    loader = _AsyncVfsLoader(client=client) if HAS_RICH else None
+    prev_allow_stale: bool | None = None
+    prev_on_revalidate: Any = None
+    if loader is not None and hasattr(client, "allow_stale"):
+        prev_allow_stale = bool(client.allow_stale)
+        prev_on_revalidate = getattr(client, "on_revalidate", None)
+        client.allow_stale = True
+        client.on_revalidate = lambda _key: loader.notify_revalidated()
+    state = BrowserState(root=root, output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR, loader=loader)
     if not HAS_RICH:
         return _run_plain_browser(client, state)
 
@@ -875,9 +1227,8 @@ def run_browser(
                 auto_refresh=False,
                 refresh_per_second=15,
             ) as live:
-                live.update(_render_rich(state, console), refresh=True)
                 while True:
-                    key = _read_key(fd, timeout=0.1)
+                    key = _read_key(fd, timeout=0.08)
                     cur_size = shutil.get_terminal_size((console.size.width, console.size.height))
                     if resized.is_set() or cur_size != last_size:
                         resized.clear()
@@ -885,12 +1236,20 @@ def run_browser(
                         console.clear()
                         live.update(_render_rich(state, console), refresh=True)
                     if key is None:
+                        dirty = loader is not None and loader.consume_dirty()
+                        active = loader is not None and loader.has_active_loads()
+                        if active:
+                            state.spinner_tick += 1
+                        if dirty or active:
+                            live.update(_render_rich(state, console), refresh=True)
                         continue
                     if key == "EOF":
                         return 0
                     action = state.handle_key(key)
                     if action is not None:
                         break
+                    if loader is not None and loader.consume_dirty():
+                        pass
                     live.update(_render_rich(state, console), refresh=True)
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
             if action == "quit":
@@ -900,5 +1259,10 @@ def run_browser(
             elif action == "download_batch":
                 _run_download_action(client, state, batch=True, console=console)
     finally:
+        if loader is not None:
+            loader.close()
+        if prev_allow_stale is not None and hasattr(client, "allow_stale"):
+            client.allow_stale = prev_allow_stale
+            client.on_revalidate = prev_on_revalidate
         signal.signal(signal.SIGWINCH, old_sigwinch)
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)

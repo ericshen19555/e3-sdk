@@ -11,4 +11,6 @@ Read-only virtual filesystem (`VfsNode`) and selective batch exporter for the in
 ## Design Decisions & Trade-offs
 
 - **Lazy tree matching archive coverage**: Exposes `CourseArchiver` domains plus actionable/upcoming calendar events as lazy `VfsNode` entries with on-demand Markdown previews to avoid eager network fetches.
+- **Inline 0-reply discussions & deferred roles**: Discussion nodes render directly from list payloads when `"message"` is present and `numreplies == 0` (avoiding redundant `mod_forum_get_discussion_posts` calls), `site_news` loads with `include_posts=False`, and course previews omit `get_user_course_roles` until roles have been loaded inside the course.
+- **Preload hints**: Nodes whose preview requires a WS call expose `preload_request` so the TUI browser can batch-preload a small pause-debounced window around the cursor without coupling VFS nodes to caching or threading.
 - **Shared archive primitives**: Reuses `ConcurrentDownloader`, `html_to_markdown`, `extract_pluginfile_urls`, `sanitize_filename`, and `deduplicate_filename` so selective exports stay collision-safe and consistent with full archives.

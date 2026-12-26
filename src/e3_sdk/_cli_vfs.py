@@ -185,6 +185,7 @@ class VfsNode:
     children_loader: Callable[[], list[VfsNode]] | None = None
     preview_loader: Callable[[], str] | None = None
     export_collector: Callable[[Path], ExportPlan] | None = None
+    preload_request: tuple[str, dict[str, Any]] | None = None
     meta: dict[str, Any] = field(default_factory=dict)
 
     _children_cache: list[VfsNode] | None = field(default=None, init=False, repr=False)
@@ -556,6 +557,11 @@ def _material_item_node(
         children_loader=_children if has_children else None,
         preview_loader=_preview_item,
         export_collector=_export_item,
+        preload_request=(
+            ("mod_page_get_pages_by_courses", {"courseids": [course_id]})
+            if item.modname == "page"
+            else None
+        ),
     )
 
 
@@ -646,7 +652,7 @@ def _discussion_to_md(
         "",
     ])
     flat = flatten_thread(posts) if posts else []
-    if not flat and disc.get("message"):
+    if not flat and (disc.get("message") or disc.get("attachments")):
         flat = [disc]
     used_assets: set[str] = set()
     for post in flat:
@@ -694,11 +700,15 @@ def _discussion_node(client: MoodleClient, disc: dict[str, Any], *, prefix: str,
     ts = int(disc.get("post_time") or disc.get("timestart") or disc.get("created") or 0) or None
     posts_cache: dict[str, list[dict[str, Any]]] = {}
 
+    has_inline_complete = "message" in disc and int(disc.get("numreplies") or 0) == 0
+
     def _get_posts() -> list[dict[str, Any]]:
         if "posts" not in posts_cache:
             raw = disc.get("posts")
             if raw:
                 posts_cache["posts"] = list(raw)
+            elif has_inline_complete:
+                posts_cache["posts"] = []
             elif disc_id:
                 posts_cache["posts"] = get_discussion_posts(client, disc_id)
             else:
@@ -717,6 +727,15 @@ def _discussion_node(client: MoodleClient, disc: dict[str, Any], *, prefix: str,
         md = _discussion_to_md(client, disc, posts, md_dir=dest_root, assets_dir=assets_dir, tasks=tasks)
         return ExportPlan(downloads=tasks, generated=[GeneratedFile(md_path, md)])
 
+    preload_req: tuple[str, dict[str, Any]] | None = (
+        (
+            "mod_forum_get_discussion_posts",
+            {"discussionid": disc_id, "sortby": "created", "sortdirection": "ASC"},
+        )
+        if not disc.get("posts") and not has_inline_complete and disc_id
+        else None
+    )
+
     return VfsNode(
         id=f"{prefix}:disc:{disc_id}",
         label=label,
@@ -727,6 +746,7 @@ def _discussion_node(client: MoodleClient, disc: dict[str, Any], *, prefix: str,
         rel_path=_safe_segment(f"{disc_id}_{subject}", f"disc_{disc_id}") + ".md",
         preview_loader=_preview,
         export_collector=_export,
+        preload_request=preload_req,
     )
 
 
@@ -815,7 +835,7 @@ def build_site_news_root(
             client,
             forum_id=1,
             perpage=perpage,
-            include_posts=True,
+            include_posts=False,
             filter_expired=filter_expired,
             all_pages=all_pages,
         )
@@ -1073,6 +1093,11 @@ def _quiz_node(client: MoodleClient, course_id: int, quiz: dict[str, Any]) -> Vf
             rel_path=f"attempt_{att_num}.json",
             preview_loader=_preview_att,
             export_collector=_export_att,
+            preload_request=(
+                ("mod_quiz_get_attempt_review", {"attemptid": att_id, "page": -1})
+                if att_id
+                else None
+            ),
         )
 
     def _export_quiz(dest_root: Path) -> ExportPlan:
@@ -1680,6 +1705,18 @@ def build_course_root(client: MoodleClient, course: ParsedCourse) -> VfsNode:
         )
         return nodes
 
+    def _preview_course() -> str:
+        lines = [
+            f"# {course.display_title}",
+            "",
+            f"- Term: {course.term or '-'}",
+            f"- Code: {course.code or '-'}",
+            f"- Archive path: `{archive_rel}`",
+        ]
+        if "roles" in state:
+            lines.append(f"- Roles: {', '.join(state['roles']) or '-'}")
+        return "\n".join(lines) + "\n"
+
     return VfsNode(
         id=f"course:{course.id}",
         label=course.display_title,
@@ -1688,13 +1725,7 @@ def build_course_root(client: MoodleClient, course: ParsedCourse) -> VfsNode:
         badge=course.term or "COURSE",
         rel_path=archive_rel,
         children_loader=_load,
-        preview_loader=lambda: (
-            f"# {course.display_title}\n\n"
-            f"- Term: {course.term or '-'}\n"
-            f"- Code: {course.code or '-'}\n"
-            f"- Archive path: `{archive_rel}`\n"
-            f"- Roles: {', '.join(_roles()) or '-'}\n"
-        ),
+        preview_loader=_preview_course,
     )
 
 

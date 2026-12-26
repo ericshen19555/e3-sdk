@@ -427,3 +427,247 @@ def test_set_input_raw_keep_opost_preserves_onlcr(monkeypatch):
     assert not (lflag & (termios.ICANON | termios.ECHO | termios.IEXTEN | termios.ISIG))
     assert cc[termios.VMIN] == 1
     assert cc[termios.VTIME] == 0
+
+
+def test_discussion_node_skips_fetch_when_inline_and_zero_replies(monkeypatch):
+    calls: list[int] = []
+
+    def _fake_posts(client, did):
+        calls.append(did)
+        return [{"id": 1, "depth": 0, "author_clean": "TA", "created": 1700000000, "message": "<p>Fetched</p>"}]
+
+    monkeypatch.setattr(_cli_vfs, "get_discussion_posts", _fake_posts)
+    client = _FakeClient()
+
+    inline = _cli_vfs._discussion_node(
+        client,
+        {
+            "discussion": 10,
+            "subject": "Notice",
+            "message": "<p>Inline body</p>",
+            "numreplies": 0,
+            "author_clean": "Prof",
+        },
+        prefix="ann:all",
+    )
+    assert "Inline body" in inline.load_preview()
+    assert calls == []
+
+    with_replies = _cli_vfs._discussion_node(
+        client,
+        {
+            "discussion": 11,
+            "subject": "Thread",
+            "message": "<p>Root</p>",
+            "numreplies": 2,
+            "author_clean": "Prof",
+        },
+        prefix="ann:all",
+    )
+    assert "Fetched" in with_replies.load_preview()
+    assert calls == [11]
+
+
+def test_course_root_preview_defers_roles_lookup(monkeypatch):
+    called = False
+
+    def _fake_roles(client, cid):
+        nonlocal called
+        called = True
+        return ["student"]
+
+    monkeypatch.setattr(_cli_vfs, "get_user_course_roles", _fake_roles)
+    from e3_sdk.domains.courses import parse_course
+
+    course = parse_course({"id": 42, "shortname": "1141.CS101", "fullname": "1141.CS101.Algorithms"})
+    node = _cli_vfs.build_course_root(_FakeClient(), course)
+    preview = node.load_preview()
+    assert "Algorithms" in preview
+    assert called is False
+
+
+def test_async_vfs_loader_keeps_keys_non_blocking_with_loading_state(monkeypatch):
+    pytest.importorskip("rich")
+    import os
+    import threading
+    import time
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    release = threading.Event()
+    child = VfsNode(
+        id="c1",
+        label="Item 1",
+        kind="discussion",
+        preview_loader=lambda: (release.wait(2.0), "Loaded preview body")[1],
+    )
+    root = VfsNode(
+        id="root",
+        label="announcements",
+        kind="dir",
+        is_dir=True,
+        children_loader=lambda: (release.wait(2.0), [child])[1],
+    )
+
+    monkeypatch.setattr(
+        _cli_browser.shutil,
+        "get_terminal_size",
+        lambda fallback: os.terminal_size((80, 24)),
+    )
+    console = Console(width=80, height=24, force_terminal=True, color_system=None)
+    loader = _cli_browser._AsyncVfsLoader(preview_debounce=0.0)
+    try:
+        state = BrowserState(root=root, loader=loader)
+        t0 = time.monotonic()
+        layout = _cli_browser._render_rich(state, console)
+        assert time.monotonic() - t0 < 0.2
+        assert state.is_loading_entries() is True
+        with console.capture() as cap:
+            console.print(layout, end="")
+        assert "Loading" in cap.get()
+
+        # Key presses must return immediately even while loaders are blocked.
+        t1 = time.monotonic()
+        state.handle_key("DOWN")
+        state.handle_key("UP")
+        assert time.monotonic() - t1 < 0.1
+
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and state.is_loading_entries():
+            time.sleep(0.01)
+        assert [n.id for n in state.current_entries()] == ["c1"]
+
+        # Trigger preview load and wait for it to finish.
+        assert state.is_loading_preview() is True
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and state.is_loading_preview():
+            time.sleep(0.01)
+        assert "Loaded preview body" in state.current_preview_text()
+    finally:
+        release.set()
+        loader.close()
+
+
+def test_preload_debounces_rapid_cursor_movement_into_one_batch():
+    import threading
+    import time
+
+    from e3_sdk import _cli_browser
+
+    preload_batches: list[list[tuple[str, dict[str, Any]]]] = []
+    done = threading.Event()
+
+    class _PreloadClient:
+        def call_many_safe(self, reqs):
+            preload_batches.append(list(reqs))
+            done.set()
+            return [{"ok": True, "data": {}} for _ in reqs]
+
+    items = [
+        VfsNode(
+            id=f"d{i}",
+            label=f"Disc {i}",
+            kind="discussion",
+            preload_request=("mod_forum_get_discussion_posts", {"discussionid": i}),
+        )
+        for i in range(20)
+    ]
+    root = VfsNode(id="r", label="ann", kind="dir", is_dir=True, children_loader=lambda: items)
+    loader = _cli_browser._AsyncVfsLoader(
+        client=_PreloadClient(),
+        preview_debounce=0.0,
+        preload_debounce=0.08,
+    )
+    try:
+        state = BrowserState(root=root, loader=loader)
+        # Wait for directory to finish loading.
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and state.is_loading_entries():
+            time.sleep(0.01)
+        assert len(state.current_entries()) == 20
+
+        # Rapidly scroll down 15 times within < 80ms; debounce must reset each time.
+        for _ in range(15):
+            state.handle_key("DOWN")
+            time.sleep(0.002)
+        assert preload_batches == []
+
+        assert done.wait(timeout=1.5)
+        time.sleep(0.05)
+        assert len(preload_batches) == 1
+        dids = [p["discussionid"] for _, p in preload_batches[0]]
+        assert 15 in dids
+        assert len(dids) <= 12
+    finally:
+        loader.close()
+
+
+def test_async_refresh_calls_bypass_cache():
+    import threading
+    import time
+    from contextlib import contextmanager
+
+    from e3_sdk import _cli_browser
+
+    bypassed: list[bool] = []
+    in_bypass = threading.local()
+
+    class _BypassClient:
+        @contextmanager
+        def bypass_cache(self):
+            in_bypass.active = True
+            try:
+                yield
+            finally:
+                in_bypass.active = False
+
+    loads = 0
+
+    def _load_dir():
+        nonlocal loads
+        loads += 1
+        bypassed.append(bool(getattr(in_bypass, "active", False)))
+        return [VfsNode(id="x", label="X", kind="file")]
+
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=_load_dir)
+    loader = _cli_browser._AsyncVfsLoader(client=_BypassClient(), preview_debounce=0.0)
+    try:
+        state = BrowserState(root=root, loader=loader)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and state.is_loading_entries():
+            time.sleep(0.01)
+        assert bypassed == [False]
+
+        state.refresh()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and state.is_loading_entries():
+            time.sleep(0.01)
+        assert bypassed == [False, True]
+    finally:
+        loader.close()
+
+
+def test_cli_cache_commands_and_no_cache_flag(monkeypatch, tmp_path: Path, capsys):
+    from e3_sdk import _cli_cache
+
+    db_path = tmp_path / "cache.db"
+    monkeypatch.setattr(_cli_cache, "default_cache_path", lambda: db_path)
+
+    parser = cli.build_parser()
+    parsed = parser.parse_args(["announcements", "--no-cache"])
+    assert parsed.no_cache is True
+
+    store = _cli_cache.DiskCacheStore(db_path)
+    store.put("s1", "k1", "core_webservice_get_site_info", {"userid": 1})
+    store.close()
+
+    assert cli.main(["cache", "status"]) == 0
+    out = capsys.readouterr().out
+    assert "Entries: 1" in out
+
+    assert cli.main(["cache", "clear"]) == 0
+    store = _cli_cache.DiskCacheStore(db_path)
+    assert store.stats()["entries"] == 0
+    store.close()
