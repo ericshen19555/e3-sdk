@@ -146,6 +146,80 @@ def test_assignments_and_announcements() -> None:
     assert links and links[0]["kind"] == "folder"
 
 
+def test_reconstruct_threads_missing_duplicate_and_cyclic_ids() -> None:
+    missing_posts = [
+        {"message": "missing", "timecreated": 30},
+        {"id": None, "message": "none", "timecreated": 10},
+        {"id": 0, "message": "zero", "timecreated": 20},
+    ]
+    missing_roots = reconstruct_threads(missing_posts)
+    missing_flat = flatten_thread(missing_roots)
+    assert [p["message"] for p in missing_flat] == ["none", "zero", "missing"]
+    assert all(p["depth"] == 0 and p["replies"] == [] for p in missing_flat)
+
+    # Missing-ID reply attached to a valid root is preserved once.
+    anon_reply_roots = reconstruct_threads(
+        [
+            {"parentid": 1, "message": "anon reply", "timecreated": 20},
+            {"id": 1, "parentid": 0, "message": "root", "timecreated": 10},
+        ]
+    )
+    anon_reply_flat = flatten_thread(anon_reply_roots)
+    assert [p["message"] for p in anon_reply_flat] == ["root", "anon reply"]
+    assert [p["depth"] for p in anon_reply_flat] == [0, 1]
+
+    # Duplicate explicit IDs do not produce duplicate roots or replies.
+    dup_roots = reconstruct_threads(
+        [
+            {"id": 1, "parentid": 0, "timecreated": 10, "message": "first-root"},
+            {"id": 1, "parentid": 0, "timecreated": 15, "message": "second-root"},
+            {"id": 2, "parentid": 1, "timecreated": 20, "message": "first-reply"},
+            {"id": 2, "parentid": 1, "timecreated": 25, "message": "second-reply"},
+        ]
+    )
+    dup_flat = flatten_thread(dup_roots)
+    assert [p["id"] for p in dup_flat] == [1, 2]
+    assert [p["message"] for p in dup_flat] == ["second-root", "second-reply"]
+    assert [p["depth"] for p in dup_flat] == [0, 1]
+
+    # 2-node parentid cycle (1 -> 2 -> 1) breaks cleanly at oldest post.
+    cycle2_roots = reconstruct_threads(
+        [
+            {"id": 2, "parentid": 1, "timecreated": 20, "message": "two"},
+            {"id": 1, "parentid": 2, "timecreated": 10, "message": "one"},
+        ]
+    )
+    cycle2_flat = flatten_thread(cycle2_roots)
+    assert [p["id"] for p in cycle2_flat] == [1, 2]
+    assert [p["depth"] for p in cycle2_flat] == [0, 1]
+
+    # 3-node cycle (1 -> 2 -> 3 -> 1) with a tail (4 -> 1) preserves every post.
+    cycle3_roots = reconstruct_threads(
+        [
+            {"id": 4, "parentid": 1, "timecreated": 40, "message": "tail"},
+            {"id": 3, "parentid": 1, "timecreated": 30, "message": "three"},
+            {"id": 2, "parentid": 3, "timecreated": 20, "message": "two"},
+            {"id": 1, "parentid": 2, "timecreated": 10, "message": "one"},
+        ]
+    )
+    cycle3_flat = flatten_thread(cycle3_roots)
+    assert [p["id"] for p in cycle3_flat] == [1, 3, 2, 4]
+    assert [p["depth"] for p in cycle3_flat] == [0, 1, 2, 1]
+
+    # Normal multi-level thread behaves identically.
+    normal_roots = reconstruct_threads(
+        [
+            {"id": 4, "parentid": 2, "timecreated": 40, "message": "grandchild"},
+            {"id": 3, "parentid": 1, "timecreated": 30, "message": "reply-2"},
+            {"id": 2, "parentid": 1, "timecreated": 20, "message": "reply-1"},
+            {"id": 1, "parentid": 0, "timecreated": 10, "message": "root"},
+        ]
+    )
+    normal_flat = flatten_thread(normal_roots)
+    assert [p["id"] for p in normal_flat] == [1, 2, 4, 3]
+    assert [p["depth"] for p in normal_flat] == [0, 1, 2, 1]
+
+
 def test_assignment_rules_empty_numeric_strings() -> None:
     rules = extract_assign_rules(
         {

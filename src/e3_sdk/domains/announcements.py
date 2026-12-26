@@ -88,11 +88,15 @@ def reconstruct_threads(posts: Sequence[dict[str, Any]]) -> list[dict[str, Any]]
 
     Moodle/E3 returns posts newest-first with the root post last. Each returned
     node is a shallow copy annotated with ``author_clean``, ``replies`` (sorted
-    oldest-first by ``(timecreated, id)``), and ``depth``. Orphaned replies
-    whose ``parentid`` is absent are promoted to roots so no post is dropped.
+    oldest-first by ``(timecreated, id)``), and ``depth``. Missing or
+    non-positive post IDs receive unique synthetic keys and duplicate explicit
+    IDs are deduplicated. Orphaned replies whose ``parentid`` is absent and
+    the oldest member of any ``parentid`` cycle are promoted to roots so no
+    post is dropped.
     """
     nodes: dict[int, dict[str, Any]] = {}
     order: list[int] = []
+    next_synthetic = -1
     for post in posts:
         if not isinstance(post, dict):
             continue
@@ -104,23 +108,74 @@ def reconstruct_threads(posts: Sequence[dict[str, Any]]) -> list[dict[str, Any]]
             raw_name = str(node.get("userfullname") or "")
         node["author_clean"] = clean_author(raw_name)
         node["replies"] = []
-        pid = int(node.get("id") or 0)
-        nodes[pid] = node
-        order.append(pid)
+        raw_pid = int(node.get("id") or 0)
+        if raw_pid > 0:
+            pid = raw_pid
+            if pid not in nodes:
+                order.append(pid)
+            nodes[pid] = node
+        else:
+            while next_synthetic in nodes:
+                next_synthetic -= 1
+            pid = next_synthetic
+            next_synthetic -= 1
+            nodes[pid] = node
+            order.append(pid)
+
+    parent_of: dict[int, int | None] = {}
+    for pid in order:
+        parent_raw = nodes[pid].get("parentid")
+        parent_id = int(parent_raw) if parent_raw not in (None, 0, "0", "") else None
+        if parent_id is not None and parent_id != pid and parent_id in nodes:
+            parent_of[pid] = parent_id
+        else:
+            parent_of[pid] = None
+
+    # Break any parentid cycles deterministically by promoting the oldest post
+    # in each cycle to a root so no post is dropped or recursed infinitely.
+    resolved: set[int] = set()
+    for pid in order:
+        if pid in resolved:
+            continue
+        path: list[int] = []
+        path_index: dict[int, int] = {}
+        curr: int | None = pid
+        while curr is not None and curr not in resolved:
+            if curr in path_index:
+                cycle = path[path_index[curr] :]
+                root_pid = min(
+                    cycle,
+                    key=lambda cid: (
+                        int(nodes[cid].get("timecreated") or 0),
+                        int(nodes[cid].get("id") or 0),
+                        cid,
+                    ),
+                )
+                parent_of[root_pid] = None
+                break
+            path_index[curr] = len(path)
+            path.append(curr)
+            curr = parent_of[curr]
+        resolved.update(path)
 
     roots: list[dict[str, Any]] = []
     for pid in order:
         node = nodes[pid]
-        parent_raw = node.get("parentid")
-        parent_id = int(parent_raw) if parent_raw not in (None, 0, "0", "") else None
-        if parent_id is not None and parent_id != pid and parent_id in nodes:
+        parent_id = parent_of[pid]
+        if parent_id is not None:
             nodes[parent_id]["replies"].append(node)
         else:
             roots.append(node)
 
+    visited: set[int] = set()
+
     def _sort_and_depth(items: list[dict[str, Any]], depth: int) -> None:
         items.sort(key=lambda p: (int(p.get("timecreated") or 0), int(p.get("id") or 0)))
         for item in items:
+            marker = id(item)
+            if marker in visited:
+                continue
+            visited.add(marker)
             item["depth"] = depth
             _sort_and_depth(item["replies"], depth + 1)
 
