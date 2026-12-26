@@ -141,11 +141,20 @@ def test_read_only_guard() -> None:
     assert is_read_only("core_course_get_contents") is True
     assert is_read_only("mod_assign_list_participants") is True
     assert is_read_only("mod_quiz_get_attempt_data") is False
+    assert is_read_only("core_files_get_unused_draft_itemid") is False
+    assert is_read_only("tool_mobile_get_autologin_key") is False
+    assert is_read_only("tool_mobile_get_tokens_for_qr_login") is False
     assert is_read_only("mod_supervideo_progress_save_mobile") is False
     assert is_read_only("mod_assign_save_submission") is False
     assert is_read_only("tool_mobile_call_external_functions") is False
-    with pytest.raises(ReadOnlyViolationError):
-        assert_read_only("mod_quiz_get_attempt_data")
+    for blocked in (
+        "mod_quiz_get_attempt_data",
+        "core_files_get_unused_draft_itemid",
+        "tool_mobile_get_autologin_key",
+        "tool_mobile_get_tokens_for_qr_login",
+    ):
+        with pytest.raises(ReadOnlyViolationError):
+            assert_read_only(blocked)
 
 
 def test_files_helpers() -> None:

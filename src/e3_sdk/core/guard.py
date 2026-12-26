@@ -41,9 +41,15 @@ READ_VERBS: frozenset[str] = frozenset(
 
 # Functions named like reads that mutate server state on Moodle/E3.
 # - mod_quiz_get_attempt_data moves an in-progress attempt's current page.
+# - core_files_get_unused_draft_itemid allocates a draft file area ID on the server.
+# - tool_mobile_get_autologin_key writes a DB autologin key and triggers rate limits.
+# - tool_mobile_get_tokens_for_qr_login issues/invalidates QR login tokens.
 WRITES_DISGUISED_AS_READS: frozenset[str] = frozenset(
     {
         "mod_quiz_get_attempt_data",
+        "core_files_get_unused_draft_itemid",
+        "tool_mobile_get_autologin_key",
+        "tool_mobile_get_tokens_for_qr_login",
     }
 )
 
