@@ -27,12 +27,12 @@ from e3_sdk.domains.assignments import (
     normalize_assignment,
 )
 from e3_sdk.domains.courses import get_current_term, is_test_zone_course, parse_course, strip_course_images
-from e3_sdk.domains.grades import get_course_grade_items, get_overview_grades
+from e3_sdk.domains.grades import get_course_grade_items, get_overview_grades, normalize_grade_item
 from e3_sdk.domains.mail import detect_mail_plugin, list_mail
 from e3_sdk.domains.materials import SUPERVIDEO_SKIPPED_REASON, build_course_materials, get_courses_materials_batch
 from e3_sdk.domains.notifications import extract_cmid_from_event, normalize_event_name
 from e3_sdk.domains.quizzes import parse_review_html
-from e3_sdk.domains.teaching import decode_csv_bytes, format_grades_csv, is_teacher_role
+from e3_sdk.domains.teaching import decode_csv_bytes, format_grades_csv, grades_from_csv, is_teacher_role
 from e3_sdk.domains.timetable import parse_ccu_schedule, parse_nycu_schedule
 
 
@@ -270,3 +270,52 @@ def test_grades_quizzes_mail_teaching_timetable_notifications() -> None:
 
     assert extract_cmid_from_event({"url": "https://e3p.nycu.edu.tw/mod/assign/view.php?id=777"}) == 777
     assert normalize_event_name({"activityname": "Quiz 1", "name": "Quiz 1 關閉"}) == "Quiz 1"
+
+
+def test_grade_normalization_and_csv_reject_non_finite() -> None:
+    for raw_val in ("nan", "inf", "-inf", "NaN", "Infinity"):
+        item = normalize_grade_item(
+            {
+                "itemname": "HW",
+                "itemtype": "mod",
+                "graderaw": raw_val,
+                "grademin": raw_val,
+                "grademax": raw_val,
+                "gradeformatted": "-",
+            }
+        )
+        assert item.graderaw is None
+        assert item.grademin is None
+        assert item.grademax is None
+        assert item.is_released is False
+
+    for raw_val, expected in (("0", 0.0), ("95.5", 95.5)):
+        item = normalize_grade_item(
+            {"itemname": "HW", "itemtype": "mod", "graderaw": raw_val, "grademin": "0", "grademax": "100"}
+        )
+        assert item.graderaw == expected
+        assert item.grademin == 0.0
+        assert item.grademax == 100.0
+        assert item.is_released is True
+
+    csv_text = "\n".join(
+        [
+            "Student ID,Grade",
+            "S1,nan",
+            "S2,inf",
+            "S3,-inf",
+            "S4,0",
+            "S5,95.5",
+            "S6,120",
+        ]
+    )
+    rows = grades_from_csv(csv_text, max_grade=100)
+    assert [r["sid"] for r in rows] == ["S1", "S2", "S3", "S4", "S5", "S6"]
+
+    for row, raw_val in zip(rows[:3], ("nan", "inf", "-inf")):
+        assert row["grade"] is None
+        assert row["error"] == f"Invalid grade value: {raw_val!r}"
+
+    assert rows[3]["grade"] == 0.0 and "error" not in rows[3]
+    assert rows[4]["grade"] == 95.5 and "error" not in rows[4]
+    assert rows[5]["grade"] == 120.0 and "out of range" in rows[5]["error"]

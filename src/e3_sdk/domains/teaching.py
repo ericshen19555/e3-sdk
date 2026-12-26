@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Iterable, Sequence
 
@@ -651,7 +652,10 @@ def grades_from_csv(text: str, max_grade: float) -> list[dict[str, Any]]:
             except ValueError:
                 grade_error = f"Invalid grade value: {raw_grade!r}"
             else:
-                if grade_val < 0 or grade_val > max_grade:
+                if not math.isfinite(grade_val):
+                    grade_error = f"Invalid grade value: {raw_grade!r}"
+                    grade_val = None
+                elif grade_val < 0 or grade_val > max_grade:
                     grade_error = f"Grade {raw_grade} out of range [0, {max_grade}]"
 
         sid = r[i_sid].strip() or None if 0 <= i_sid < len(r) else None

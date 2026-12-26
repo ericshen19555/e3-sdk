@@ -13,6 +13,7 @@ Read-only course overview grades and per-course grade item retrieval and normali
 - **Headless extraction**: Separates pure API fetching and normalization out of EM3's React `GradesTab` component, decoding HTML entities with stdlib `html.unescape` instead of `DOMParser`.
 - **Visibility metadata preserved**: Retains teacher-side `gradeishidden`, `gradehiddenbydate`, and `gradeislocked` flags and returns hidden items by default (`include_hidden=True`).
 - **Structured data over HTML tables**: Avoids `gradereport_user_get_grades_table` (which returns HTML cells only) in favor of structured `grade_items`.
+- **Finite numeric coercion**: `_to_float` rejects non-finite floats (`NaN`, `inf`, `-inf`) via `math.isfinite`, normalizing them to `None` so `is_released` and `is_graded` are not triggered by invalid numeric strings.
 
 ## Moodle 4.5 / NYCU E3 Quirks
 

@@ -17,6 +17,7 @@ Calls only read-only roster/submission/grade WS functions (`core_course_get_user
 - **Pure Python worksheet helpers**: Replaces React Query hooks and browser `Blob`/`File`/`fflate` zip assembly with pure Python bytes/string/path helpers.
 - **Merged roster & blind-marking IDs**: `get_enrolled_roster` merges `core_enrol_get_enrolled_users` with `core_grades_get_gradable_users`; `get_assignment_teaching_bundle` includes `mod_assign_get_user_mappings` to expose blind-marking participant numbers. Both batch their independent base calls into a single `call_many_safe` round-trip while preserving graceful degradation if `core_grades_get_gradable_users` fails.
 - **UTF-8 BOM default with Big5 fallback**: Exports CSVs with UTF-8 BOM for Excel compatibility; `decode_csv_bytes` tries strict UTF-8 (+ BOM strip) and falls back to Big5.
+- **Finite grade validation**: `grades_from_csv` rejects non-finite floats (`NaN`, `inf`, `-inf`) via `math.isfinite`, clearing the parsed value to `None` and recording an invalid grade error before range checks (since IEEE 754 comparisons with `NaN` evaluate to `False`).
 
 ## Moodle 4.5 / E3 Quirks
 

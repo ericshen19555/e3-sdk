@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import html
+import math
 from typing import Any
 
 from e3_sdk.core.client import MoodleClient
@@ -59,9 +60,10 @@ def _to_float(value: Any) -> float | None:
     if value is None or value == "":
         return None
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def normalize_grade_item(raw_item: dict[str, Any]) -> GradeItem:
