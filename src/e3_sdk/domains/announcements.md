@@ -19,6 +19,7 @@ Read-only forum discovery, course announcements, site news, internal link extrac
 - `get_forum_discussions(client, forum_id, *, perpage=50, page=0, filter_expired=True, now=None) -> list[dict]` — calls `mod_forum_get_forum_discussions` and filters out discussions past `timeend`.
 - `get_discussion_posts(client, discussion_id) -> list[dict]` — calls `mod_forum_get_discussion_posts`, reconstructs threads, cleans author names, and extracts internal links.
 - `get_course_announcements(client, course_id, *, include_posts=True, include_qa=True, perpage=50, filter_expired=True) -> dict` — fetches the news forum plus optional `general`/`qanda` forums and batches post fetches via `call_many_safe`.
+- `get_all_announcements(client, course_ids=None, *, course_names=None, include_posts=False, include_qa=False, perpage=50, filter_expired=True, all_pages=False, include_test_zone=False) -> list[dict]` — fetches announcements across all enrolled (or specified) courses in a single `mod_forum_get_forums_by_courses` call plus batched `mod_forum_get_forum_discussions` calls, sorted newest-first by `post_time`.
 - `get_site_news(client, *, forum_id=1, perpage=50, include_posts=True, filter_expired=True) -> list[dict]` — fetches site-wide news (default `forum_id=1`).
 
 ## Key Differences from EM3
@@ -37,6 +38,6 @@ Read-only forum discovery, course announcements, site news, internal link extrac
 - Post HTML frequently links to internal E3 URLs (forums, discussions, folders, `dcpc_news`) which `extract_internal_links` surfaces structurally.
 # Discussion pagination
 
-Pass `all_pages=True` to `get_course_announcements` or `get_site_news` to fetch every page. Set `filter_expired=False` to include expired discussions. The default preserves the single-page behavior.
+Pass `all_pages=True` to `get_course_announcements`, `get_all_announcements`, or `get_site_news` to fetch every page. Set `filter_expired=False` to include expired discussions. The default preserves the single-page behavior.
 
 Pagination for all forum discussions is shared by course and site announcement APIs.

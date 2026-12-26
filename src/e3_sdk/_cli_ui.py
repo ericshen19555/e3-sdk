@@ -41,6 +41,12 @@ def _fmt_ts(ts: int | None) -> str:
     return datetime.fromtimestamp(int(ts), tz=_TAIPEI_TZ).strftime("%Y-%m-%d %H:%M")
 
 
+def _fmt_date(ts: int | None) -> str:
+    if not ts or ts <= 0:
+        return "---- -- --"
+    return datetime.fromtimestamp(int(ts), tz=_TAIPEI_TZ).strftime("%Y-%m-%d")
+
+
 def _can_rich_stream(stream: Any) -> bool:
     return HAS_RICH and bool(stream.isatty())
 
@@ -188,27 +194,70 @@ def render_discussions(
     *,
     title: str = "Discussions",
     show_forum: bool = False,
+    show_course: bool = False,
     show_posts: bool = False,
+    short: bool = False,
 ) -> None:
+    if short:
+        if _can_rich_tty():
+            console = Console(markup=False, highlight=False)
+            for disc in discussions:
+                line = Text()
+                ts = _fmt_date(disc.get("post_time") or disc.get("timestart") or disc.get("created"))
+                line.append(ts, style="yellow")
+                line.append(" ")
+                if show_course:
+                    course = str(disc.get("course_name") or disc.get("course_id") or "-")
+                    line.append(f"[{course}]", style="cyan")
+                    line.append(" ")
+                if show_forum:
+                    forum = str(disc.get("forum_name") or disc.get("forum_type") or "-")
+                    line.append(f"[{forum}]", style="magenta")
+                    line.append(" ")
+                subject = str(disc.get("subject") or disc.get("name") or "-")
+                line.append(subject)
+                author = _discussion_author(disc)
+                if author and author != "-":
+                    line.append(f" ({author})", style="dim")
+                console.print(line)
+        else:
+            for disc in discussions:
+                ts = _fmt_date(disc.get("post_time") or disc.get("timestart") or disc.get("created"))
+                course = f"[{disc.get('course_name') or disc.get('course_id') or '-'}] " if show_course else ""
+                forum = f"[{disc.get('forum_name') or disc.get('forum_type') or '-'}] " if show_forum else ""
+                subject = str(disc.get("subject") or disc.get("name") or "-")
+                author = _discussion_author(disc)
+                author_part = f" ({author})" if author and author != "-" else ""
+                print(f"{ts} {course}{forum}{subject}{author_part}")
+        return
+
     if _can_rich_tty():
-        columns = ("Forum", "Subject", "Author", "Time") if show_forum else ("Subject", "Author", "Time")
+        columns: list[str] = []
+        if show_course:
+            columns.append("Course")
+        if show_forum:
+            columns.append("Forum")
+        columns.extend(("Subject", "Author", "Time"))
         rows = []
         for disc in discussions:
-            subject = str(disc.get("subject") or disc.get("name") or "-")
-            author = _discussion_author(disc)
-            ts = _fmt_ts(disc.get("timestart") or disc.get("created"))
+            row: list[str] = []
+            if show_course:
+                row.append(str(disc.get("course_name") or disc.get("course_id") or "-"))
             if show_forum:
-                rows.append((str(disc.get("forum_name") or disc.get("forum_type") or "-"), subject, author, ts))
-            else:
-                rows.append((subject, author, ts))
+                row.append(str(disc.get("forum_name") or disc.get("forum_type") or "-"))
+            row.append(str(disc.get("subject") or disc.get("name") or "-"))
+            row.append(_discussion_author(disc))
+            row.append(_fmt_ts(disc.get("post_time") or disc.get("timestart") or disc.get("created")))
+            rows.append(tuple(row))
         _table(f"{title} ({len(discussions)})", columns, rows)
     else:
         for disc in discussions:
             subject = str(disc.get("subject") or disc.get("name") or "-")
             author = _discussion_author(disc)
-            ts = _fmt_ts(disc.get("timestart") or disc.get("created"))
-            forum = f"[{disc.get('forum_name') or disc.get('forum_type')}] " if show_forum else ""
-            print(f"{ts}  {forum}{subject}  ({author})")
+            ts = _fmt_ts(disc.get("post_time") or disc.get("timestart") or disc.get("created"))
+            course = f"[{disc.get('course_name') or disc.get('course_id') or '-'}] " if show_course else ""
+            forum = f"[{disc.get('forum_name') or disc.get('forum_type') or '-'}] " if show_forum else ""
+            print(f"{ts}  {course}{forum}{subject}  ({author})")
     if show_posts:
         from e3_sdk.domains.announcements import flatten_thread
 

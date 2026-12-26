@@ -153,6 +153,27 @@ def get_forums_by_courses(
     return list(res) if isinstance(res, list) else []
 
 
+def _normalize_discussions(
+    raw_discussions: Sequence[Any],
+    *,
+    filter_expired: bool = True,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    current_ts = time.time() if now is None else now
+    discussions: list[dict[str, Any]] = []
+    for d in raw_discussions:
+        if not isinstance(d, dict):
+            continue
+        timeend = int(d.get("timeend") or 0)
+        if filter_expired and timeend > 0 and timeend < current_ts:
+            continue
+        item = dict(d)
+        item["author_clean"] = clean_author(str(d.get("userfullname") or ""))
+        item["post_time"] = post_time(item)
+        discussions.append(item)
+    return discussions
+
+
 def get_forum_discussions(
     client: MoodleClient,
     forum_id: int,
@@ -173,20 +194,7 @@ def get_forum_discussions(
         },
     )
     raw_discussions = list(res.get("discussions", [])) if isinstance(res, dict) else []
-    current_ts = time.time() if now is None else now
-
-    discussions: list[dict[str, Any]] = []
-    for d in raw_discussions:
-        if not isinstance(d, dict):
-            continue
-        timeend = int(d.get("timeend") or 0)
-        if filter_expired and timeend > 0 and timeend < current_ts:
-            continue
-        item = dict(d)
-        item["author_clean"] = clean_author(str(d.get("userfullname") or ""))
-        item["post_time"] = post_time(item)
-        discussions.append(item)
-    return discussions
+    return _normalize_discussions(raw_discussions, filter_expired=filter_expired, now=now)
 
 
 def _get_all_forum_discussions(
@@ -352,6 +360,111 @@ def get_course_announcements(
         "news_discussions": news_discussions,
         "qa_discussions": qa_discussions,
     }
+
+
+def get_all_announcements(
+    client: MoodleClient,
+    course_ids: Sequence[int] | None = None,
+    *,
+    course_names: dict[int, str] | None = None,
+    include_posts: bool = False,
+    include_qa: bool = False,
+    perpage: int = 50,
+    filter_expired: bool = True,
+    all_pages: bool = False,
+    include_test_zone: bool = False,
+) -> list[dict[str, Any]]:
+    """Fetch announcements across multiple (or all enrolled) courses, newest first."""
+    names: dict[int, str] = dict(course_names or {})
+    if course_ids is None:
+        from e3_sdk.domains.courses import get_enrolled_courses, parse_course
+
+        raw_courses = get_enrolled_courses(
+            client,
+            include_test_zone=include_test_zone,
+            strip_images=True,
+        )
+        unique_ids: list[int] = []
+        seen_cids: set[int] = set()
+        for raw in raw_courses:
+            parsed = parse_course(raw)
+            if parsed.id not in seen_cids:
+                seen_cids.add(parsed.id)
+                unique_ids.append(parsed.id)
+            if parsed.display_title and parsed.id not in names:
+                names[parsed.id] = parsed.display_title
+    else:
+        unique_ids = sorted({int(cid) for cid in course_ids})
+
+    if not unique_ids:
+        return []
+
+    forums = get_forums_by_courses(client, unique_ids)
+    allowed_types = ("news", "general", "qanda") if include_qa else ("news",)
+    targets = [f for f in forums if isinstance(f, dict) and f.get("type") in allowed_types]
+    if not targets:
+        return []
+
+    all_discussions: list[dict[str, Any]] = []
+    if all_pages:
+        for forum in targets:
+            fid = int(forum.get("id") or 0)
+            cid = int(forum.get("course") or 0)
+            ftype = str(forum.get("type") or "")
+            cmid = int(forum.get("cmid") or 0)
+            fname = str(forum.get("name") or "")
+            cname = names.get(cid)
+            discs = _get_all_forum_discussions(client, fid, perpage=perpage, filter_expired=filter_expired)
+            for d in discs:
+                d["course_id"] = cid
+                if cname:
+                    d["course_name"] = cname
+                d["forum_id"] = fid
+                d["forum_type"] = ftype
+                d["forum_name"] = fname
+                d["cmid"] = cmid
+            all_discussions.extend(discs)
+    else:
+        requests_list = [
+            (
+                "mod_forum_get_forum_discussions",
+                {
+                    "forumid": int(forum.get("id") or 0),
+                    "sortorder": 3,
+                    "page": 0,
+                    "perpage": int(perpage),
+                },
+            )
+            for forum in targets
+        ]
+        results = client.call_many_safe(requests_list)
+        now = time.time()
+        for forum, entry in zip(targets, results):
+            data = entry.get("data") if isinstance(entry, dict) and entry.get("ok") else None
+            if not isinstance(data, dict):
+                continue
+            raw_discs = list(data.get("discussions", []))
+            discs = _normalize_discussions(raw_discs, filter_expired=filter_expired, now=now)
+            fid = int(forum.get("id") or 0)
+            cid = int(forum.get("course") or 0)
+            ftype = str(forum.get("type") or "")
+            cmid = int(forum.get("cmid") or 0)
+            fname = str(forum.get("name") or "")
+            cname = names.get(cid)
+            for d in discs:
+                d["course_id"] = cid
+                if cname:
+                    d["course_name"] = cname
+                d["forum_id"] = fid
+                d["forum_type"] = ftype
+                d["forum_name"] = fname
+                d["cmid"] = cmid
+            all_discussions.extend(discs)
+
+    all_discussions.sort(key=post_time, reverse=True)
+    if include_posts and all_discussions:
+        _attach_posts_batch(client, all_discussions)
+    return all_discussions
 
 
 def get_site_news(

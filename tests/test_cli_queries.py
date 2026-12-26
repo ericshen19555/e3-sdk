@@ -201,8 +201,111 @@ def test_announcements_list_and_single_discussion(monkeypatch, capsys):
     assert "TA" in out
     assert "See slide 5." in out
 
-    assert cli.main(["announcements"]) == 1
-    assert "Course ID" in capsys.readouterr().err
+    monkeypatch.setattr(
+        cli,
+        "get_all_announcements",
+        lambda client, **kw: [
+            {
+                "discussion": 12,
+                "course_id": 42,
+                "course_name": "Algorithms",
+                "forum_name": "公告",
+                "subject": "Final exam info",
+                "author_clean": "Prof. Lin",
+                "post_time": 1700003600,
+                "created": 1700003600,
+            },
+            {
+                "discussion": 7,
+                "course_id": 99,
+                "course_name": "Operating Systems",
+                "forum_name": "公告",
+                "subject": "Homework 1 question",
+                "author_clean": "Student",
+                "post_time": 1700000000,
+                "created": 1700000000,
+            },
+        ],
+    )
+    assert cli.main(["announcements"]) == 0
+    out = capsys.readouterr().out
+    assert "Algorithms" in out
+    assert "Final exam info" in out
+    assert "Operating Systems" in out
+    assert out.index("Final exam info") < out.index("Homework 1 question")
+
+    assert cli.main(["announcements", "--short"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert len(lines) == 2
+    assert lines[0] == "2023-11-15 [Algorithms] Final exam info (Prof. Lin)"
+    assert lines[1] == "2023-11-15 [Operating Systems] Homework 1 question (Student)"
+
+    assert cli.main(["announcements", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [item["discussion"] for item in payload] == [12, 7]
+
+    assert cli.main(["announcements", "--topic", "hw1"]) == 0
+    out = capsys.readouterr().out
+    assert "TA" in out
+    assert "See slide 5." in out
+
+
+def test_get_all_announcements_sorts_newest_first_and_batches(monkeypatch):
+    from e3_sdk.domains import announcements as ann_mod
+
+    calls: list[tuple[str, object]] = []
+
+    class FakeClient:
+        base_url = "https://e3.example"
+
+        def call(self, wsfunction, params=None):
+            calls.append((wsfunction, params))
+            if wsfunction == "mod_forum_get_forums_by_courses":
+                return [
+                    {"id": 10, "course": 1, "type": "news", "name": "公告", "cmid": 101},
+                    {"id": 11, "course": 1, "type": "qanda", "name": "Q&A", "cmid": 102},
+                    {"id": 20, "course": 2, "type": "news", "name": "News", "cmid": 201},
+                ]
+            raise AssertionError(f"Unexpected call: {wsfunction}")
+
+        def call_many_safe(self, requests):
+            calls.append(("call_many_safe", requests))
+            out = []
+            for _ws, params in requests:
+                fid = params["forumid"]
+                if fid == 10:
+                    out.append({
+                        "ok": True,
+                        "data": {
+                            "discussions": [
+                                {"discussion": 1, "subject": "Old", "created": 1000, "timestart": 0, "timeend": 0, "userfullname": "資工系 / CS Alice"},
+                                {"discussion": 2, "subject": "Expired", "created": 5000, "timestart": 0, "timeend": 100, "userfullname": "資工系 / CS Alice"},
+                            ]
+                        },
+                    })
+                elif fid == 20:
+                    out.append({
+                        "ok": True,
+                        "data": {
+                            "discussions": [
+                                {"discussion": 3, "subject": "Newest", "created": 3000, "timestart": 4000, "timeend": 0, "userfullname": "電機系 / EE Bob"},
+                            ]
+                        },
+                    })
+            return out
+
+    items = ann_mod.get_all_announcements(
+        FakeClient(),
+        course_ids=[1, 2],
+        course_names={1: "Algorithms", 2: "Networks"},
+    )
+    assert [i["subject"] for i in items] == ["Newest", "Old"]
+    assert items[0]["course_name"] == "Networks"
+    assert items[0]["author_clean"] == "Bob"
+    assert items[1]["course_name"] == "Algorithms"
+    assert items[1]["author_clean"] == "Alice"
+    assert [name for name, _ in calls] == ["mod_forum_get_forums_by_courses", "call_many_safe"]
+    assert len(calls[1][1]) == 2  # qanda skipped when include_qa=False
 
 
 def test_assignments_and_quizzes(monkeypatch, capsys):

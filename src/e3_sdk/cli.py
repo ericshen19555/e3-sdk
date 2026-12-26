@@ -60,6 +60,7 @@ from e3_sdk.core.sso import (
 )
 from dataclasses import asdict
 from e3_sdk.domains.announcements import (
+    get_all_announcements,
     get_course_announcements,
     get_discussion_posts,
     get_site_news,
@@ -468,12 +469,59 @@ def _cmd_announcements(args: argparse.Namespace) -> int:
         return 0
     interactive = is_interactive(args)
 
+    if args.course is None:
+        def _fetch_all(client: MoodleClient) -> tuple[list[dict[str, Any]], int | None, list[dict[str, Any]] | None]:
+            discussions = get_all_announcements(
+                client,
+                include_posts=args.posts and not args.short,
+                include_qa=args.qa,
+                filter_expired=not args.include_expired,
+                all_pages=args.all_pages,
+            )
+            if args.topic is not None:
+                selected = resolve_item(
+                    discussions,
+                    args.topic or None,
+                    interactive=interactive,
+                    title="Select a discussion",
+                    label_fn=lambda d: (
+                        f"[{d.get('course_name') or d.get('course_id')}] "
+                        f"{d.get('subject') or d.get('name') or d.get('discussion') or d.get('id') or '-'}"
+                    ),
+                    id_fn=lambda d: d.get("discussion") or d.get("id"),
+                    kind="discussion",
+                )
+                did = int(selected.get("discussion") or selected.get("id"))
+                posts = get_discussion_posts(client, did)
+                return discussions, did, posts
+            return discussions, None, None
+
+        discussions, discussion_id, posts = run_with_client(args, _fetch_all)
+        if discussion_id is not None and posts is not None:
+            if args.json:
+                _print_json(posts)
+            else:
+                render_discussion_posts(posts, discussion_id=discussion_id)
+            return 0
+        if args.json:
+            _print_json(discussions)
+        else:
+            render_discussions(
+                discussions,
+                title="Announcements",
+                show_course=True,
+                show_forum=args.qa,
+                show_posts=args.posts,
+                short=args.short,
+            )
+        return 0
+
     def _fetch(client: MoodleClient) -> tuple[int, dict[str, Any], str | None, int | None, list[dict[str, Any]] | None]:
         course_id = resolve_course_id(client, args.course, interactive=interactive)
         data = get_course_announcements(
             client,
             course_id,
-            include_posts=args.posts,
+            include_posts=args.posts and not args.short,
             include_qa=args.qa,
             filter_expired=not args.include_expired,
             all_pages=args.all_pages,
@@ -510,6 +558,7 @@ def _cmd_announcements(args: argparse.Namespace) -> int:
             title=f"Announcements — {course_name or course_id}",
             show_forum=args.qa,
             show_posts=args.posts,
+            short=args.short,
         )
     return 0
 
@@ -854,11 +903,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_materials.add_argument("--json", action="store_true", help="Output JSON")
     p_materials.set_defaults(func=_cmd_materials)
 
-    p_ann = sub.add_parser("announcements", help="List course announcements and Q&A discussions")
+    p_ann = sub.add_parser("announcements", help="List announcements across all courses or a single course")
     _add_auth_args(p_ann)
-    p_ann.add_argument("course", nargs="?", metavar="COURSE", help="Course ID or subsequence query")
+    p_ann.add_argument("course", nargs="?", metavar="COURSE", help="Optional course ID or subsequence query (omit for all courses)")
     p_ann.add_argument("--qa", action="store_true", help="Include general and Q&A forums")
     p_ann.add_argument("--posts", action="store_true", help="Include post contents")
+    p_ann.add_argument("--short", action="store_true", help="Compact one-line format (like git log --oneline)")
     p_ann.add_argument("--topic", nargs="?", const="", metavar="QUERY", help="Open posts for a discussion matching title (or pick interactively)")
     p_ann.add_argument("--discussion-id", type=int, help="Fetch posts for a single discussion")
     p_ann.add_argument("--include-expired", action="store_true", help="Include expired discussions")
