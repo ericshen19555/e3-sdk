@@ -23,6 +23,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from .lock import LOCK_FILENAME
+
 _ARCHIVE_GITIGNORE = """# Temporary downloads & local credentials
 *.part
 *.token
@@ -30,6 +32,7 @@ session.json
 credentials.json
 .env
 .env.*
+.e3-archive.lock
 .DS_Store
 Thumbs.db
 """
@@ -125,10 +128,13 @@ class GitArchive:
         for entry in entries:
             if len(entry) < 4:
                 continue
-            paths.append(os.fsdecode(entry[3:]))
+            path = os.fsdecode(entry[3:])
             if b"R" in entry[:2] or b"C" in entry[:2]:
                 # In porcelain v1 -z, the original path follows the destination.
                 next(entries, None)
+            if path == LOCK_FILENAME or os.path.basename(path) == LOCK_FILENAME:
+                continue
+            paths.append(path)
         return paths
 
     def _has_staged_diff(self, paths: Sequence[str]) -> bool:

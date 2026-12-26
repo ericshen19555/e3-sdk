@@ -304,11 +304,18 @@ def _cmd_courses(args: argparse.Namespace) -> int:
 
 
 def _cmd_archive(args: argparse.Namespace) -> int:
-    from e3_sdk.archive.config import load_archive_config
+    from e3_sdk.archive.config import default_archive_config_path, load_archive_config
     from e3_sdk.archive.exporter import ArchiveOptions
+    from e3_sdk.archive.lock import archive_lock
 
     try:
-        settings = load_archive_config(args.config) if args.config else {}
+        if args.config:
+            settings = load_archive_config(args.config)
+        elif args.output is None and not getattr(args, "no_env_file", False):
+            default_cfg = default_archive_config_path()
+            settings = load_archive_config(default_cfg) if default_cfg.exists() else {}
+        else:
+            settings = {}
     except ValueError as exc:
         raise E3Error(str(exc)) from exc
     include_ids = settings.pop("include_course_ids", None)
@@ -382,7 +389,17 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         )
         return run_archive_with_ui(client, options, quiet=args.quiet, json_output=args.json)
 
-    report = run_with_client(args, _run_archive)
+    with archive_lock(settings["output_dir"]) as acquired:
+        if not acquired:
+            if args.json:
+                _print_json({"output_dir": str(settings["output_dir"]), "skipped_locked": True})
+            else:
+                render_message(
+                    f"Another archive sync is already running for {settings['output_dir']}; skipping.",
+                    level="note",
+                )
+            return 0
+        report = run_with_client(args, _run_archive)
 
     if args.json:
         _print_json(

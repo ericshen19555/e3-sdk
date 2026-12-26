@@ -3,7 +3,11 @@
 
 """Load archive options from a TOML file without coupling them to Moodle APIs."""
 
+from collections.abc import Mapping
+import json
+import os
 from pathlib import Path
+import tempfile
 import tomllib
 from typing import Any
 
@@ -16,19 +20,12 @@ _KEYS = _BOOL_KEYS | {
 }
 
 
-def load_archive_config(path: Path | str) -> dict[str, Any]:
-    """Read and validate the [archive] table. Relative output paths use the config directory."""
-    path = Path(path).expanduser()
-    try:
-        with path.open("rb") as stream:
-            data = tomllib.load(stream)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise ValueError(f"Cannot read archive config {path}: {exc}") from exc
-    if "archive" not in data:
-        raise ValueError("Archive config must contain an [archive] table")
-    table = data["archive"]
-    if not isinstance(table, dict):
-        raise ValueError("The [archive] config must be a table")
+def default_archive_config_path() -> Path:
+    """Return the default CLI archive config path (``~/.config/e3-sdk/archive.toml``)."""
+    return Path.home() / ".config" / "e3-sdk" / "archive.toml"
+
+
+def _validate_archive_settings(table: Mapping[str, Any]) -> dict[str, Any]:
     unknown = set(table) - _KEYS
     if unknown:
         raise ValueError(f"Unknown archive config keys: {', '.join(sorted(unknown))}")
@@ -44,7 +41,65 @@ def load_archive_config(path: Path | str) -> dict[str, Any]:
             raise ValueError("commit_locale must be zh or en")
         if key == "output_dir" and (not isinstance(value, str) or not value):
             raise ValueError("output_dir must be a nonempty string")
-    result = dict(table)
+    return dict(table)
+
+
+def _format_toml_value(value: Any) -> str:
+    if type(value) is bool:
+        return "true" if value else "false"
+    if type(value) is int:
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ", ".join(str(x) for x in value) + "]"
+    raise ValueError(f"Unsupported TOML value type: {type(value).__name__}")
+
+
+def write_archive_config(path: Path | str, settings: Mapping[str, Any]) -> Path:
+    """Validate and atomically write an ``[archive]`` TOML config file using stdlib only."""
+    target = Path(path).expanduser()
+    normalized: dict[str, Any] = dict(settings)
+    if "output_dir" in normalized and isinstance(normalized["output_dir"], Path):
+        normalized["output_dir"] = str(normalized["output_dir"])
+    validated = _validate_archive_settings(normalized)
+
+    lines = ["[archive]"]
+    for key, value in validated.items():
+        lines.append(f"{key} = {_format_toml_value(value)}")
+    content = "\n".join(lines) + "\n"
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def load_archive_config(path: Path | str) -> dict[str, Any]:
+    """Read and validate the [archive] table. Relative output paths use the config directory."""
+    path = Path(path).expanduser()
+    try:
+        with path.open("rb") as stream:
+            data = tomllib.load(stream)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"Cannot read archive config {path}: {exc}") from exc
+    if "archive" not in data:
+        raise ValueError("Archive config must contain an [archive] table")
+    table = data["archive"]
+    if not isinstance(table, dict):
+        raise ValueError("The [archive] config must be a table")
+    result = _validate_archive_settings(table)
     if "output_dir" in result:
         output = Path(result["output_dir"]).expanduser()
         result["output_dir"] = output if output.is_absolute() else path.parent / output
