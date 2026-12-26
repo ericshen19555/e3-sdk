@@ -21,6 +21,18 @@
   - `teaching`：教師 / 助教權限判定、透過 `core_grades_get_gradable_users` 補齊真實學號與失效選課名單、全班繳交打包與 UTF-8 BOM / Big5 CSV 處理。
   - `timetable` 與 `notifications`：交大 / 中正節次表與解析、交大公開課綱 API、行事曆待辦與近期事件、唯讀彈出通知查詢。
 - **歸檔與 Git 同步層（`e3_sdk.archive`）**：HTML 清理與轉 Markdown（含裸網址補連結與本地資產相對路徑改寫）、限制併發數的串流大檔下載（預設 4 執行緒）、增量同步狀態紀錄，以及依 `[course](type): msg` 格式分批產生的 Git commit。
+- **互動式 CLI 瀏覽器與本地快取（`e3 browse`、`e3 cache`）**：按鍵零阻塞的雙欄 TUI（附 spinner / loading 狀態）、Moodle `call_many_safe` 原生 batching、游標暫停 `250ms` 後才觸發的單槽視窗 batch 預載，以及僅限 CLI 層的兩層唯讀快取（L1 記憶體 + L2 SQLite `0600` + zlib 壓縮 + 分級 TTL + TUI SWR；可加 `--no-cache` 跳過）。實測 NYCU E3（唯讀，20 門課、21 個論壇、59 則討論）：
+
+  | 項目 | 優化前 | Batching / Inline 後 | 快取命中（L2 SQLite / L1） |
+  | :--- | ---: | ---: | ---: |
+  | `get_all_announcements`（`all_pages=True`, `qa=True`） | `4.634s` (24 req) | `3.254s` (4 req) / `0.637s` (2 req)\* | `3.4ms` / `1.5ms` (0 req) |
+  | 公告預覽切換（10 則新貼文） | `1.755s` (10 req) | `0.145s` (1 req) | — |
+  | 課程預覽切換（5 門新課） | `0.463s` (10 req) | `0.000s` (0 req) | `0.000s` (0 req) |
+  | `get_course_materials`（單課） | `0.311s` (2 req) | `0.180s` (1 req) | — |
+  | `get_enrolled_courses` | `2.885s` (2 req) | `0.302s` (2 req) | `1.4ms` / `0.6ms` (0 req) |
+  | 成績總覽（Grades overview） | `0.523s` (3 req) | `0.412s` (3 req) | `0.8ms` / `0.7ms` (0 req) |
+
+  \* `0.637s` (2 req) 為同一輪 benchmark 中 `site_info` 與 `get_enrolled_courses` 已於 L1 命中時的冷公告查詢耗時。
 
 ## 安裝
 

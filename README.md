@@ -21,6 +21,18 @@ Built on protocol knowledge and pure logic adapted from [EM3](https://github.com
   - `teaching`: teacher/TA detection, roster merge with real student IDs via `core_grades_get_gradable_users`, assignment bundles, and UTF-8 BOM/Big5 CSV & ZIP helpers.
   - `timetable` & `notifications`: NYCU/CCU period tables, public NYCU syllabus API, calendar action/upcoming events, and read-only popup notifications.
 - **Archiver & Git Sync (`e3_sdk.archive`)**: HTML-to-Markdown conversion with local asset path rewriting, bounded concurrent streaming downloads (default 4 workers), incremental state tracking, and batched Git commits formatted `[course](type): msg`.
+- **Interactive CLI Browser & Local Cache (`e3 browse`, `e3 cache`)**: Non-blocking dual-pane TUI with loading indicators, Moodle `call_many_safe` batching, pause-debounced (`250ms`) windowed batch preload, and a CLI-only two-tier read-only cache (L1 session memory + L2 SQLite `0600` with zlib compression, tiered TTL, and TUI stale-while-revalidate; pass `--no-cache` to bypass). Real read-only NYCU E3 timings (20 courses, 21 forums, 59 discussions):
+
+  | Operation | Before | After Batching / Inline | Cached (L2 SQLite / L1) |
+  | :--- | ---: | ---: | ---: |
+  | `get_all_announcements` (`all_pages=True`, `qa=True`) | `4.634s` (24 req) | `3.254s` (4 req) / `0.637s` (2 req)\* | `3.4ms` / `1.5ms` (0 req) |
+  | Announcements preview switch (10 items) | `1.755s` (10 req) | `0.145s` (1 req) | — |
+  | Courses preview switch (5 courses) | `0.463s` (10 req) | `0.000s` (0 req) | `0.000s` (0 req) |
+  | `get_course_materials` (1 course) | `0.311s` (2 req) | `0.180s` (1 req) | — |
+  | `get_enrolled_courses` | `2.885s` (2 req) | `0.302s` (2 req) | `1.4ms` / `0.6ms` (0 req) |
+  | Grades overview | `0.523s` (3 req) | `0.412s` (3 req) | `0.8ms` / `0.7ms` (0 req) |
+
+  \* `0.637s` (2 req) was measured with `site_info` and `get_enrolled_courses` already warm in the same benchmark run.
 
 ## Installation
 
