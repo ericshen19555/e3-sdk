@@ -10,3 +10,9 @@ Explicit `e3 update` command and non-blocking, cached update check for interacti
 - **TTL & error backoff**: Successful checks stay fresh for 24 hours (`CHECK_TTL_SECONDS`). Network/parse failures cache `ok=False` for 3 hours (`ERROR_BACKOFF_SECONDS`) so offline environments do not retry on every invocation. Any change to `local_commit` or `repo_url` automatically invalidates the cache.
 - **Non-blocking & unattended suppression**: Disabled when `stderr` is not a TTY, `--json` / `--quiet` / `--print-token` / `--no-input` is passed, `E3_NO_INPUT` or `E3_NO_UPDATE_CHECK` is truthy, or the command is `completion`, `schedule`, or `update`. Interactive commands read cache synchronously and refresh on a daemon thread (`2.5s` timeout) only when stale; notices go exclusively to `stderr` or the TUI header badge.
 - **Upgrade execution**: `e3 update` delegates upgrades to `uv tool upgrade e3-sdk` (or `uv tool install --upgrade e3-sdk[cli] @ git+<repo>@<ref>` when `--ref` is provided), passes through `--reinstall`, and clears `update-check.json` on success.
+
+## Known Limitations
+
+- **Minimal metadata**: Git Smart HTTP `info/refs` exposes only commit SHAs and ref names—no release notes, changelogs, or SemVer/breaking-change distinction.
+- **Commit-level noise**: Any new commit on the tracked branch (including docs or chore commits) triggers an update notice.
+- **Distribution assumptions**: Relies on a public HTTP(S) Git URL install with `direct_url.json` (`vcs_info.commit_id`); it does not cover private repos requiring auth or non-Git distributions (e.g., PyPI wheels, Homebrew). If distribution changes later, the check/upgrade functions here are the natural seam to revisit.
