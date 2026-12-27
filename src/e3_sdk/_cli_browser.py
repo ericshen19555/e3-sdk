@@ -506,6 +506,7 @@ class BrowserState:
     raw_preview: bool = False
     show_help: bool = False
     status: str = ""
+    update_notice: str | None = None
     pending_action: str | None = None
     loader: _AsyncVfsLoader | None = field(default=None, repr=False)
     spinner_tick: int = 0
@@ -1381,6 +1382,8 @@ def _build_frame_rows(
         header_suffix_parts.append(f"[/{clean_filter}{'_' if state.filtering else ''}]")
     if sel_count:
         header_suffix_parts.append(f"[{sel_count} selected]")
+    if state.update_notice and term_w >= 56:
+        header_suffix_parts.append(_sanitize_terminal_text(state.update_notice, multiline=False))
     header_suffix = "  ".join(header_suffix_parts)
     header_inner_w = _content_budget(term_w)
     suffix_reserve = (_display_width(header_suffix) + 2) if header_suffix else 0
@@ -2023,6 +2026,7 @@ def run_browser(
     root: VfsNode,
     *,
     output_dir: Path | None = None,
+    update_check: Any | None = None,
 ) -> int:
     """Launch the interactive filesystem browser rooted at *root*."""
     use_rich = HAS_RICH and termios is not None
@@ -2065,6 +2069,14 @@ def run_browser(
             output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR,
             loader=active_loader,
         )
+        if update_check is not None:
+            from e3_sdk._cli_update import format_tui_update_badge
+
+            def _on_update(update_status: Any) -> None:
+                state.update_notice = format_tui_update_badge(update_status)
+                active_loader.notify_revalidated()
+
+            update_check.set_listener(_on_update)
         differ = _FrameDiffer()
         kitty_active = False
 
@@ -2142,6 +2154,8 @@ def run_browser(
             elif action == "download_batch":
                 _run_download_action(client, state, batch=True, console=console)
     finally:
+        if update_check is not None:
+            update_check.set_listener(None)
         if loader is not None:
             loader.close()
         if prev_allow_stale is not None and isinstance(client, CachingMoodleClient):

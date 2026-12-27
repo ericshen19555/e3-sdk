@@ -93,6 +93,10 @@ e3 schedule uninstall
 
 # 直接呼叫唯讀 Moodle Web Service 函式
 uv run e3 ws core_course_get_contents courseid=25283
+
+# 檢查或更新 CLI（uv tool Git 安裝）
+e3 update --check
+e3 update
 ```
 
 ### Shell 自動補全

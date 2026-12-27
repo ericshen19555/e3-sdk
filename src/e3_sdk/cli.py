@@ -96,11 +96,17 @@ def _browser_output_dir(args: argparse.Namespace) -> Path | None:
     return Path(raw) if raw else None
 
 
-def run_browser(client: Any, root: Any, *, output_dir: Path | None = None) -> int:
+def run_browser(
+    client: Any,
+    root: Any,
+    *,
+    output_dir: Path | None = None,
+    update_check: Any | None = None,
+) -> int:
     """Lazily import and launch the interactive TUI browser."""
     from e3_sdk._cli_browser import run_browser as _run_browser
 
-    return _run_browser(client, root, output_dir=output_dir)
+    return _run_browser(client, root, output_dir=output_dir, update_check=update_check)
 
 
 def _cmd_open(args: argparse.Namespace) -> int:
@@ -122,6 +128,14 @@ def _cmd_open(args: argparse.Namespace) -> int:
             root = build_course_root(client, match)
         else:
             root = build_workspace_root(client, include_test_zone=args.include_test_zone)
+        update_check = getattr(args, "_update_check", None)
+        if update_check is not None:
+            return run_browser(
+                client,
+                root,
+                output_dir=_browser_output_dir(args),
+                update_check=update_check,
+            )
         return run_browser(client, root, output_dir=_browser_output_dir(args))
 
     return run_with_client(args, _run)
@@ -1029,6 +1043,12 @@ def _cmd_completion(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_update(args: argparse.Namespace) -> int:
+    from e3_sdk._cli_update import run_update
+
+    return run_update(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="e3",
@@ -1148,6 +1168,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg_edit.add_argument("--config", type=Path, help="Path to archive TOML config file")
     p_cfg_edit.set_defaults(func=_cmd_config_edit)
 
+    p_update = sub.add_parser("update", help="Check for or install e3-sdk updates")
+    p_update.add_argument("--check", action="store_true", help="Check for updates without upgrading")
+    p_update.add_argument("--ref", help="Upgrade to a specific branch, tag, or commit")
+    p_update.add_argument("--reinstall", action="store_true", help="Force reinstall via uv")
+    p_update.add_argument("--json", action="store_true", help="Output JSON (for --check)")
+    p_update.set_defaults(func=_cmd_update)
+
     p_ws = sub.add_parser("ws", help="Call a read-only Moodle Web Service function directly")
     _add_auth_args(p_ws)
     p_ws.add_argument("wsfunction", help="Moodle WS function name (read-only enforced)")
@@ -1262,14 +1289,26 @@ def main(argv: list[str] | None = None) -> int:
         else:
             parser.print_help()
             return 0
+    bg_update: Any = None
+    from e3_sdk._cli_update import BackgroundUpdateCheck, format_update_notice, should_check_updates
+
+    if should_check_updates(args):
+        bg_update = BackgroundUpdateCheck()
+        bg_update.start()
+        args._update_check = bg_update
     try:
-        return int(args.func(args))
+        rc = int(args.func(args))
     except E3Error as exc:
         render_message(str(exc), level="error")
         return 1
     except KeyboardInterrupt:
         render_message("aborted", level="warning")
         return 130
+    if rc == 0 and bg_update is not None:
+        update_status = bg_update.current_update()
+        if update_status is not None:
+            render_message(format_update_notice(update_status), level="note", file=sys.stderr)
+    return rc
 
 
 if __name__ == "__main__":

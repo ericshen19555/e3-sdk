@@ -18,3 +18,4 @@ Superfile-inspired dual-pane interactive CLI browser over the E3 virtual filesys
 - **Dynamic resize handling**: Combines `SIGWINCH` (when available on the platform) with polling resize detection and collapses to a single preview pane below 56 columns.
 - **Optional Rich & POSIX fallback**: Falls back to `_run_plain_browser` when `rich` is not installed or POSIX `termios` is unavailable (e.g., Windows).
 - **Shared export pipeline**: Selective and batch downloads reuse `ConcurrentDownloader` with collision-safe paths.
+- **Non-blocking update badge**: `run_browser` accepts an optional `update_check` handle (`_cli_update.BackgroundUpdateCheck`) and displays `[update: e3 update]` in the header suffix when `term_w >= 56` without blocking input or clearing it on navigation.

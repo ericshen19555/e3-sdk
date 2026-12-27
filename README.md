@@ -93,6 +93,10 @@ e3 schedule uninstall
 
 # Inspect a read-only Moodle Web Service function directly
 uv run e3 ws core_course_get_contents courseid=25283
+
+# Check for or install CLI updates (uv tool Git installs)
+e3 update --check
+e3 update
 ```
 
 ### Archive selection
