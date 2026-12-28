@@ -846,6 +846,7 @@ class BrowserState:
     show_help: bool = False
     status: str = ""
     status_kind: str = "light"
+    status_level: str = "normal"
     status_set_at: float | None = None
     update_notice: str | None = None
     pending_action: str | None = None
@@ -889,19 +890,21 @@ class BrowserState:
     def breadcrumbs(self) -> str:
         return " / ".join(f.node.label for f in self.stack)
 
-    def set_status(self, message: str, *, kind: str = "light") -> None:
-        """Set status text with lifecycle *kind* (``light``, ``sticky``, or ``busy``)."""
+    def set_status(self, message: str, *, kind: str = "light", level: str = "normal") -> None:
+        """Set status text with lifecycle *kind* (``light``, ``sticky``, or ``busy``) and *level*."""
         if not message:
             self.clear_status()
             return
         self.status = message
         self.status_kind = kind
+        self.status_level = level
         self.status_set_at = self._clock()
 
     def clear_status(self) -> None:
         """Clear the active status message and its lifecycle metadata."""
         self.status = ""
         self.status_kind = "light"
+        self.status_level = "normal"
         self.status_set_at = None
 
     def expire_status(self, *, on_keypress: bool = False) -> bool:
@@ -2199,8 +2202,9 @@ def _build_frame_rows(
         prompt = f"Evict recent clipboard file(s) ({names})? [y/N] (tune E3_COPY_CACHE_MB)"
         footer_text = _style_str(_truncate_cells(prompt, footer_inner_w), "bold yellow", console)
     elif state.status:
+        status_style = "bold red" if state.status_level == "error" else "bold yellow"
         footer_text = _style_str(
-            _truncate_cells(state.status, footer_inner_w), "bold yellow", console
+            _truncate_cells(state.status, footer_inner_w), status_style, console
         )
     else:
         hints = "↑/↓ move · → open · ← back · Space sel · y/Y copy · d dl · D batch · / filter · m raw · ? help · q quit"
@@ -2910,6 +2914,7 @@ def run_browser(
     output_dir: Path | None = None,
     update_check: Any | None = None,
     copy_config: BrowseCopyConfig | None = None,
+    startup_error: str | None = None,
 ) -> int:
     """Launch the interactive filesystem browser rooted at *root*."""
     effective_copy_config = copy_config if copy_config is not None else BrowseCopyConfig()
@@ -2921,6 +2926,9 @@ def run_browser(
             copy_config=effective_copy_config,
             loader=None,
         )
+        if startup_error:
+            render_message(startup_error, level="error")
+            state.set_status(startup_error, kind="sticky", level="error")
         return _run_plain_browser(client, state)
 
     assert termios is not None
@@ -2963,6 +2971,8 @@ def run_browser(
             copy_config=effective_copy_config,
             loader=active_loader,
         )
+        if startup_error:
+            state.set_status(startup_error, kind="sticky", level="error")
         if update_check is not None:
             from e3_sdk._cli_update import format_tui_update_badge
 

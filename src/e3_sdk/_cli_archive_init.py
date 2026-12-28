@@ -22,6 +22,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from e3_sdk._cli_config import (
+    default_config_path,
+    legacy_archive_config_warning,
+    write_default_config_template,
+)
 from e3_sdk._cli_env import (
     offer_password_save,
     resolve_config,
@@ -31,11 +36,6 @@ from e3_sdk._cli_env import (
 )
 from e3_sdk._cli_prompt import is_interactive
 from e3_sdk._cli_ui import render_message
-from e3_sdk.archive.config import (
-    default_archive_config_path,
-    load_archive_config,
-    write_archive_config,
-)
 from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import E3Error
 from e3_sdk.core.sites import BUILTIN_SITES
@@ -87,6 +87,18 @@ def run_archive_init(args: argparse.Namespace) -> int:
     """Guide an interactive user through auth, archive settings, and exclusions."""
     if not is_interactive(args):
         raise E3Error("e3 archive init requires an interactive terminal.")
+
+    config_path = Path(args.config).expanduser() if args.config else default_config_path()
+    if not args.config:
+        legacy_warning = legacy_archive_config_warning()
+        if legacy_warning and not config_path.exists():
+            render_message(legacy_warning, level="warning")
+            return 0
+    if config_path.exists():
+        raise E3Error(
+            f"Config already exists at {config_path}; run 'e3 config edit' to modify it "
+            "(or pass --config PATH for another archive)."
+        )
 
     config = resolve_config(args, require_explicit_exists=False)
     site_ids = ", ".join(site.id for site in BUILTIN_SITES)
@@ -162,18 +174,10 @@ def run_archive_init(args: argparse.Namespace) -> int:
             save_password(config.env_path, password, username)
             render_message(f"saved E3_USERNAME and E3_PASSWORD to {config.env_path}", level="note")
 
-    config_path = Path(args.config).expanduser() if args.config else default_archive_config_path()
-    existing: dict[str, Any] = {}
-    if config_path.exists():
-        try:
-            existing = load_archive_config(config_path)
-        except ValueError as exc:
-            render_message(f"Ignoring invalid existing config {config_path}: {exc}", level="warning")
+    default_out = "./e3-archive"
+    output_dir = Path(_prompt_text("Archive output directory", default=default_out)).expanduser().resolve()
 
-    default_out = str(existing.get("output_dir") or (Path.home() / "e3-archive"))
-    output_dir = Path(_prompt_text("Archive output directory", default=default_out)).expanduser()
-
-    exclude_course_ids: list[int] = list(existing.get("exclude_course_ids", []))
+    exclude_course_ids: list[int] = []
     try:
         raw_courses = run_with_client(
             args,
@@ -207,21 +211,14 @@ def run_archive_init(args: argparse.Namespace) -> int:
             exclude_course_ids = sorted({courses[i - 1].id for i in indices})
             break
 
-    settings: dict[str, Any] = dict(existing)
-    settings["output_dir"] = str(output_dir)
-    settings.setdefault("max_workers", 4)
-    settings.setdefault("include_mail", False)
-    settings.setdefault("include_grades", True)
-    settings.setdefault("commit_locale", "zh")
-    if exclude_course_ids:
-        settings["exclude_course_ids"] = exclude_course_ids
-    else:
-        settings.pop("exclude_course_ids", None)
-
-    written = write_archive_config(config_path, settings)
-    render_message(f"Saved archive config to {written}", level="success")
+    written = write_default_config_template(
+        config_path,
+        output_dir=output_dir,
+        exclude_course_ids=exclude_course_ids,
+    )
+    render_message(f"Saved config to {written}", level="success")
     print("Next steps:", file=sys.stderr)
     print("  1. Run 'e3 archive' to sync your courses once.", file=sys.stderr)
     print("  2. Run 'e3 schedule install --every 30m' for automatic background sync.", file=sys.stderr)
-    print("  3. Run 'e3 config edit' anytime to tweak advanced options.", file=sys.stderr)
+    print("  3. Run 'e3 config show' or 'e3 config edit' anytime to inspect or tweak options.", file=sys.stderr)
     return 0

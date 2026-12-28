@@ -103,34 +103,38 @@ def run_browser(
     output_dir: Path | None = None,
     update_check: Any | None = None,
     copy_config: Any | None = None,
+    startup_error: str | None = None,
 ) -> int:
     """Lazily import and launch the interactive TUI browser."""
     from e3_sdk._cli_browser import run_browser as _run_browser
 
-    return _run_browser(
-        client,
-        root,
-        output_dir=output_dir,
-        update_check=update_check,
-        copy_config=copy_config,
-    )
+    kwargs: dict[str, Any] = {
+        "output_dir": output_dir,
+        "update_check": update_check,
+        "copy_config": copy_config,
+    }
+    if startup_error is not None:
+        kwargs["startup_error"] = startup_error
+    return _run_browser(client, root, **kwargs)
 
 
 def _cmd_open(args: argparse.Namespace) -> int:
+    from e3_sdk._cli_clipboard import load_browse_copy_config
+    from e3_sdk._cli_config import format_config_error, load_config_lenient
+
+    loaded = getattr(args, "_loaded_config", None) or load_config_lenient()
+    startup_error = format_config_error(loaded, compact=True) if loaded.issues else None
+
     if not is_interactive(args) or not sys.stdout.isatty():
+        if loaded.issues:
+            render_message(format_config_error(loaded), level="error")
         raise E3Error("Interactive browser requires a TTY (and cannot be used with --no-input or --json).")
 
-    from e3_sdk._cli_clipboard import load_browse_copy_config
-
-    env_path, env_enabled = _cli_env.resolve_env_path(args, require_explicit_exists=False)
-    env_values = (
-        _cli_env.load_env_file(env_path)
-        if env_enabled and env_path is not None and env_path.exists()
-        else {}
-    )
-    copy_config = load_browse_copy_config(env_values=env_values)
+    copy_config = load_browse_copy_config(toml_values=loaded.sections.get("tui", {}))
+    entered_browser = False
 
     def _run(client: MoodleClient) -> int:
+        nonlocal entered_browser
         if args.course:
             course_id = resolve_course_id(
                 client,
@@ -146,22 +150,23 @@ def _cmd_open(args: argparse.Namespace) -> int:
         else:
             root = build_workspace_root(client, include_test_zone=args.include_test_zone)
         update_check = getattr(args, "_update_check", None)
+        kwargs: dict[str, Any] = {
+            "output_dir": _browser_output_dir(args),
+            "copy_config": copy_config,
+        }
         if update_check is not None:
-            return run_browser(
-                client,
-                root,
-                output_dir=_browser_output_dir(args),
-                update_check=update_check,
-                copy_config=copy_config,
-            )
-        return run_browser(
-            client,
-            root,
-            output_dir=_browser_output_dir(args),
-            copy_config=copy_config,
-        )
+            kwargs["update_check"] = update_check
+        if startup_error is not None:
+            kwargs["startup_error"] = startup_error
+        entered_browser = True
+        return run_browser(client, root, **kwargs)
 
-    return run_with_client(args, _run)
+    try:
+        return run_with_client(args, _run)
+    except E3Error:
+        if not entered_browser and loaded.issues:
+            render_message(format_config_error(loaded), level="error")
+        raise
 
 
 def _course_name_map(client: MoodleClient) -> dict[int, str]:
@@ -411,20 +416,33 @@ def _cmd_archive(args: argparse.Namespace) -> int:
 
         return run_archive_init(args)
 
-    from e3_sdk.archive.config import default_archive_config_path, load_archive_config
+    from e3_sdk._cli_config import (
+        archive_settings_from_loaded,
+        format_config_error,
+        legacy_archive_config_warning,
+        load_config_lenient,
+    )
     from e3_sdk.archive.exporter import ArchiveOptions
     from e3_sdk.archive.lock import archive_lock
 
-    try:
-        if args.config:
-            settings = load_archive_config(args.config)
-        elif args.output is None and not getattr(args, "no_env_file", False):
-            default_cfg = default_archive_config_path()
-            settings = load_archive_config(default_cfg) if default_cfg.exists() else {}
-        else:
-            settings = {}
-    except ValueError as exc:
-        raise E3Error(str(exc)) from exc
+    if args.config:
+        cfg_path = Path(args.config).expanduser()
+        if not cfg_path.exists():
+            raise E3Error(f"Cannot read archive config {cfg_path}: file not found")
+        loaded = load_config_lenient(cfg_path)
+        if loaded.issues:
+            render_message(format_config_error(loaded), level="error")
+        settings = archive_settings_from_loaded(loaded)
+    elif args.output is None and not getattr(args, "no_env_file", False):
+        legacy_warning = legacy_archive_config_warning()
+        if legacy_warning:
+            render_message(legacy_warning, level="warning")
+        loaded = getattr(args, "_loaded_config", None) or load_config_lenient()
+        if loaded.issues and not getattr(args, "_config_error_reported", False):
+            render_message(format_config_error(loaded), level="error")
+        settings = archive_settings_from_loaded(loaded) if loaded.exists else {}
+    else:
+        settings = {}
     include_ids = settings.pop("include_course_ids", None)
     exclude_ids = settings.pop("exclude_course_ids", [])
     if args.course_id is not None:
@@ -434,7 +452,7 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         raise E3Error("Course IDs must be positive integers.")
     if args.output is not None:
         settings["output_dir"] = Path(args.output)
-    settings.setdefault("output_dir", Path("./archive"))
+    settings.setdefault("output_dir", Path("./e3-archive"))
     if args.workers is not None:
         if args.workers < 1:
             raise E3Error("Workers must be a positive integer.")
@@ -1001,37 +1019,111 @@ def _cmd_schedule_uninstall(_args: argparse.Namespace) -> int:
     return uninstall_schedule()
 
 
-def _resolve_config_path(args: argparse.Namespace) -> Path:
-    from e3_sdk.archive.config import default_archive_config_path
+def _resolve_config_write_path(args: argparse.Namespace) -> Path:
+    from e3_sdk._cli_config import default_config_path
 
-    return Path(args.config).expanduser() if args.config else default_archive_config_path()
+    return Path(args.config).expanduser() if args.config else default_config_path()
+
+
+def _load_cli_config_target(args: argparse.Namespace, *, require_explicit_exists: bool = False) -> Any:
+    from e3_sdk._cli_config import load_config_lenient
+
+    if args.config:
+        cfg_path = Path(args.config).expanduser()
+        if require_explicit_exists and not cfg_path.exists():
+            raise E3Error(f"Config file not found: {cfg_path}")
+        return load_config_lenient(cfg_path)
+    return getattr(args, "_loaded_config", None) or load_config_lenient()
 
 
 def _cmd_config_show(args: argparse.Namespace) -> int:
-    cfg_path = _resolve_config_path(args)
-    print(f"Config file: {cfg_path}")
-    if not cfg_path.exists():
-        print("Status: not configured (run 'e3 archive init' to create it)")
+    from e3_sdk._cli_config import (
+        CONFIG_SCHEMA,
+        format_config_error,
+        format_config_value,
+        legacy_archive_config_warning,
+        render_default_config_template,
+        resolve_effective_entries,
+    )
+    from e3_sdk._cli_ui import _can_rich_tty, _table
+
+    if getattr(args, "default", False):
+        if getattr(args, "json", False):
+            render_json_pretty(
+                [
+                    {
+                        "key": f.key,
+                        "default": list(f.default) if isinstance(f.default, list) else (
+                            dict(f.default) if isinstance(f.default, dict) else f.default
+                        ),
+                        "description": f.description,
+                        "env_var": f.env_var,
+                    }
+                    for f in CONFIG_SCHEMA
+                ]
+            )
+        else:
+            print(render_default_config_template(), end="")
         return 0
-    print(cfg_path.read_text(encoding="utf-8"), end="")
+
+    if not args.config:
+        legacy_warning = legacy_archive_config_warning()
+        if legacy_warning:
+            render_message(legacy_warning, level="warning")
+
+    loaded = _load_cli_config_target(args, require_explicit_exists=True)
+    if loaded.issues:
+        render_message(format_config_error(loaded), level="error")
+    entries = resolve_effective_entries(loaded)
+    if getattr(args, "json", False):
+        render_json_pretty(
+            {
+                "path": str(loaded.path),
+                "exists": loaded.exists,
+                "entries": entries,
+            }
+        )
+        return 0
+
+    rows = [
+        (
+            str(entry["key"]),
+            format_config_value(entry["value"]),
+            str(entry["source"]),
+            str(entry["description"]),
+        )
+        for entry in entries
+    ]
+    title = (
+        f"Configuration ({loaded.path})"
+        if loaded.exists
+        else f"Configuration ({loaded.path}, not created — using defaults)"
+    )
+    if _can_rich_tty():
+        _table(title, ("Key", "Value", "Source", "Description"), rows)
+    else:
+        print(title)
+        for key, value, source, desc in rows:
+            print(f"{key:<28} {value:<18} [{source}]  {desc}")
     return 0
 
 
 def _cmd_config_edit(args: argparse.Namespace) -> int:
-    from e3_sdk.archive.config import load_archive_config, write_archive_config
+    from e3_sdk._cli_config import (
+        format_config_error,
+        legacy_archive_config_warning,
+        load_config_lenient,
+        write_default_config_template,
+    )
 
-    cfg_path = _resolve_config_path(args)
+    cfg_path = _resolve_config_write_path(args)
     if not cfg_path.exists():
-        write_archive_config(
-            cfg_path,
-            {
-                "output_dir": str(Path.home() / "e3-archive"),
-                "max_workers": 4,
-                "include_mail": False,
-                "include_grades": True,
-                "commit_locale": "zh",
-            },
-        )
+        if not args.config:
+            legacy_warning = legacy_archive_config_warning()
+            if legacy_warning:
+                render_message(legacy_warning, level="warning")
+                return 0
+        write_default_config_template(cfg_path)
     editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
     if editor:
         editor_cmd = shlex.split(editor)
@@ -1042,10 +1134,9 @@ def _cmd_config_edit(args: argparse.Namespace) -> int:
         editor_cmd = [fallback]
 
     subprocess.run([*editor_cmd, str(cfg_path)], check=False)
-    try:
-        load_archive_config(cfg_path)
-    except ValueError as exc:
-        render_message(f"Invalid archive config: {exc}", level="warning")
+    loaded = load_config_lenient(cfg_path)
+    if loaded.issues:
+        render_message(f"Invalid config: {format_config_error(loaded)}", level="error")
         return 1
     return 0
 
@@ -1182,13 +1273,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_sched_uninstall = schedule_sub.add_parser("uninstall", help="Remove the installed schedule")
     p_sched_uninstall.set_defaults(func=_cmd_schedule_uninstall)
 
-    p_config = sub.add_parser("config", help="Inspect or edit local archive configuration")
+    p_config = sub.add_parser("config", help="Inspect or edit unified TOML configuration")
     config_sub = p_config.add_subparsers(dest="config_command", required=True)
-    p_cfg_show = config_sub.add_parser("show", help="Print the archive TOML configuration")
-    p_cfg_show.add_argument("--config", type=Path, help="Path to archive TOML config file")
+    p_cfg_show = config_sub.add_parser("show", help="Show active settings or the default config template")
+    p_cfg_show.add_argument("--config", type=Path, help="Path to TOML config file")
+    p_cfg_show.add_argument(
+        "--default",
+        action="store_true",
+        help="Print the commented default config.toml template for this version",
+    )
+    p_cfg_show.add_argument("--json", action="store_true", help="Output JSON")
     p_cfg_show.set_defaults(func=_cmd_config_show)
-    p_cfg_edit = config_sub.add_parser("edit", help="Open the archive TOML configuration in $EDITOR")
-    p_cfg_edit.add_argument("--config", type=Path, help="Path to archive TOML config file")
+    p_cfg_edit = config_sub.add_parser("edit", help="Open config.toml in $EDITOR (creates template if missing)")
+    p_cfg_edit.add_argument("--config", type=Path, help="Path to TOML config file")
     p_cfg_edit.set_defaults(func=_cmd_config_edit)
 
     p_update = sub.add_parser("update", help="Check for or install e3-sdk updates")
@@ -1312,10 +1409,27 @@ def main(argv: list[str] | None = None) -> int:
         else:
             parser.print_help()
             return 0
-    bg_update: Any = None
+    from e3_sdk._cli_config import (
+        format_config_error,
+        legacy_archive_config_warning,
+        load_config_lenient,
+    )
     from e3_sdk._cli_update import BackgroundUpdateCheck, format_update_notice, should_check_updates
 
-    if should_check_updates(args):
+    loaded_cfg = load_config_lenient()
+    args._loaded_config = loaded_cfg
+    args._config_error_reported = False
+    if args.command not in ("open", "config", "archive", "completion"):
+        legacy_warning = legacy_archive_config_warning()
+        if legacy_warning:
+            render_message(legacy_warning, level="warning")
+    if loaded_cfg.issues and args.command not in ("open", "config", "archive", "completion"):
+        render_message(format_config_error(loaded_cfg), level="error")
+        args._config_error_reported = True
+
+    bg_update: Any = None
+    config_check = loaded_cfg.sections.get("update", {}).get("check")
+    if should_check_updates(args, config_check=config_check):
         bg_update = BackgroundUpdateCheck()
         bg_update.start()
         args._update_check = bg_update

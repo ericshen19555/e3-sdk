@@ -79,10 +79,15 @@ uv run e3
 uv run e3 get grades --json
 uv run e3 get announcements --short
 
-# 互動式歸檔設定精靈（建立 ~/.config/e3-sdk/archive.toml 與登入設定）
+# 互動式歸檔設定精靈（建立 ~/.config/e3-sdk/config.toml 與登入設定）
 e3 archive init
 
-# 執行課程歸檔（預設讀取 ~/.config/e3-sdk/archive.toml，TTY 下會詢問 [y/N]，
+# 檢視生效設定、查看預設註解模板或編輯 config.toml
+e3 config show
+e3 config show --default
+e3 config edit
+
+# 執行課程歸檔（預設讀取 ~/.config/e3-sdk/config.toml，TTY 下會詢問 [y/N]，
 # 內建 <output_dir>/.e3-archive.lock 防重入鎖；加 -y/--yes 可略過確認）
 e3 archive
 

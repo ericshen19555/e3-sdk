@@ -302,6 +302,16 @@ def test_should_check_updates(
     assert _cli_update.should_check_updates(args, stderr_isatty=stderr_isatty) is expected
 
 
+def test_should_check_updates_respects_config_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("E3_NO_UPDATE_CHECK", raising=False)
+    monkeypatch.delenv("E3_NO_INPUT", raising=False)
+    args = argparse.Namespace(command="get")
+    assert _cli_update.should_check_updates(args, stderr_isatty=True, config_check=True) is True
+    assert _cli_update.should_check_updates(args, stderr_isatty=True, config_check=False) is False
+    monkeypatch.setenv("E3_NO_UPDATE_CHECK", "1")
+    assert _cli_update.should_check_updates(args, stderr_isatty=True, config_check=True) is False
+
+
 def test_cli_update_check_modes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

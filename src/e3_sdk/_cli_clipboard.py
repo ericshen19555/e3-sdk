@@ -126,28 +126,48 @@ def parse_ext_rules(raw: str | None) -> dict[str, str]:
     return rules
 
 
+def _coerce_toml_ext_rules(raw: Any) -> dict[str, str]:
+    if isinstance(raw, dict):
+        rules: dict[str, str] = {}
+        for k, v in raw.items():
+            ext = str(k).strip().lower()
+            mode = str(v).strip().lower()
+            if ext and mode in ("content", "file"):
+                rules[ext if ext.startswith(".") else f".{ext}"] = mode
+        return rules
+    if isinstance(raw, str):
+        return parse_ext_rules(raw)
+    return {}
+
+
 def load_browse_copy_config(
     *,
-    env_values: Mapping[str, str] | None = None,
+    toml_values: Mapping[str, Any] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> BrowseCopyConfig:
-    """Resolve browse copy settings honoring ``environ > env_values > default``."""
+    """Resolve browse copy settings honoring ``environ > toml_values > default``."""
     proc = os.environ if environ is None else environ
-    file_map = {} if env_values is None else env_values
+    toml_map = {} if toml_values is None else toml_values
 
-    def _get(key: str) -> str | None:
-        if key in proc and proc[key].strip() != "":
-            return proc[key]
-        val = file_map.get(key)
-        if val is not None and val.strip() != "":
-            return val
+    def _get(toml_key: str, env_key: str) -> str | None:
+        if env_key in proc and proc[env_key].strip() != "":
+            return proc[env_key]
+        if toml_key in toml_map and toml_map[toml_key] is not None:
+            raw_toml = toml_map[toml_key]
+            if isinstance(raw_toml, bool):
+                return "1" if raw_toml else "0"
+            text = str(raw_toml).strip()
+            if text != "":
+                return text
         return None
 
-    text_default_raw = (_get("E3_COPY_TEXT_DEFAULT") or "content").strip().lower()
+    text_default_raw = (_get("copy_text_default", "E3_COPY_TEXT_DEFAULT") or "content").strip().lower()
     text_default = text_default_raw if text_default_raw in ("content", "file") else "content"
 
-    # Merge env-file rules first, then process-env rules so per-ext overrides compose cleanly.
-    merged_rules = parse_ext_rules(file_map.get("E3_COPY_EXT_RULES"))
+    # Merge config.toml rules first, then process-env rules so per-ext overrides compose cleanly.
+    merged_rules: dict[str, str] = {}
+    if "copy_ext_rules" in toml_map:
+        merged_rules.update(_coerce_toml_ext_rules(toml_map["copy_ext_rules"]))
     if "E3_COPY_EXT_RULES" in proc:
         proc_raw = proc["E3_COPY_EXT_RULES"].strip()
         if not proc_raw:
@@ -156,12 +176,12 @@ def load_browse_copy_config(
             merged_rules.update(parse_ext_rules(proc_raw))
 
     return BrowseCopyConfig(
-        max_file_mb=_parse_positive_int(_get("E3_COPY_MAX_MB"), DEFAULT_COPY_MAX_MB),
-        cache_mb=_parse_positive_int(_get("E3_COPY_CACHE_MB"), DEFAULT_COPY_CACHE_MB),
+        max_file_mb=_parse_positive_int(_get("copy_max_mb", "E3_COPY_MAX_MB"), DEFAULT_COPY_MAX_MB),
+        cache_mb=_parse_positive_int(_get("copy_cache_mb", "E3_COPY_CACHE_MB"), DEFAULT_COPY_CACHE_MB),
         text_default=text_default,
         ext_rules=merged_rules,
-        copy_on_download=_parse_bool(_get("E3_COPY_ON_DOWNLOAD"), True),
-        open_on_download=_parse_bool(_get("E3_OPEN_ON_DOWNLOAD"), False),
+        copy_on_download=_parse_bool(_get("copy_on_download", "E3_COPY_ON_DOWNLOAD"), True),
+        open_on_download=_parse_bool(_get("open_on_download", "E3_OPEN_ON_DOWNLOAD"), False),
     )
 
 

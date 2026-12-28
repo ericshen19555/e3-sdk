@@ -245,7 +245,7 @@ def test_parse_ext_rules_and_load_browse_copy_config() -> None:
         ".pdf": "file",
     }
 
-    defaults = load_browse_copy_config(env_values={}, environ={})
+    defaults = load_browse_copy_config(toml_values={}, environ={})
     assert defaults.max_file_mb == 50
     assert defaults.cache_mb == 256
     assert defaults.text_default == "content"
@@ -253,27 +253,27 @@ def test_parse_ext_rules_and_load_browse_copy_config() -> None:
     assert defaults.copy_on_download is True
     assert defaults.open_on_download is False
 
-    cfg = load_browse_copy_config(
-        env_values={
-            "E3_COPY_MAX_MB": "20",
-            "E3_COPY_CACHE_MB": "100",
-            "E3_COPY_TEXT_DEFAULT": "file",
-            "E3_COPY_EXT_RULES": ".md=content,.pdf=file",
-            "E3_COPY_ON_DOWNLOAD": "0",
-            "E3_OPEN_ON_DOWNLOAD": "1",
+    # Precedence: environ > config.toml [tui] > default
+    toml_cfg = load_browse_copy_config(
+        toml_values={
+            "copy_max_mb": 42,
+            "copy_cache_mb": 512,
+            "copy_text_default": "file",
+            "copy_ext_rules": {".md": "file", ".txt": "file"},
+            "copy_on_download": False,
+            "open_on_download": True,
         },
         environ={
-            "E3_COPY_MAX_MB": "35",
+            "E3_COPY_MAX_MB": "99",
             "E3_COPY_EXT_RULES": ".pdf=content",
-            "E3_COPY_ON_DOWNLOAD": "true",
         },
     )
-    assert cfg.max_file_mb == 35
-    assert cfg.cache_mb == 100
-    assert cfg.text_default == "file"
-    assert cfg.ext_rules == {".md": "content", ".pdf": "content"}
-    assert cfg.copy_on_download is True
-    assert cfg.open_on_download is True
+    assert toml_cfg.max_file_mb == 99
+    assert toml_cfg.cache_mb == 512
+    assert toml_cfg.text_default == "file"
+    assert toml_cfg.ext_rules == {".md": "file", ".pdf": "content", ".txt": "file"}
+    assert toml_cfg.copy_on_download is False
+    assert toml_cfg.open_on_download is True
 
 
 def test_detect_and_copy_files_posix(tmp_path: Path) -> None:

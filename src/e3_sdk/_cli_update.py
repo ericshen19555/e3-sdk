@@ -412,9 +412,12 @@ def should_check_updates(
     args: argparse.Namespace,
     *,
     stderr_isatty: bool | None = None,
+    config_check: bool | None = None,
 ) -> bool:
     """Return True when background update checking is appropriate for this CLI invocation."""
     if os.environ.get("E3_NO_UPDATE_CHECK", "").strip().lower() in _TRUTHY_ENV:
+        return False
+    if config_check is False:
         return False
     if is_no_input(args):
         return False

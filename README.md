@@ -79,10 +79,15 @@ uv run e3
 uv run e3 get grades --json
 uv run e3 get announcements --short
 
-# Guided archive setup (saves ~/.config/e3-sdk/archive.toml and credentials)
+# Guided archive setup (saves ~/.config/e3-sdk/config.toml and credentials)
 e3 archive init
 
-# Run archive (reads ~/.config/e3-sdk/archive.toml by default, asks [y/N] on TTY,
+# Inspect active settings, print the commented default template, or edit config.toml
+e3 config show
+e3 config show --default
+e3 config edit
+
+# Run archive (reads ~/.config/e3-sdk/config.toml by default, asks [y/N] on TTY,
 # guards output_dir with .e3-archive.lock; pass -y/--yes to skip confirmation)
 e3 archive
 
@@ -99,9 +104,9 @@ e3 update --check
 e3 update
 ```
 
-### Archive selection
+### Configuration & archive selection
 
-Create a local `archive.toml` (or run `e3 archive init` to generate `~/.config/e3-sdk/archive.toml`) to customize synchronization.
+Non-secret preferences live in `~/.config/e3-sdk/config.toml` under `[archive]`, `[tui]`, and `[update]` (credentials remain in `~/.config/e3-sdk/env`). Run `e3 config show` to inspect active values and sources, `e3 config show --default` to view the full commented template for this version, or `e3 config edit` to open it in `$EDITOR`. Process environment variables (`E3_COPY_*`, `E3_OPEN_ON_DOWNLOAD`, `E3_NO_UPDATE_CHECK`) override `config.toml`.
 
 ```toml
 [archive]
@@ -113,11 +118,11 @@ include_grades = false
 ```
 
 ```sh
-e3 archive --site nycu --config archive.toml
+e3 archive --site nycu --config config.toml
 e3 archive --site nycu --exclude-course-id 27532 --exclude-course-id 7528
 ```
 
-When `--config`, `--output`, and `--no-env-file` are omitted, `e3 archive` loads `~/.config/e3-sdk/archive.toml` automatically if it exists, and locks `<output_dir>/.e3-archive.lock` so overlapping runs skip cleanly. In interactive terminals it shows a summary and asks `Proceed with archive? [y/N]` unless `-y` / `--yes` is passed.
+When `--config`, `--output`, and `--no-env-file` are omitted, `e3 archive` loads `~/.config/e3-sdk/config.toml` automatically if it exists, and locks `<output_dir>/.e3-archive.lock` so overlapping runs skip cleanly. In interactive terminals it shows a summary and asks `Proceed with archive? [y/N]` unless `-y` / `--yes` is passed.
 
 ### Roadmap / TODO
 

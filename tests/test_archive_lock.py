@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 from e3_sdk import cli
+from e3_sdk._cli_config import default_config_path
 from e3_sdk.archive import ArchiveReport
 from e3_sdk.archive.config import (
     default_archive_config_path,
@@ -72,7 +73,7 @@ def test_cmd_archive_loads_default_config_when_no_config_or_output(tmp_path, mon
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     out_dir = tmp_path / "default-archive"
     write_archive_config(
-        default_archive_config_path(),
+        default_config_path(),
         {"output_dir": out_dir, "max_workers": 2, "include_mail": True},
     )
     captured = []
@@ -93,7 +94,7 @@ def test_cmd_archive_loads_default_config_when_no_config_or_output(tmp_path, mon
 def test_cmd_archive_ignores_default_config_when_output_given(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     write_archive_config(
-        default_archive_config_path(),
+        default_config_path(),
         {"output_dir": tmp_path / "default-archive", "include_mail": True},
     )
     explicit_out = tmp_path / "explicit-archive"
