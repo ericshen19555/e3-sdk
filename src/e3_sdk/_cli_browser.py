@@ -40,6 +40,7 @@ from typing import Any
 from e3_sdk._cli_cache import CachingMoodleClient
 from e3_sdk._cli_clipboard import (
     BrowseCopyConfig,
+    ClipboardResult,
     ClipboardStagingCache,
     copy_files,
     copy_text,
@@ -121,6 +122,8 @@ _DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads"
 _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _PREVIEW_CACHE_MAX = 32
 _RIGHT_MARGIN = 2
+_STATUS_LIGHT_TTL = 3.0
+_STATUS_STICKY_MAX_TTL = 12.0
 
 _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -257,7 +260,7 @@ class _AsyncVfsLoader:
         self._desired_copy: (
             tuple[tuple[VfsNode, ...], int, int, str, bool, dict[str, bytes]] | None
         ) = None
-        self._copy_events: list[tuple[str | None, _PendingCopyConfirm | None]] = []
+        self._copy_events: list[tuple[str | None, str, _PendingCopyConfirm | None]] = []
 
         self._dir_thread = threading.Thread(
             target=self._dir_worker, name="e3-vfs-dir", daemon=True
@@ -398,10 +401,12 @@ class _AsyncVfsLoader:
         gen: int,
         status: str | None,
         confirm: _PendingCopyConfirm | None = None,
+        *,
+        kind: str = "sticky",
     ) -> None:
         with self._lock:
             if not self._stopped and self._copy_gen == gen:
-                self._copy_events.append((status, confirm))
+                self._copy_events.append((status, kind, confirm))
                 self._dirty.set()
 
     def _copy_worker(self) -> None:
@@ -451,7 +456,11 @@ class _AsyncVfsLoader:
                         return
                 remote = node.meta.get("remote_file")
                 if not isinstance(remote, Mapping) or not remote.get("url"):
-                    self._emit_copy_event(gen, f"{note_prefix}No remote file to copy for {node.label}.")
+                    self._emit_copy_event(
+                        gen,
+                        f"{note_prefix}No remote file to copy for {node.label}.",
+                        kind="light",
+                    )
                     return
                 url = str(remote["url"])
                 filename = str(remote.get("filename") or node.label)
@@ -506,7 +515,11 @@ class _AsyncVfsLoader:
                     else:
                         if data_for_confirm is None:
                             if self._client is None:
-                                self._emit_copy_event(gen, f"{note_prefix}No client available to fetch file.")
+                                self._emit_copy_event(
+                                    gen,
+                                    f"{note_prefix}No client available to fetch file.",
+                                    kind="light",
+                                )
                                 return
                             data_for_confirm = self._client.fetch_bytes(url, max_bytes=max_file_bytes)
                             collected_bytes[url] = data_for_confirm
@@ -614,7 +627,7 @@ class _AsyncVfsLoader:
             prefetched_map=prefetched_map,
         )
 
-    def consume_copy_events(self) -> list[tuple[str | None, _PendingCopyConfirm | None]]:
+    def consume_copy_events(self) -> list[tuple[str | None, str, _PendingCopyConfirm | None]]:
         with self._lock:
             if not self._copy_events:
                 return []
@@ -832,12 +845,15 @@ class BrowserState:
     raw_preview: bool = False
     show_help: bool = False
     status: str = ""
+    status_kind: str = "light"
+    status_set_at: float | None = None
     update_notice: str | None = None
     pending_action: str | None = None
     copy_config: BrowseCopyConfig = field(default_factory=BrowseCopyConfig)
     pending_copy_confirm: _PendingCopyConfirm | None = None
     loader: _AsyncVfsLoader | None = field(default=None, repr=False)
     spinner_tick: int = 0
+    _clock: Callable[[], float] = field(default=time.monotonic, repr=False)
     _entries_cache: dict[str, list[VfsNode]] = field(default_factory=dict, repr=False)
     _errors: dict[str, str] = field(default_factory=dict, repr=False)
     _preview_render_cache: OrderedDict[tuple[str, int, str | None, bool], list[list[Any]]] = field(
@@ -873,16 +889,48 @@ class BrowserState:
     def breadcrumbs(self) -> str:
         return " / ".join(f.node.label for f in self.stack)
 
+    def set_status(self, message: str, *, kind: str = "light") -> None:
+        """Set status text with lifecycle *kind* (``light``, ``sticky``, or ``busy``)."""
+        if not message:
+            self.clear_status()
+            return
+        self.status = message
+        self.status_kind = kind
+        self.status_set_at = self._clock()
+
+    def clear_status(self) -> None:
+        """Clear the active status message and its lifecycle metadata."""
+        self.status = ""
+        self.status_kind = "light"
+        self.status_set_at = None
+
+    def expire_status(self, *, on_keypress: bool = False) -> bool:
+        """Clear the status message if its lifecycle window has elapsed."""
+        if not self.status or self.status_kind == "busy":
+            return False
+        if self.status_set_at is None:
+            self.status_set_at = self._clock()
+            return False
+        age = self._clock() - self.status_set_at
+        if self.status_kind == "light":
+            if age >= _STATUS_LIGHT_TTL:
+                self.clear_status()
+                return True
+        elif age >= _STATUS_STICKY_MAX_TTL or (on_keypress and age >= _STATUS_LIGHT_TTL):
+            self.clear_status()
+            return True
+        return False
+
     def _clear_completed_refresh_status(self) -> None:
         if self.status != "Refreshing..." or self.loader is None:
             return
         if hasattr(self.loader, "has_active_loads"):
             if not self.loader.has_active_loads():
-                self.status = ""
+                self.clear_status()
             return
         status, _, _ = self.loader.get_children_state(self.current_node)
         if status != "loading":
-            self.status = ""
+            self.clear_status()
 
     def is_loading_entries(self) -> bool:
         if self.loader is None:
@@ -1017,7 +1065,7 @@ class BrowserState:
             self.stack.append(_Frame(node=target))
             self.preview_scroll = 0
             self.pdf_page = 1
-            self.status = ""
+            self.expire_status(on_keypress=True)
         else:
             # Toggle wide preview for leaf items on Enter/right
             self.wide_preview = not self.wide_preview
@@ -1030,7 +1078,7 @@ class BrowserState:
             self.stack.pop()
             self.preview_scroll = 0
             self.pdf_page = 1
-            self.status = ""
+            self.expire_status(on_keypress=True)
 
     def refresh(self) -> None:
         target = self.highlighted
@@ -1045,12 +1093,12 @@ class BrowserState:
                 self.loader.request_preview(target, refresh=True)
             self.clamp_cursor()
             self.preview_scroll = 0
-            self.status = "Refreshing..."
+            self.set_status("Refreshing...", kind="busy")
             return
         self.raw_entries(refresh=True)
         self.clamp_cursor()
         self.preview_scroll = 0
-        self.status = "Refreshed."
+        self.set_status("Refreshed.", kind="light")
 
     def toggle_select(self) -> None:
         target = self.highlighted
@@ -1058,34 +1106,38 @@ class BrowserState:
             return
         if not target.downloadable:
             reason = target.meta.get("skipped_reason") or "not downloadable"
-            self.status = f"Cannot select: {reason}"
+            self.set_status(f"Cannot select: {reason}", kind="light")
             return
         if target.id in self.selected:
             del self.selected[target.id]
-            self.status = f"Unselected ({len(self.selected)} selected)."
+            self.set_status(f"Unselected ({len(self.selected)} selected).", kind="light")
         else:
             self.selected[target.id] = target
-            self.status = f"Selected ({len(self.selected)} selected)."
+            self.set_status(f"Selected ({len(self.selected)} selected).", kind="light")
         self.move(1)
 
     def select_all_toggle(self) -> None:
         downloadable = [n for n in self.current_entries() if n.downloadable]
         if not downloadable:
-            self.status = "No downloadable items in this folder."
+            self.set_status("No downloadable items in this folder.", kind="light")
             return
         all_selected = all(n.id in self.selected for n in downloadable)
         if all_selected:
             for n in downloadable:
                 self.selected.pop(n.id, None)
-            self.status = f"Cleared folder selection ({len(self.selected)} selected)."
+            self.set_status(
+                f"Cleared folder selection ({len(self.selected)} selected).", kind="light"
+            )
         else:
             for n in downloadable:
                 self.selected[n.id] = n
-            self.status = f"Selected {len(downloadable)} items ({len(self.selected)} total)."
+            self.set_status(
+                f"Selected {len(downloadable)} items ({len(self.selected)} total).", kind="light"
+            )
 
     def clear_selection(self) -> None:
         self.selected.clear()
-        self.status = "Cleared all selections."
+        self.set_status("Cleared all selections.", kind="light")
 
     def scroll_preview(self, delta: int) -> None:
         self.preview_scroll = max(0, self.preview_scroll + delta)
@@ -1138,14 +1190,17 @@ class BrowserState:
         """Process one decoded key token; return an action name when external I/O is needed."""
         if self.show_help:
             self.show_help = False
+            self.expire_status(on_keypress=True)
             return None
 
         if self.pending_copy_confirm is not None:
             if key in ("y", "Y", "ENTER"):
                 return "copy_confirm_yes"
             self.pending_copy_confirm = None
-            self.status = "Copy cancelled."
+            self.set_status("Copy cancelled.", kind="light")
             return None
+
+        self.expire_status(on_keypress=True)
 
         if self.filtering:
             if key in ("ENTER", "\r", "\n"):
@@ -1181,6 +1236,8 @@ class BrowserState:
                 self.clamp_cursor()
             elif self.wide_preview:
                 self.wide_preview = False
+            elif self.status and self.status_kind != "busy":
+                self.clear_status()
             return None
         if key in ("UP", "k"):
             self.move(-1)
@@ -1206,21 +1263,24 @@ class BrowserState:
         if key == "m":
             self.raw_preview = not self.raw_preview
             self.preview_scroll = 0
-            self.status = "Preview: raw text" if self.raw_preview else "Preview: formatted"
+            self.set_status(
+                "Preview: raw text" if self.raw_preview else "Preview: formatted",
+                kind="light",
+            )
             return None
         if key == "[":
             payload = self.current_preview_payload()
             if payload is not None and payload.mode == "pdf" and self.pdf_page > 1:
                 self.pdf_page -= 1
                 self.preview_scroll = 0
-                self.status = f"PDF page {self.pdf_page}/{payload.pdf_pages}"
+                self.set_status(f"PDF page {self.pdf_page}/{payload.pdf_pages}", kind="light")
             return None
         if key == "]":
             payload = self.current_preview_payload()
             if payload is not None and payload.mode == "pdf" and self.pdf_page < payload.pdf_pages:
                 self.pdf_page += 1
                 self.preview_scroll = 0
-                self.status = f"PDF page {self.pdf_page}/{payload.pdf_pages}"
+                self.set_status(f"PDF page {self.pdf_page}/{payload.pdf_pages}", kind="light")
             return None
         if key in ("PGDN", "J"):
             self.scroll_preview(8)
@@ -1324,7 +1384,7 @@ def _help_text() -> str:
         "\n"
         "Search & Selection\n"
         "  /                 Filter current folder (subsequence)\n"
-        "  Esc               Clear filter / close wide preview\n"
+        "  Esc               Clear filter / close wide preview / clear status\n"
         "  Space             Toggle selection on highlighted item\n"
         "  a                 Toggle select all downloadable in folder\n"
         "  c                 Clear all selections\n"
@@ -2131,6 +2191,7 @@ def _build_frame_rows(
     footer_bot = term_h
     footer_inner_w = _content_budget(term_w)
     state._clear_completed_refresh_status()
+    state.expire_status(on_keypress=False)
     if state.pending_copy_confirm is not None:
         names = ", ".join(state.pending_copy_confirm.evict_names[:3])
         if len(state.pending_copy_confirm.evict_names) > 3:
@@ -2231,6 +2292,12 @@ def _prompt_output_dir(default_dir: Path, input_fn: Callable[[str], str] = input
     return Path(raw).expanduser() if raw else default_dir
 
 
+def _copy_text_status_kind(res: ClipboardResult) -> str:
+    if res.ok or res.backend == "none" or "exceeds" in res.message:
+        return "light"
+    return "sticky"
+
+
 def _run_copy_text_action(
     state: BrowserState,
     *,
@@ -2238,10 +2305,10 @@ def _run_copy_text_action(
 ) -> None:
     text, err = state.resolve_copy_text()
     if err is not None or text is None:
-        state.status = err or "Nothing to copy."
+        state.set_status(err or "Nothing to copy.", kind="light")
         return
     res = copy_text(text, write_tty=write_tty)
-    state.status = res.message
+    state.set_status(res.message, kind=_copy_text_status_kind(res))
 
 
 def _markdown_fence(text: str) -> str:
@@ -2375,11 +2442,12 @@ def _start_multi_file_copy(
     staging_cache: ClipboardStagingCache | None = None,
 ) -> None:
     if not nodes:
-        state.status = f"{note_prefix}No remote file to copy."
+        state.set_status(f"{note_prefix}No remote file to copy.", kind="light")
         return
     if is_ssh_session():
-        state.status = (
-            f"{note_prefix}File copy to clipboard is not supported over SSH; press d to download."
+        state.set_status(
+            f"{note_prefix}File copy to clipboard is not supported over SSH; press d to download.",
+            kind="light",
         )
         return
     max_file_bytes = state.copy_config.max_file_bytes
@@ -2387,21 +2455,23 @@ def _start_multi_file_copy(
     for node in nodes:
         remote = node.meta.get("remote_file")
         if not isinstance(remote, Mapping) or not remote.get("url"):
-            state.status = f"{note_prefix}No remote file to copy for {node.label}."
+            state.set_status(f"{note_prefix}No remote file to copy for {node.label}.", kind="light")
             return
         size_raw = remote.get("size")
         size = int(size_raw) if isinstance(size_raw, int) and size_raw > 0 else None
         if size is not None:
             if size > max_file_bytes:
-                state.status = (
-                    f"File too large (> {state.copy_config.max_file_mb} MB); press d to download."
+                state.set_status(
+                    f"File too large (> {state.copy_config.max_file_mb} MB); press d to download.",
+                    kind="light",
                 )
                 return
             total_known_size += size
     if len(nodes) > 1 and total_known_size > state.copy_config.cache_bytes:
-        state.status = (
+        state.set_status(
             f"Selected files exceed {state.copy_config.cache_bytes // (1024 * 1024)} MB"
-            " clipboard cache limit; tune E3_COPY_CACHE_MB or press d."
+            " clipboard cache limit; tune E3_COPY_CACHE_MB or press d.",
+            kind="light",
         )
         return
 
@@ -2411,7 +2481,7 @@ def _start_multi_file_copy(
         else f"{len(nodes)} files"
     )
     if state.loader is not None and hasattr(state.loader, "submit_files_copy"):
-        state.status = f"Copying {label}..."
+        state.set_status(f"Copying {label}...", kind="busy")
         state.loader.submit_files_copy(
             nodes,
             max_file_bytes=max_file_bytes,
@@ -2439,24 +2509,26 @@ def _start_multi_file_copy(
         if staged_path is None:
             if data is None:
                 if client is None:
-                    state.status = f"{note_prefix}No client available to fetch file."
+                    state.set_status(f"{note_prefix}No client available to fetch file.", kind="light")
                     return
                 try:
                     data = client.fetch_bytes(url, max_bytes=max_file_bytes)
                     collected_bytes[url] = data
                 except E3Error as exc:
                     if getattr(exc, "errorcode", None) == "toolarge":
-                        state.status = (
+                        state.set_status(
                             f"File too large (> {state.copy_config.max_file_mb} MB);"
-                            " press d to download."
+                            " press d to download.",
+                            kind="sticky",
                         )
                     else:
-                        state.status = f"{note_prefix}Copy failed: {exc}"
+                        state.set_status(f"{note_prefix}Copy failed: {exc}", kind="sticky")
                     return
             if len(data) > cache.max_bytes:
-                state.status = (
+                state.set_status(
                     f"File exceeds {cache.max_bytes // (1024 * 1024)} MB clipboard cache limit;"
-                    " tune E3_COPY_CACHE_MB or press d."
+                    " tune E3_COPY_CACHE_MB or press d.",
+                    kind="sticky",
                 )
                 return
             staged_path, protected = cache.stage_bytes(
@@ -2479,7 +2551,7 @@ def _start_multi_file_copy(
             staged_paths.append(staged_path)
     if staged_paths:
         res = copy_files(staged_paths)
-        state.status = f"{note_prefix}{res.message}"
+        state.set_status(f"{note_prefix}{res.message}", kind="sticky")
 
 
 def _start_file_copy(
@@ -2521,16 +2593,22 @@ def _run_copy_action(
         modes: list[tuple[str, str | None]] = []
         for node in targets:
             if node.is_dir:
-                state.status = "Cannot copy folders in selection; deselect folders or press d to download."
+                state.set_status(
+                    "Cannot copy folders in selection; deselect folders or press d to download.",
+                    kind="light",
+                )
                 return
             mode, err = decide_copy_mode(node, state.copy_config, reverse=reverse)
             if mode == "error":
-                state.status = err or "Cannot copy selected items."
+                state.set_status(err or "Cannot copy selected items.", kind="light")
                 return
             modes.append((mode, err))
         distinct_modes = {m for m, _ in modes}
         if len(distinct_modes) > 1:
-            state.status = "Cannot mix text and file items in one copy; select one type or press d to download."
+            state.set_status(
+                "Cannot mix text and file items in one copy; select one type or press d to download.",
+                kind="light",
+            )
             return
         chosen_mode = next(iter(distinct_modes))
         if chosen_mode == "file":
@@ -2538,16 +2616,17 @@ def _run_copy_action(
             return
         combined, err = _format_multi_content_markdown(state, targets, client=client)
         if err is not None or combined is None:
-            state.status = err or "Nothing to copy."
+            msg = err or "Nothing to copy."
+            state.set_status(msg, kind="light" if msg == "Nothing to copy." else "sticky")
             return
         res = copy_text(combined, write_tty=write_tty)
-        state.status = res.message
+        state.set_status(res.message, kind=_copy_text_status_kind(res))
         return
 
     target = targets[0]
     mode, err = decide_copy_mode(target, state.copy_config, reverse=reverse)
     if mode == "error":
-        state.status = err or "Cannot copy this item."
+        state.set_status(err or "Cannot copy this item.", kind="light")
         return
     if mode == "file":
         _start_file_copy(state, target, client=client, staging_cache=staging_cache)
@@ -2557,7 +2636,7 @@ def _run_copy_action(
     if state.loader is not None:
         status, _ = state.loader.get_preview_state(target)
         if status == "loading":
-            state.status = "Preview is still loading; try again once loaded."
+            state.set_status("Preview is still loading; try again once loaded.", kind="light")
             return
         payload = state.current_preview_payload()
         if payload is not None and payload.mode == "pdf" and not payload.pdf_text.strip():
@@ -2575,11 +2654,13 @@ def _run_copy_action(
 def _apply_copy_events(state: BrowserState, loader: _AsyncVfsLoader | None) -> None:
     if loader is None or not hasattr(loader, "consume_copy_events"):
         return
-    for status, confirm in loader.consume_copy_events():
+    for status, kind, confirm in loader.consume_copy_events():
         if confirm is not None:
             state.pending_copy_confirm = confirm
+            if state.status_kind == "busy":
+                state.clear_status()
         elif status is not None:
-            state.status = status
+            state.set_status(status, kind=kind)
 
 
 def _post_download_actions(
@@ -2631,7 +2712,7 @@ def _run_download_action(
 
     out_dir = _prompt_output_dir(state.output_dir)
     if out_dir is None:
-        state.status = "Download cancelled."
+        state.set_status("Download cancelled.", kind="light")
         return
     state.output_dir = out_dir
 
@@ -2642,7 +2723,7 @@ def _run_download_action(
         if plan.skipped:
             msg += f" Skipped: {len(plan.skipped)}"
         render_message(msg, level="warning")
-        state.status = msg
+        state.set_status(msg, kind="sticky")
         return
 
     console.print(
@@ -2694,13 +2775,14 @@ def _run_download_action(
     post_msgs = _post_download_actions(res, targets=targets, config=state.copy_config)
     for msg in post_msgs:
         render_message(msg, level="note", file=sys.stdout)
-    state.status = f"{summary} · {' · '.join(post_msgs)}" if post_msgs else summary
+    final_status = f"{summary} · {' · '.join(post_msgs)}" if post_msgs else summary
     if used_selection and res.failed == 0 and state.selected:
         state.selected.clear()
     try:
         input("\nPress Enter to return to browser...")
     except (EOFError, KeyboardInterrupt):
         pass
+    state.set_status(final_status, kind="sticky")
 
 
 def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
@@ -2714,7 +2796,7 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
             print(f"  {mark} [{idx}] {node.label} {tag}")
         if state.status:
             print(f"  ({state.status})")
-            state.status = ""
+            state.clear_status()
         try:
             cmd = input("cmd (# open, s# sel, a all, c clear, p# preview, y/y# copy, d/d# dl, D batch, b back, q quit): ").strip()
         except (EOFError, KeyboardInterrupt):
@@ -2734,7 +2816,7 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
             _run_copy_action(state, reverse=False, client=client)
             if state.status:
                 print(state.status)
-                state.status = ""
+                state.clear_status()
         elif cmd == "d":
             if not state.selected:
                 print("Nothing selected; use d# or D.")
@@ -2933,7 +3015,8 @@ def run_browser(
                         _flush(differ.diff(rows, sz, force_full=True))
                     if key is None:
                         _apply_copy_events(state, loader)
-                        dirty = loader is not None and loader.consume_dirty()
+                        expired = state.expire_status(on_keypress=False)
+                        dirty = (loader is not None and loader.consume_dirty()) or expired
                         active = loader is not None and loader.has_active_loads()
                         if active:
                             state.spinner_tick += 1

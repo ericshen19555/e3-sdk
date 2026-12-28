@@ -2537,3 +2537,208 @@ def test_plain_browser_selection_parity(monkeypatch, tmp_path: Path):
     assert (tmp_path / "plain2" / "n1.md").exists()
     assert not (tmp_path / "plain2" / "n2.md").exists()
     assert state2.selected == {}
+
+
+def test_status_light_ttl_and_folder_switch_protection():
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    now = [100.0]
+    leaf = VfsNode(id="leaf", label="notes.md", kind="page", preview_loader=lambda: "hello")
+    sub = VfsNode(id="sub", label="Week 1", kind="dir", is_dir=True, children_loader=lambda: [leaf])
+    root = VfsNode(id="root", label="Root", kind="dir", is_dir=True, children_loader=lambda: [sub])
+    state = BrowserState(root=root, _clock=lambda: now[0])
+    console = Console(width=120, height=20, force_terminal=True, color_system=None)
+
+    # Toggle raw preview -> light status at t=100.0
+    state.handle_key("m")
+    assert state.status == "Preview: raw text"
+    assert state.status_kind == "light"
+
+    # Survives keypress and folder switch before 3s
+    now[0] = 101.5
+    state.handle_key("ENTER")
+    assert state.breadcrumbs == "Root / Week 1"
+    assert state.status == "Preview: raw text"
+
+    now[0] = 102.9
+    state.handle_key("BACKSPACE")
+    assert state.breadcrumbs == "Root"
+    assert state.status == "Preview: raw text"
+
+    # Auto-clears at 3s on idle expiration / render
+    now[0] = 103.0
+    frame = _cli_browser._render_frame(state, console, size=(120, 20))
+    assert state.status == ""
+    assert "Preview: raw text" not in frame
+    assert "? help" in frame
+
+
+def test_status_sticky_min_hold_keypress_and_max_ttl():
+    from e3_sdk import _cli_browser
+
+    now = [50.0]
+    leaf = VfsNode(id="leaf", label="notes.md", kind="page", preview_loader=lambda: "hello")
+    sub = VfsNode(id="sub", label="Week 1", kind="dir", is_dir=True, children_loader=lambda: [leaf])
+    root = VfsNode(id="root", label="Root", kind="dir", is_dir=True, children_loader=lambda: [sub])
+    state = BrowserState(root=root, _clock=lambda: now[0])
+
+    # Sticky status survives keypress and folder switch before 3s
+    state.set_status("Copied slides.pdf (wl-copy).", kind="sticky")
+    now[0] = 52.0
+    state.handle_key("ENTER")
+    assert state.status == "Copied slides.pdf (wl-copy)."
+
+    # Remains visible between 3s and 12s when idle
+    now[0] = 55.0
+    assert state.expire_status(on_keypress=False) is False
+    assert state.status == "Copied slides.pdf (wl-copy)."
+
+    # Clears on any keypress once >= 3s
+    state.handle_key("j")
+    assert state.status == ""
+
+    # Auto-clears at 12s even without any keypress
+    state.set_status("Copy failed: network error", kind="sticky")
+    now[0] = 66.9
+    assert state.expire_status(on_keypress=False) is False
+    assert state.status == "Copy failed: network error"
+    now[0] = 67.0
+    assert state.expire_status(on_keypress=False) is True
+    assert state.status == ""
+
+    # Local zero-network copy guard is light (3s); runtime backend failure is sticky
+    ok_res = _cli_browser.ClipboardResult(True, "wl-copy", "Copied 5 bytes (wl-copy).", 5)
+    none_res = _cli_browser.ClipboardResult(False, "none", "No clipboard utility found.")
+    size_res = _cli_browser.ClipboardResult(False, "osc52", "Content exceeds 74 KB OSC 52 limit.")
+    fail_res = _cli_browser.ClipboardResult(False, "wl-copy", "Clipboard copy failed (wl-copy): err")
+    assert _cli_browser._copy_text_status_kind(ok_res) == "light"
+    assert _cli_browser._copy_text_status_kind(none_res) == "light"
+    assert _cli_browser._copy_text_status_kind(size_res) == "light"
+    assert _cli_browser._copy_text_status_kind(fail_res) == "sticky"
+
+
+def test_status_passive_overwrite_is_never_blocked():
+    from e3_sdk import _cli_browser
+
+    now = [10.0]
+    root = VfsNode(id="root", label="Root", kind="dir", is_dir=True, children_loader=lambda: [])
+    state = BrowserState(root=root, _clock=lambda: now[0])
+
+    state.set_status("Copied slides.pdf (wl-copy).", kind="sticky")
+    now[0] = 10.5
+    state.handle_key("m")
+    assert state.status == "Preview: raw text"
+    assert state.status_kind == "light"
+    assert state.status_set_at == 10.5
+
+    class _FakeLoader:
+        def consume_copy_events(self):
+            return [("Copy failed: timeout", "sticky", None)]
+
+    now[0] = 11.0
+    _cli_browser._apply_copy_events(state, _FakeLoader())  # type: ignore[arg-type]
+    assert state.status == "Copy failed: timeout"
+    assert state.status_kind == "sticky"
+    assert state.status_set_at == 11.0
+
+
+def test_status_esc_priority_order_and_busy_protection():
+    from e3_sdk import _cli_browser
+
+    now = [0.0]
+    leaf = VfsNode(id="leaf", label="notes.md", kind="page", preview_loader=lambda: "hello")
+    root = VfsNode(id="root", label="Root", kind="dir", is_dir=True, children_loader=lambda: [leaf])
+    state = BrowserState(root=root, _clock=lambda: now[0])
+
+    state.set_status("Copied notes.md.", kind="sticky")
+    state.show_help = True
+    state.pending_copy_confirm = _cli_browser._PendingCopyConfirm(
+        node=leaf, evict_names=("old.pdf",)
+    )
+    state.filtering = True
+    state.frame.filter_query = "no"
+    state.wide_preview = True
+
+    # 1. show_help
+    state.handle_key("ESC")
+    assert state.show_help is False
+    assert state.pending_copy_confirm is not None
+    assert state.status == "Copied notes.md."
+
+    # 2. pending_copy_confirm
+    state.handle_key("ESC")
+    assert state.pending_copy_confirm is None
+    assert state.status == "Copy cancelled."
+    assert state.filtering is True
+
+    # 3. active filtering
+    state.handle_key("ESC")
+    assert state.filtering is False
+    assert state.frame.filter_query == ""
+    assert state.wide_preview is True
+    assert state.status == "Copy cancelled."
+
+    # Re-apply filter query to verify applied filter clears before wide_preview and status
+    state.frame.filter_query = "no"
+    state.handle_key("ESC")
+    assert state.frame.filter_query == ""
+    assert state.wide_preview is True
+    assert state.status == "Copy cancelled."
+
+    # 4. wide_preview
+    state.handle_key("ESC")
+    assert state.wide_preview is False
+    assert state.status == "Copy cancelled."
+
+    # 5. non-busy status (even < 3s)
+    state.handle_key("ESC")
+    assert state.status == ""
+
+    # 6. busy status is NOT cleared by ESC
+    state.set_status("Refreshing...", kind="busy")
+    state.handle_key("ESC")
+    assert state.status == "Refreshing..."
+    assert state.status_kind == "busy"
+
+
+def test_download_summary_status_clock_starts_after_pause(monkeypatch, tmp_path: Path):
+    from unittest.mock import patch
+
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_vfs import ExportPlan, GeneratedFile
+
+    now = [200.0]
+    node = VfsNode(
+        id="n1",
+        label="n1.md",
+        kind="page",
+        export_collector=lambda d: ExportPlan(generated=[GeneratedFile(d / "n1.md", "hi")]),
+    )
+    root = VfsNode(id="root", label="Root", kind="dir", is_dir=True, children_loader=lambda: [node])
+    state = BrowserState(root=root, output_dir=tmp_path / "dl", _clock=lambda: now[0])
+    console = Console(width=100, height=20, force_terminal=True, color_system=None)
+
+    def _fake_input(_prompt: str = "") -> str:
+        # Simulate user reading download summary for 20s before pressing Enter.
+        assert state.status == ""
+        now[0] += 20.0
+        return ""
+
+    monkeypatch.setattr("builtins.input", _fake_input)
+    monkeypatch.setattr(_cli_browser, "_prompt_output_dir", lambda default_dir: default_dir)
+    with patch.object(_cli_browser, "_post_download_actions", return_value=[]):
+        _cli_browser._run_download_action(_FakeClient(), state, batch=False, console=console)  # type: ignore[arg-type]
+
+    assert state.status.startswith("Done:")
+    assert state.status_kind == "sticky"
+    assert state.status_set_at == 220.0
+    now[0] = 222.5
+    assert state.expire_status(on_keypress=True) is False
+    assert state.status.startswith("Done:")
+    now[0] = 223.0
+    assert state.expire_status(on_keypress=True) is True
+    assert state.status == ""
