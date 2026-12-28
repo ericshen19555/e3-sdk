@@ -23,6 +23,7 @@ from e3_sdk._cli_vfs import (
     collect_export_plan,
     execute_export_plan,
 )
+from e3_sdk.core.errors import E3Error
 from e3_sdk.domains.materials import CourseMaterials, MaterialFile, MaterialItem
 
 
@@ -324,7 +325,7 @@ def test_cli_tui_dispatch_and_get_headless(monkeypatch, tmp_path: Path, capsys):
     monkeypatch.setattr(
         cli,
         "run_browser",
-        lambda client, root, *, output_dir=None: (seen.append((root.label, output_dir)) or 0),
+        lambda client, root, *, output_dir=None, copy_config=None: (seen.append((root.label, output_dir)) or 0),
     )
     monkeypatch.setattr(
         cli,
@@ -1907,3 +1908,237 @@ def test_pdf_capabilities_and_multilevel_preview(monkeypatch, tmp_path: Path):
         assert state_k._kitty_overlay == ""
     finally:
         cache.close()
+
+
+def test_browser_copy_text_action_and_states(monkeypatch: pytest.MonkeyPatch) -> None:
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_preview import PreviewPayload
+
+    root = VfsNode(id="root", label="Root", kind="root", is_dir=True)
+    item = VfsNode(
+        id="item",
+        label="Notes",
+        kind="page",
+        preview_loader=lambda: "Hello preview content",
+    )
+    root.children_loader = lambda: [item]
+
+    # 1. handle_key("y") triggers copy_default
+    state = BrowserState(root=root)
+    assert state.handle_key("y") == "copy_default"
+    assert state.handle_key("Y") == "copy_reverse"
+    assert state.resolve_copy_text() == ("Hello preview content", None)
+
+    # 2. Error and empty states without loader
+    err_item = VfsNode(
+        id="err",
+        label="Broken",
+        kind="page",
+        preview_loader=lambda: (_ for _ in ()).throw(E3Error("boom")),
+    )
+    empty_item = VfsNode(id="empty", label="Empty", kind="page", preview_loader=lambda: "   ")
+    root_err = VfsNode(id="re", label="Root", kind="root", is_dir=True, children_loader=lambda: [err_item])
+    assert BrowserState(root=root_err).resolve_copy_text() == (None, "Preview unavailable: boom")
+    root_empty = VfsNode(id="rem", label="Root", kind="root", is_dir=True, children_loader=lambda: [empty_item])
+    assert BrowserState(root=root_empty).resolve_copy_text() == (None, "Nothing to copy.")
+
+    # 3. With async loader: loading never queues; error & PDF payload behave cleanly
+    class _StubLoader:
+        def __init__(self, status: str, text: str, payload: PreviewPayload | None = None) -> None:
+            self._status = status
+            self._text = text
+            self._payload = payload
+
+        def get_children_state(self, node: VfsNode) -> tuple[str, list[VfsNode], str | None]:
+            return ("ready", [item], None)
+
+        def get_preview_state(self, node: VfsNode) -> tuple[str, str]:
+            return (self._status, self._text)
+
+        def get_preview_payload(self, node: VfsNode) -> PreviewPayload | None:
+            return self._payload
+
+    loading_state = BrowserState(root=root, loader=_StubLoader("loading", ""))  # type: ignore[arg-type]
+    assert loading_state.resolve_copy_text() == (
+        None,
+        "Preview is still loading; try again once loaded.",
+    )
+    _cli_browser._run_copy_text_action(loading_state)
+    assert loading_state.status == "Preview is still loading; try again once loaded."
+
+    err_state = BrowserState(root=root, loader=_StubLoader("error", "timeout"))  # type: ignore[arg-type]
+    assert err_state.resolve_copy_text() == (None, "Preview unavailable; nothing to copy.")
+
+    pdf_with_text = PreviewPayload(
+        text="# Markdown summary",
+        mode="pdf",
+        pdf_text="Extracted PDF body",
+    )
+    pdf_state = BrowserState(
+        root=root,
+        loader=_StubLoader("ready", "# Markdown summary", pdf_with_text),  # type: ignore[arg-type]
+    )
+    assert pdf_state.resolve_copy_text() == ("Extracted PDF body", None)
+
+    pdf_without_text = PreviewPayload(
+        text="# Markdown fallback",
+        mode="pdf",
+        pdf_text="   ",
+    )
+    pdf_fb_state = BrowserState(
+        root=root,
+        loader=_StubLoader("ready", "# Markdown fallback", pdf_without_text),  # type: ignore[arg-type]
+    )
+    assert pdf_fb_state.resolve_copy_text() == ("# Markdown fallback", None)
+
+    # 4. _run_copy_text_action copies via OSC 52 fallback when native tools are absent
+    monkeypatch.setenv("SSH_TTY", "/dev/pts/0")
+    emitted: list[str] = []
+    _cli_browser._run_copy_text_action(state, write_tty=emitted.append)
+    assert len(emitted) == 1
+    assert emitted[0].startswith("\x1b]52;c;")
+    assert "Copied" in state.status
+    assert "OSC 52" in state.status
+
+
+def test_decide_copy_mode_confirm_and_post_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import patch
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_clipboard import BrowseCopyConfig, ClipboardResult, ClipboardStagingCache
+    from e3_sdk._cli_preview import PreviewPayload
+    from e3_sdk._cli_vfs import ExportPlan, ExportResult, GeneratedFile
+
+    dir_node = VfsNode(id="dir", label="Folder", kind="folder", is_dir=True)
+    text_only = VfsNode(id="ann", label="Announcement", kind="page")
+    py_node = VfsNode(
+        id="py",
+        label="main.py",
+        kind="file",
+        meta={"remote_file": {"url": "https://e3.example/main.py", "filename": "main.py", "size": 100, "mimetype": "text/x-python"}},
+    )
+    zip_node = VfsNode(
+        id="zip",
+        label="data.zip",
+        kind="file",
+        meta={"remote_file": {"url": "https://e3.example/data.zip", "filename": "data.zip", "size": 100, "mimetype": "application/zip"}},
+    )
+    pdf_node = VfsNode(
+        id="pdf",
+        label="slides.pdf",
+        kind="file",
+        meta={"remote_file": {"url": "https://e3.example/slides.pdf", "filename": "slides.pdf", "size": 100, "mimetype": "application/pdf"}},
+    )
+
+    cfg = BrowseCopyConfig()
+    assert _cli_browser.decide_copy_mode(dir_node, cfg)[0] == "error"
+    assert _cli_browser.decide_copy_mode(text_only, cfg) == ("content", None)
+    assert _cli_browser.decide_copy_mode(py_node, cfg) == ("content", None)
+    assert _cli_browser.decide_copy_mode(py_node, cfg, reverse=True) == ("file", None)
+    assert _cli_browser.decide_copy_mode(zip_node, cfg) == ("file", None)
+    assert _cli_browser.decide_copy_mode(zip_node, cfg, reverse=True) == ("file", None)
+    assert _cli_browser.decide_copy_mode(pdf_node, cfg) == ("file", None)
+    assert _cli_browser.decide_copy_mode(pdf_node, cfg, reverse=True) == ("content", None)
+
+    cfg_custom = BrowseCopyConfig(text_default="file", ext_rules={".pdf": "content"})
+    assert _cli_browser.decide_copy_mode(py_node, cfg_custom) == ("file", None)
+    assert _cli_browser.decide_copy_mode(py_node, cfg_custom, reverse=True) == ("content", None)
+    assert _cli_browser.decide_copy_mode(pdf_node, cfg_custom) == ("content", None)
+    assert _cli_browser.decide_copy_mode(pdf_node, cfg_custom, reverse=True) == ("file", None)
+
+    # Confirm prompt state machine
+    root = VfsNode(id="root", label="Root", kind="root", is_dir=True, children_loader=lambda: [pdf_node])
+    state = BrowserState(root=root)
+    state.pending_copy_confirm = _cli_browser._PendingCopyConfirm(
+        node=pdf_node, evict_names=("old.pdf",)
+    )
+    assert state.handle_key("y") == "copy_confirm_yes"
+    assert state.handle_key("n") is None
+    assert state.pending_copy_confirm is None
+    assert state.status == "Copy cancelled."
+
+    # PDF reverse copy falls back to file copy when pdf_text is empty
+    class _EmptyPdfLoader:
+        def get_children_state(self, node: VfsNode) -> tuple[str, list[VfsNode], str | None]:
+            return ("ready", [pdf_node], None)
+
+        def get_preview_state(self, node: VfsNode) -> tuple[str, str]:
+            return ("ready", "# PDF")
+
+        def get_preview_payload(self, node: VfsNode) -> PreviewPayload | None:
+            return PreviewPayload(text="# PDF", mode="pdf", pdf_text="   ")
+
+    monkeypatch.delenv("SSH_TTY", raising=False)
+    monkeypatch.delenv("SSH_CLIENT", raising=False)
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+
+    class _BytesClient:
+        def fetch_bytes(self, url: str, *, max_bytes: int | None = None) -> bytes:
+            return b"%PDF-1.4"
+
+    pdf_state = BrowserState(root=root, loader=_EmptyPdfLoader())  # type: ignore[arg-type]
+    cache = ClipboardStagingCache(cache_dir=tmp_path / "clip-cache")
+    with patch.object(
+        _cli_browser,
+        "copy_files",
+        return_value=ClipboardResult(True, "wl-copy", "Copied slides.pdf (wl-copy).", 1),
+    ):
+        _cli_browser._run_copy_action(
+            pdf_state,
+            reverse=True,
+            client=_BytesClient(),  # type: ignore[arg-type]
+            staging_cache=cache,
+        )
+    assert pdf_state.status.startswith("No extractable PDF text;")
+    assert "Copied slides.pdf" in pdf_state.status
+
+    # ExportResult records produced paths
+    out_dir = tmp_path / "export"
+    gen_file = out_dir / "note.md"
+    plan = ExportPlan(generated=[GeneratedFile(dest_path=gen_file, content="hello")])
+    exp_res = execute_export_plan(_FakeClient(), plan, out_dir)  # type: ignore[arg-type]
+    assert exp_res.written_paths == [gen_file.resolve()]
+    assert exp_res.downloaded_paths == []
+
+    # Post-download actions: 0 produced does nothing; 1 copies & opens file; dir copies dir
+    with (
+        patch.object(_cli_browser, "copy_files") as mock_copy,
+        patch.object(_cli_browser, "open_path") as mock_open,
+    ):
+        assert (
+            _cli_browser._post_download_actions(
+                ExportResult(output_dir=out_dir),
+                targets=[pdf_node],
+                config=BrowseCopyConfig(copy_on_download=True, open_on_download=True),
+            )
+            == []
+        )
+        mock_copy.assert_not_called()
+        mock_open.assert_not_called()
+
+        mock_copy.return_value = ClipboardResult(True, "wl-copy", "Copied note.md.", 1)
+        mock_open.return_value = (True, "Opened note.md.")
+        msgs = _cli_browser._post_download_actions(
+            exp_res,
+            targets=[pdf_node],
+            config=BrowseCopyConfig(copy_on_download=True, open_on_download=True),
+        )
+        mock_copy.assert_called_once_with([gen_file.resolve()])
+        mock_open.assert_called_once_with(gen_file.resolve())
+        assert msgs == ["Copied note.md.", "Opened note.md."]
+
+        mock_copy.reset_mock()
+        mock_open.reset_mock()
+        multi_res = ExportResult(
+            output_dir=out_dir,
+            written_paths=[out_dir / "a.md", out_dir / "b.md"],
+        )
+        _cli_browser._post_download_actions(
+            multi_res,
+            targets=[dir_node],
+            config=BrowseCopyConfig(copy_on_download=True, open_on_download=True),
+        )
+        mock_copy.assert_called_once_with([out_dir])
+        mock_open.assert_called_once_with(out_dir)

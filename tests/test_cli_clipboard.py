@@ -1,0 +1,464 @@
+# Copyright (c) 2026 e3-sdk Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import base64
+import io
+import os
+import stat
+import subprocess
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from e3_sdk._cli_clipboard import (
+    CLIPBOARD_TEXT_MAX_BYTES,
+    OSC52_MAX_BYTES,
+    ClipboardStagingCache,
+    build_osc52_sequence,
+    copy_files,
+    copy_text,
+    detect_file_clipboard_command,
+    detect_text_clipboard_command,
+    is_ssh_session,
+    load_browse_copy_config,
+    open_path,
+    parse_ext_rules,
+)
+
+
+class _FakeProc:
+    def __init__(self, *, returncode: int = 0, wait_exc: BaseException | None = None) -> None:
+        self.stdin = io.BytesIO()
+        self.stdin_data = b""
+        self.returncode = returncode
+        self.wait_exc = wait_exc
+        self.killed = False
+        self.wait_calls = 0
+
+        orig_close = self.stdin.close
+
+        def _capture_close() -> None:
+            if not self.stdin.closed:
+                self.stdin_data = self.stdin.getvalue()
+            orig_close()
+
+        self.stdin.close = _capture_close  # type: ignore[method-assign]
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.wait_calls += 1
+        if self.wait_exc is not None and not self.killed:
+            raise self.wait_exc
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def test_is_ssh_session() -> None:
+    assert not is_ssh_session({})
+    assert is_ssh_session({"SSH_TTY": "/dev/pts/0"})
+    assert is_ssh_session({"SSH_CLIENT": "1.2.3.4 12345 22"})
+    assert is_ssh_session({"SSH_CONNECTION": "1.2.3.4 12345 5.6.7.8 22"})
+
+
+def test_detect_text_clipboard_command_platforms() -> None:
+    assert detect_text_clipboard_command(
+        env={}, platform="darwin", which=lambda name: "/usr/bin/pbcopy" if name == "pbcopy" else None
+    ) == ("pbcopy", ["pbcopy"])
+    assert detect_text_clipboard_command(env={}, platform="darwin", which=lambda _name: None) is None
+
+    # Wayland preferred over X11 when WAYLAND_DISPLAY is present
+    assert detect_text_clipboard_command(
+        env={"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"},
+        platform="linux",
+        which=lambda name: f"/usr/bin/{name}",
+    ) == ("wl-copy", ["wl-copy"])
+
+    # X11 xclip and xsel fallback
+    assert detect_text_clipboard_command(
+        env={"DISPLAY": ":0"},
+        platform="linux",
+        which=lambda name: f"/usr/bin/{name}" if name in ("xclip", "xsel") else None,
+    ) == ("xclip", ["xclip", "-selection", "clipboard"])
+    assert detect_text_clipboard_command(
+        env={"DISPLAY": ":0"},
+        platform="linux",
+        which=lambda name: "/usr/bin/xsel" if name == "xsel" else None,
+    ) == ("xsel", ["xsel", "--clipboard", "--input"])
+
+    # No display or no tool
+    assert detect_text_clipboard_command(env={}, platform="linux", which=lambda name: f"/usr/bin/{name}") is None
+    assert detect_text_clipboard_command(env={"DISPLAY": ":0"}, platform="linux", which=lambda _name: None) is None
+
+
+def test_copy_text_rejects_empty_and_oversized() -> None:
+    res_empty = copy_text("   \n\t  ", env={}, platform="linux", which=lambda _n: None)
+    assert not res_empty.ok
+    assert res_empty.backend == "none"
+    assert res_empty.message == "Nothing to copy."
+
+    big = "a" * (CLIPBOARD_TEXT_MAX_BYTES + 1)
+    res_big = copy_text(big, env={}, platform="linux", which=lambda _n: None)
+    assert not res_big.ok
+    assert res_big.backend == "none"
+    assert "d to download" in res_big.message
+
+
+def test_copy_text_native_uses_devnull_and_handles_errors() -> None:
+    seen: dict[str, Any] = {}
+    proc = _FakeProc(returncode=0)
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return proc
+
+    with patch("subprocess.Popen", side_effect=_fake_popen):
+        res = copy_text(
+            "hello 世界",
+            env={"DISPLAY": ":0"},
+            platform="linux",
+            which=lambda name: "/usr/bin/xclip" if name == "xclip" else None,
+        )
+
+    assert res.ok
+    assert res.backend == "xclip"
+    assert res.bytes_copied == len("hello 世界".encode("utf-8"))
+    assert seen["cmd"] == ["xclip", "-selection", "clipboard"]
+    assert seen["kwargs"]["stdin"] is subprocess.PIPE
+    assert seen["kwargs"]["stdout"] is subprocess.DEVNULL
+    assert seen["kwargs"]["stderr"] is subprocess.DEVNULL
+    assert proc.stdin_data == "hello 世界".encode("utf-8")
+
+    # Non-zero exit without write_tty reports failure
+    fail_proc = _FakeProc(returncode=1)
+    with patch("subprocess.Popen", return_value=fail_proc):
+        res_fail = copy_text(
+            "hi",
+            env={"DISPLAY": ":0"},
+            platform="linux",
+            which=lambda name: "/usr/bin/xclip" if name == "xclip" else None,
+        )
+    assert not res_fail.ok
+    assert res_fail.backend == "xclip"
+    assert "exit code 1" in res_fail.message
+
+    # Timeout kills process and reports failure
+    timeout_proc = _FakeProc(wait_exc=subprocess.TimeoutExpired(cmd=["xclip"], timeout=3.0))
+    with patch("subprocess.Popen", return_value=timeout_proc):
+        res_timeout = copy_text(
+            "hi",
+            env={"DISPLAY": ":0"},
+            platform="linux",
+            which=lambda name: "/usr/bin/xclip" if name == "xclip" else None,
+        )
+    assert not res_timeout.ok
+    assert res_timeout.backend == "xclip"
+    assert timeout_proc.killed
+    assert "timed out" in res_timeout.message.lower()
+
+
+def test_copy_text_ssh_prefers_osc52_and_enforces_limit() -> None:
+    emitted: list[str] = []
+    with patch("subprocess.Popen") as popen_mock:
+        res = copy_text(
+            "ssh payload",
+            write_tty=emitted.append,
+            env={"SSH_CONNECTION": "1 2 3 4", "DISPLAY": ":0"},
+            platform="linux",
+            which=lambda name: f"/usr/bin/{name}",
+        )
+    popen_mock.assert_not_called()
+    assert res.ok
+    assert res.backend == "osc52"
+    expected = f"\x1b]52;c;{base64.b64encode(b'ssh payload').decode('ascii')}\x07"
+    assert emitted == [expected]
+    assert build_osc52_sequence(b"ssh payload") == expected
+
+    # Exceeds OSC 52 limit
+    oversized = "x" * (OSC52_MAX_BYTES + 1)
+    emitted_over: list[str] = []
+    res_over = copy_text(
+        oversized,
+        write_tty=emitted_over.append,
+        env={"SSH_TTY": "/dev/pts/1"},
+        platform="linux",
+        which=lambda _n: None,
+    )
+    assert not res_over.ok
+    assert res_over.backend == "osc52"
+    assert not emitted_over
+    assert "OSC 52" in res_over.message
+
+
+def test_copy_text_falls_back_to_osc52_or_errors_without_tty() -> None:
+    emitted: list[str] = []
+    res = copy_text(
+        "fallback",
+        write_tty=emitted.append,
+        env={},
+        platform="linux",
+        which=lambda _n: None,
+    )
+    assert res.ok
+    assert res.backend == "osc52"
+    assert emitted == [build_osc52_sequence(b"fallback")]
+
+    # Native failure falls back to OSC 52 when write_tty is provided
+    fail_proc = _FakeProc(returncode=2)
+    emitted_fb: list[str] = []
+    with patch("subprocess.Popen", return_value=fail_proc):
+        res_fb = copy_text(
+            "after-fail",
+            write_tty=emitted_fb.append,
+            env={"WAYLAND_DISPLAY": "wayland-0"},
+            platform="linux",
+            which=lambda name: "/usr/bin/wl-copy" if name == "wl-copy" else None,
+        )
+    assert res_fb.ok
+    assert res_fb.backend == "osc52"
+    assert emitted_fb == [build_osc52_sequence(b"after-fail")]
+
+    # Neither native tool nor write_tty
+    res_none = copy_text("nope", env={}, platform="linux", which=lambda _n: None)
+    assert not res_none.ok
+    assert res_none.backend == "none"
+    assert "No clipboard utility found" in res_none.message
+
+
+def test_parse_ext_rules_and_load_browse_copy_config() -> None:
+    assert parse_ext_rules(".MD=content, pdf=FILE, badentry, .txt=invalid") == {
+        ".md": "content",
+        ".pdf": "file",
+    }
+
+    defaults = load_browse_copy_config(env_values={}, environ={})
+    assert defaults.max_file_mb == 50
+    assert defaults.cache_mb == 256
+    assert defaults.text_default == "content"
+    assert defaults.ext_rules == {}
+    assert defaults.copy_on_download is True
+    assert defaults.open_on_download is False
+
+    cfg = load_browse_copy_config(
+        env_values={
+            "E3_COPY_MAX_MB": "20",
+            "E3_COPY_CACHE_MB": "100",
+            "E3_COPY_TEXT_DEFAULT": "file",
+            "E3_COPY_EXT_RULES": ".md=content,.pdf=file",
+            "E3_COPY_ON_DOWNLOAD": "0",
+            "E3_OPEN_ON_DOWNLOAD": "1",
+        },
+        environ={
+            "E3_COPY_MAX_MB": "35",
+            "E3_COPY_EXT_RULES": ".pdf=content",
+            "E3_COPY_ON_DOWNLOAD": "true",
+        },
+    )
+    assert cfg.max_file_mb == 35
+    assert cfg.cache_mb == 100
+    assert cfg.text_default == "file"
+    assert cfg.ext_rules == {".md": "content", ".pdf": "content"}
+    assert cfg.copy_on_download is True
+    assert cfg.open_on_download is True
+
+
+def test_detect_and_copy_files_posix(tmp_path: Path) -> None:
+    sample = tmp_path / "lecture '1' 講義.pdf"
+    sample.write_bytes(b"%PDF-1.4")
+
+    # Command detection
+    assert detect_file_clipboard_command(
+        env={}, platform="darwin", which=lambda n: "/usr/bin/osascript" if n == "osascript" else None
+    ) is not None
+    assert detect_file_clipboard_command(
+        env={"WAYLAND_DISPLAY": "wayland-0"},
+        platform="linux",
+        which=lambda n: f"/usr/bin/{n}",
+    ) == ("wl-copy", ["wl-copy", "--type", "text/uri-list"])
+    assert detect_file_clipboard_command(
+        env={"DISPLAY": ":0"},
+        platform="linux",
+        which=lambda n: "/usr/bin/xclip" if n == "xclip" else None,
+    ) == ("xclip", ["xclip", "-selection", "clipboard", "-t", "text/uri-list"])
+
+    # SSH rejected
+    ssh_res = copy_files([sample], env={"SSH_TTY": "/dev/pts/0"}, platform="linux")
+    assert not ssh_res.ok
+    assert "SSH" in ssh_res.message
+
+    # macOS JXA passes path via argv (no string interpolation)
+    seen_mac: dict[str, Any] = {}
+    mac_proc = _FakeProc(returncode=0)
+
+    def _fake_mac_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        seen_mac["cmd"] = cmd
+        seen_mac["kwargs"] = kwargs
+        return mac_proc
+
+    with patch("subprocess.Popen", side_effect=_fake_mac_popen):
+        res_mac = copy_files(
+            [sample],
+            env={},
+            platform="darwin",
+            which=lambda n: "/usr/bin/osascript" if n == "osascript" else None,
+        )
+    assert res_mac.ok
+    assert res_mac.backend == "osascript"
+    assert seen_mac["cmd"][-2:] == ["--", str(sample.resolve())]
+    assert seen_mac["kwargs"]["stdout"] is subprocess.DEVNULL
+    assert seen_mac["kwargs"]["stderr"] is subprocess.DEVNULL
+
+    # Linux Wayland URI list encoded with CRLF
+    wl_proc = _FakeProc(returncode=0)
+    with patch("subprocess.Popen", return_value=wl_proc):
+        res_wl = copy_files(
+            [sample],
+            env={"WAYLAND_DISPLAY": "wayland-0"},
+            platform="linux",
+            which=lambda n: "/usr/bin/wl-copy" if n == "wl-copy" else None,
+        )
+    assert res_wl.ok
+    assert res_wl.backend == "wl-copy"
+    assert wl_proc.stdin_data == f"{sample.resolve().as_uri()}\r\n".encode("utf-8")
+
+    # Missing tool
+    res_missing = copy_files([sample], env={"DISPLAY": ":0"}, platform="linux", which=lambda _n: None)
+    assert not res_missing.ok
+    assert res_missing.backend == "none"
+
+
+def test_open_path_detached_and_skips(tmp_path: Path) -> None:
+    target = tmp_path / "slides.pdf"
+    target.write_bytes(b"pdf")
+
+    ok_ssh, msg_ssh = open_path(target, env={"SSH_CLIENT": "1 2 3 4"}, platform="linux")
+    assert not ok_ssh
+    assert "SSH" in msg_ssh
+
+    ok_nodisp, msg_nodisp = open_path(target, env={}, platform="linux", which=lambda _n: "/usr/bin/xdg-open")
+    assert not ok_nodisp
+    assert "display" in msg_nodisp.lower()
+
+    captured: dict[str, Any] = {}
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> object:
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return object()
+
+    with patch("subprocess.Popen", side_effect=_fake_popen):
+        ok_linux, msg_linux = open_path(
+            target,
+            env={"DISPLAY": ":0"},
+            platform="linux",
+            which=lambda n: "/usr/bin/xdg-open" if n == "xdg-open" else None,
+        )
+    assert ok_linux
+    assert "slides.pdf" in msg_linux
+    assert captured["cmd"] == ["xdg-open", str(target.resolve())]
+    assert captured["kwargs"]["stdin"] is subprocess.DEVNULL
+    assert captured["kwargs"]["stdout"] is subprocess.DEVNULL
+    assert captured["kwargs"]["stderr"] is subprocess.DEVNULL
+    assert captured["kwargs"]["start_new_session"] is True
+
+    with patch("subprocess.Popen", side_effect=_fake_popen):
+        ok_mac, _ = open_path(
+            target,
+            env={},
+            platform="darwin",
+            which=lambda n: "/usr/bin/open" if n == "open" else None,
+        )
+    assert ok_mac
+    assert captured["cmd"] == ["open", str(target.resolve())]
+
+
+def test_clipboard_staging_cache_lifecycle_and_protection(tmp_path: Path) -> None:
+    clock = [10_000.0]
+    cache_dir = tmp_path / "staging"
+    cache = ClipboardStagingCache(
+        cache_dir=cache_dir,
+        max_bytes=100,
+        protect_seconds=300.0,
+        stale_seconds=3600.0,
+        now_fn=lambda: clock[0],
+    )
+
+    # Create a stale entry (>1h old) and a recent cross-instance entry (<5m old)
+    stale_dir = cache_dir / "old00000000000000001"
+    stale_dir.mkdir(parents=True)
+    stale_file = stale_dir / "old.pdf"
+    stale_file.write_bytes(b"a" * 40)
+    os.utime(stale_file, (clock[0] - 4000, clock[0] - 4000))
+
+    recent_dir = cache_dir / "rec00000000000000002"
+    recent_dir.mkdir(parents=True)
+    recent_file = recent_dir / "recent.pdf"
+    recent_file.write_bytes(b"b" * 40)
+    os.utime(recent_file, (clock[0] - 60, clock[0] - 60))
+
+    cache.prune_stale()
+    assert not stale_file.exists()
+    assert recent_file.exists()
+
+    # Stage a 50-byte file in current session (fits: 40 + 50 <= 100)
+    staged1, prot1 = cache.stage_bytes(b"c" * 50, cache_key="url-1", filename="hw 1/notes.pdf")
+    assert staged1 is not None
+    assert prot1 == []
+    assert staged1.exists()
+    assert staged1.parent.parent == cache_dir
+    if os.name == "posix":
+        assert stat.S_IMODE(cache_dir.stat().st_mode) == 0o700
+
+    # Staging 30 more bytes requires evicting a protected file -> returns protected list without deleting
+    staged2, prot2 = cache.stage_bytes(
+        b"d" * 30, cache_key="url-2", filename="next.pdf", allow_evict_protected=False
+    )
+    assert staged2 is None
+    assert [e.file_path.name for e in prot2] == ["recent.pdf"]
+    assert recent_file.exists()
+
+    # Confirming eviction removes the oldest protected entry and stages the new file
+    staged2_ok, prot2_ok = cache.stage_bytes(
+        b"d" * 30, cache_key="url-2", filename="next.pdf", allow_evict_protected=True
+    )
+    assert staged2_ok is not None
+    assert prot2_ok == []
+    assert not recent_file.exists()
+    assert staged2_ok.exists()
+    assert staged1.exists()
+
+    # Unprotected entries are evicted first when enough time passes
+    clock[0] += 400.0
+    staged3, prot3 = cache.stage_bytes(
+        b"e" * 50, cache_key="url-3", filename="later.pdf", allow_evict_protected=False
+    )
+    assert staged3 is None  # staged1 and staged2_ok are still in _session_keys
+    assert len(prot3) >= 1
+
+    # Fresh cache instance treats >5m files as unprotected and evicts silently
+    cache2 = ClipboardStagingCache(
+        cache_dir=cache_dir,
+        max_bytes=100,
+        protect_seconds=300.0,
+        stale_seconds=3600.0,
+        now_fn=lambda: clock[0],
+    )
+    staged_other, prot_other = cache2.stage_bytes(
+        b"f" * 50, cache_key="url-3", filename="later.pdf", allow_evict_protected=False
+    )
+    assert staged_other is not None
+    assert prot_other == []

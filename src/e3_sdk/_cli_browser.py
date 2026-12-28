@@ -31,13 +31,21 @@ except ImportError:  # pragma: no cover - Windows
 import time
 import unicodedata
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from e3_sdk._cli_cache import CachingMoodleClient
+from e3_sdk._cli_clipboard import (
+    BrowseCopyConfig,
+    ClipboardStagingCache,
+    copy_files,
+    copy_text,
+    is_ssh_session,
+    open_path,
+)
 from e3_sdk._cli_preview import (
     KITTY_DELETE_ALL,
     PreviewPayload,
@@ -47,6 +55,8 @@ from e3_sdk._cli_preview import (
     detect_syntax_lexer,
     detect_terminal_capabilities,
     encode_kitty_graphics,
+    is_pdf_filename,
+    is_text_previewable,
     load_remote_file_preview,
     render_pdf_page_halfblock,
     render_pdf_page_png,
@@ -121,6 +131,59 @@ _BIDI_CHARS: frozenset[str] = frozenset(
 )
 
 
+@dataclass(frozen=True)
+class _PendingCopyConfirm:
+    """State carried while asking the user to confirm evicting protected clipboard files."""
+
+    node: VfsNode
+    evict_names: tuple[str, ...]
+    note_prefix: str = ""
+    staged_bytes: bytes | None = None
+
+
+def decide_copy_mode(
+    node: VfsNode,
+    config: BrowseCopyConfig,
+    *,
+    reverse: bool = False,
+) -> tuple[str, str | None]:
+    """Return ``(mode, error)`` where *mode* is ``"content"``, ``"file"``, or ``"error"``."""
+    if node.is_dir:
+        return ("error", "Cannot copy a folder; open it or press d to download.")
+    remote = node.meta.get("remote_file")
+    if not isinstance(remote, Mapping) or not remote.get("url"):
+        return ("content", None)
+    if not node.downloadable:
+        reason = node.meta.get("skipped_reason") or "not downloadable"
+        return ("error", f"Cannot copy: {reason}")
+
+    filename = str(remote.get("filename") or node.label)
+    mimetype = str(remote.get("mimetype") or "")
+    ext = Path(filename).suffix.lower()
+    is_text = is_text_previewable(filename, mimetype)
+    is_pdf = is_pdf_filename(filename, mimetype)
+    ext_rule = config.ext_rules.get(ext)
+
+    if ext_rule is not None:
+        default_mode = ext_rule
+        supports_content = is_text or is_pdf or (ext_rule == "content")
+    elif is_text:
+        default_mode = config.text_default
+        supports_content = True
+    elif is_pdf:
+        default_mode = "file"
+        supports_content = True
+    else:
+        default_mode = "file"
+        supports_content = False
+
+    if not supports_content:
+        return ("file", None)
+    if reverse:
+        return ("file" if default_mode == "content" else "content", None)
+    return (default_mode, None)
+
+
 class _AsyncVfsLoader:
     """Non-blocking background loader for VFS directory listings, previews, and preloads.
 
@@ -136,6 +199,8 @@ class _AsyncVfsLoader:
         *,
         client: Any = None,
         caps: TerminalCapabilities | None = None,
+        copy_config: BrowseCopyConfig | None = None,
+        staging_cache: ClipboardStagingCache | None = None,
         preview_debounce: float = 0.08,
         preload_debounce: float = 0.25,
     ) -> None:
@@ -155,6 +220,12 @@ class _AsyncVfsLoader:
             )
         )
         self._temp_cache = PreviewTempCache()
+        self._copy_config = copy_config if copy_config is not None else BrowseCopyConfig()
+        self._staging_cache = (
+            staging_cache
+            if staging_cache is not None
+            else ClipboardStagingCache(max_bytes=self._copy_config.cache_bytes)
+        )
         self._preview_debounce = max(0.0, float(preview_debounce))
         self._preload_debounce = max(0.0, float(preload_debounce))
         self._lock = threading.Lock()
@@ -178,6 +249,14 @@ class _AsyncVfsLoader:
         self._preload_cond = threading.Condition(self._lock)
         self._desired_preload: tuple[list[tuple[str, dict[str, Any]]], float] | None = None
 
+        self._copy_cond = threading.Condition(self._lock)
+        self._copy_gen = 0
+        self._copy_inflight = False
+        self._desired_copy: (
+            tuple[VfsNode, int, int, str, bool, bytes | None] | None
+        ) = None
+        self._copy_events: list[tuple[str | None, _PendingCopyConfirm | None]] = []
+
         self._dir_thread = threading.Thread(
             target=self._dir_worker, name="e3-vfs-dir", daemon=True
         )
@@ -187,9 +266,13 @@ class _AsyncVfsLoader:
         self._preload_thread = threading.Thread(
             target=self._preload_worker, name="e3-vfs-preload", daemon=True
         )
+        self._copy_thread = threading.Thread(
+            target=self._copy_worker, name="e3-vfs-copy", daemon=True
+        )
         self._dir_thread.start()
         self._prev_thread.start()
         self._preload_thread.start()
+        self._copy_thread.start()
 
     def _run_with_refresh(self, refresh: bool, fn: Callable[[], Any]) -> Any:
         if refresh and self._client is not None and hasattr(self._client, "bypass_cache"):
@@ -308,6 +391,198 @@ class _AsyncVfsLoader:
             except Exception:
                 pass
 
+    def _emit_copy_event(
+        self,
+        gen: int,
+        status: str | None,
+        confirm: _PendingCopyConfirm | None = None,
+    ) -> None:
+        with self._lock:
+            if not self._stopped and self._copy_gen == gen:
+                self._copy_events.append((status, confirm))
+                self._dirty.set()
+
+    def _copy_worker(self) -> None:
+        self._staging_cache.prune_stale()
+        while True:
+            with self._copy_cond:
+                while not self._stopped and self._desired_copy is None:
+                    self._copy_cond.wait()
+                if self._stopped:
+                    return
+                node, gen, max_file_bytes, note_prefix, allow_evict, prefetched = self._desired_copy  # type: ignore[misc]
+                self._desired_copy = None
+                if self._copy_gen != gen:
+                    continue
+                self._copy_inflight = True
+            try:
+                self._execute_file_copy(
+                    node,
+                    gen=gen,
+                    max_file_bytes=max_file_bytes,
+                    note_prefix=note_prefix,
+                    allow_evict_protected=allow_evict,
+                    prefetched_bytes=prefetched,
+                )
+            finally:
+                with self._lock:
+                    if self._copy_gen == gen:
+                        self._copy_inflight = False
+                        self._dirty.set()
+
+    def _execute_file_copy(
+        self,
+        node: VfsNode,
+        *,
+        gen: int,
+        max_file_bytes: int,
+        note_prefix: str,
+        allow_evict_protected: bool,
+        prefetched_bytes: bytes | None,
+    ) -> None:
+        remote = node.meta.get("remote_file")
+        if not isinstance(remote, Mapping) or not remote.get("url"):
+            self._emit_copy_event(gen, f"{note_prefix}No remote file to copy.")
+            return
+        url = str(remote["url"])
+        filename = str(remote.get("filename") or node.label)
+
+        try:
+            existing = self._staging_cache.get_existing(url, filename)
+            staged_path: Path | None = existing
+            data_for_confirm: bytes | None = prefetched_bytes
+
+            if staged_path is None:
+                preview_hit = self._temp_cache.get_existing(url) if prefetched_bytes is None else None
+                if preview_hit is not None:
+                    preview_size = preview_hit.stat().st_size
+                    if preview_size > max_file_bytes:
+                        self._emit_copy_event(
+                            gen,
+                            (
+                                f"File exceeds {max_file_bytes // (1024 * 1024)} MB clipboard limit;"
+                                " press d to download."
+                            ),
+                        )
+                        return
+                    if preview_size > self._staging_cache.max_bytes:
+                        self._emit_copy_event(
+                            gen,
+                            (
+                                f"File exceeds {self._staging_cache.max_bytes // (1024 * 1024)} MB"
+                                " clipboard cache limit; tune E3_COPY_CACHE_MB or press d."
+                            ),
+                        )
+                        return
+                    staged_path, protected = self._staging_cache.stage_from_file(
+                        preview_hit,
+                        cache_key=url,
+                        filename=filename,
+                        allow_evict_protected=allow_evict_protected,
+                    )
+                    if protected:
+                        names = tuple(e.file_path.name for e in protected)
+                        self._emit_copy_event(
+                            gen,
+                            None,
+                            _PendingCopyConfirm(
+                                node=node,
+                                evict_names=names,
+                                note_prefix=note_prefix,
+                                staged_bytes=None,
+                            ),
+                        )
+                        return
+                else:
+                    if data_for_confirm is None:
+                        if self._client is None:
+                            self._emit_copy_event(gen, f"{note_prefix}No client available to fetch file.")
+                            return
+                        data_for_confirm = self._client.fetch_bytes(url, max_bytes=max_file_bytes)
+                    if len(data_for_confirm) > self._staging_cache.max_bytes:
+                        self._emit_copy_event(
+                            gen,
+                            (
+                                f"File exceeds {self._staging_cache.max_bytes // (1024 * 1024)} MB"
+                                " clipboard cache limit; tune E3_COPY_CACHE_MB or press d."
+                            ),
+                        )
+                        return
+                    staged_path, protected = self._staging_cache.stage_bytes(
+                        data_for_confirm,
+                        cache_key=url,
+                        filename=filename,
+                        allow_evict_protected=allow_evict_protected,
+                    )
+                    if protected:
+                        names = tuple(e.file_path.name for e in protected)
+                        self._emit_copy_event(
+                            gen,
+                            None,
+                            _PendingCopyConfirm(
+                                node=node,
+                                evict_names=names,
+                                note_prefix=note_prefix,
+                                staged_bytes=data_for_confirm,
+                            ),
+                        )
+                        return
+        except E3Error as exc:
+            if getattr(exc, "errorcode", None) == "toolarge":
+                self._emit_copy_event(
+                    gen,
+                    (
+                        f"File exceeds {max_file_bytes // (1024 * 1024)} MB clipboard limit;"
+                        " press d to download."
+                    ),
+                )
+            else:
+                self._emit_copy_event(gen, f"{note_prefix}Copy failed: {exc}")
+            return
+        except OSError as exc:
+            self._emit_copy_event(gen, f"{note_prefix}Copy failed: {exc}")
+            return
+
+        with self._lock:
+            if self._stopped or self._copy_gen != gen:
+                return
+        if staged_path is None:
+            return
+        clip_res = copy_files([staged_path])
+        self._emit_copy_event(gen, f"{note_prefix}{clip_res.message}")
+
+    def submit_file_copy(
+        self,
+        node: VfsNode,
+        *,
+        max_file_bytes: int,
+        note_prefix: str = "",
+        allow_evict_protected: bool = False,
+        prefetched_bytes: bytes | None = None,
+    ) -> None:
+        with self._copy_cond:
+            if self._stopped:
+                return
+            self._copy_gen += 1
+            self._desired_copy = (
+                node,
+                self._copy_gen,
+                max_file_bytes,
+                note_prefix,
+                allow_evict_protected,
+                prefetched_bytes,
+            )
+            self._copy_cond.notify()
+            self._dirty.set()
+
+    def consume_copy_events(self) -> list[tuple[str | None, _PendingCopyConfirm | None]]:
+        with self._lock:
+            if not self._copy_events:
+                return []
+            events = list(self._copy_events)
+            self._copy_events.clear()
+            return events
+
     def schedule_preload(self, requests: Sequence[tuple[str, dict[str, Any]]]) -> None:
         if not requests or self._client is None or not hasattr(self._client, "call_many_safe"):
             return
@@ -406,7 +681,11 @@ class _AsyncVfsLoader:
     def has_active_loads(self) -> bool:
         with self._lock:
             return bool(
-                self._dir_inflight or self._prev_inflight or self._desired_preview is not None
+                self._dir_inflight
+                or self._prev_inflight
+                or self._desired_preview is not None
+                or self._copy_inflight
+                or self._desired_copy is not None
             )
 
     def consume_dirty(self) -> bool:
@@ -420,8 +699,11 @@ class _AsyncVfsLoader:
             self._stopped = True
             self._desired_preview = None
             self._desired_preload = None
+            self._desired_copy = None
+            self._copy_gen += 1
             self._prev_cond.notify_all()
             self._preload_cond.notify_all()
+            self._copy_cond.notify_all()
         while True:
             try:
                 self._dir_queue.get_nowait()
@@ -430,7 +712,12 @@ class _AsyncVfsLoader:
         self._dir_queue.put(None)
         current = threading.current_thread()
         deadline = time.monotonic() + 2.0
-        for thread in (self._dir_thread, self._prev_thread, self._preload_thread):
+        for thread in (
+            self._dir_thread,
+            self._prev_thread,
+            self._preload_thread,
+            self._copy_thread,
+        ):
             if thread is not current and thread.is_alive():
                 remaining = deadline - time.monotonic()
                 if remaining > 0:
@@ -508,6 +795,8 @@ class BrowserState:
     status: str = ""
     update_notice: str | None = None
     pending_action: str | None = None
+    copy_config: BrowseCopyConfig = field(default_factory=BrowseCopyConfig)
+    pending_copy_confirm: _PendingCopyConfirm | None = None
     loader: _AsyncVfsLoader | None = field(default=None, repr=False)
     spinner_tick: int = 0
     _entries_cache: dict[str, list[VfsNode]] = field(default_factory=dict, repr=False)
@@ -781,10 +1070,42 @@ class BrowserState:
         except E3Error as exc:
             return f"Preview unavailable: {exc}"
 
+    def resolve_copy_text(self) -> tuple[str | None, str | None]:
+        """Return ``(text, error)`` for copying the active preview without queueing."""
+        target = self.highlighted or self.current_node
+        if self.loader is not None:
+            status, text = self.loader.get_preview_state(target)
+            if status == "loading":
+                return (None, "Preview is still loading; try again once loaded.")
+            if status == "error":
+                return (None, "Preview unavailable; nothing to copy.")
+            payload = self.current_preview_payload()
+            if payload is not None and payload.mode == "pdf":
+                chosen = payload.pdf_text if payload.pdf_text.strip() else payload.text
+            elif payload is not None:
+                chosen = payload.text
+            else:
+                chosen = text
+        else:
+            try:
+                chosen = target.load_preview()
+            except E3Error as exc:
+                return (None, f"Preview unavailable: {exc}")
+        if not chosen or not chosen.strip():
+            return (None, "Nothing to copy.")
+        return (chosen, None)
+
     def handle_key(self, key: str) -> str | None:
         """Process one decoded key token; return an action name when external I/O is needed."""
         if self.show_help:
             self.show_help = False
+            return None
+
+        if self.pending_copy_confirm is not None:
+            if key in ("y", "Y", "ENTER"):
+                return "copy_confirm_yes"
+            self.pending_copy_confirm = None
+            self.status = "Copy cancelled."
             return None
 
         if self.filtering:
@@ -880,6 +1201,10 @@ class BrowserState:
         if key == "r":
             self.refresh()
             return None
+        if key == "y":
+            return "copy_default"
+        if key == "Y":
+            return "copy_reverse"
         if key == "d":
             return "download_current"
         if key == "D":
@@ -966,6 +1291,8 @@ def _help_text() -> str:
         "  c                 Clear all selections\n"
         "\n"
         "Actions\n"
+        "  y                 Copy item (default mode by file type / config)\n"
+        "  Y                 Copy item (reverse mode when supported)\n"
         "  d                 Download highlighted item\n"
         "  D                 Batch download selected items (or current folder)\n"
         "  r                 Refresh current folder\n"
@@ -1765,12 +2092,18 @@ def _build_frame_rows(
     footer_bot = term_h
     footer_inner_w = _content_budget(term_w)
     state._clear_completed_refresh_status()
-    if state.status:
+    if state.pending_copy_confirm is not None:
+        names = ", ".join(state.pending_copy_confirm.evict_names[:3])
+        if len(state.pending_copy_confirm.evict_names) > 3:
+            names += f" +{len(state.pending_copy_confirm.evict_names) - 3}"
+        prompt = f"Evict recent clipboard file(s) ({names})? [y/N] (tune E3_COPY_CACHE_MB)"
+        footer_text = _style_str(_truncate_cells(prompt, footer_inner_w), "bold yellow", console)
+    elif state.status:
         footer_text = _style_str(
             _truncate_cells(state.status, footer_inner_w), "bold yellow", console
         )
     else:
-        hints = "↑/↓ move · →/Enter open · ←/h back · Space sel · a all · d dl · D batch · / filter · m raw · ? help · q quit"
+        hints = "↑/↓ move · → open · ← back · Space sel · y/Y copy · d dl · D batch · / filter · m raw · ? help · q quit"
         footer_text = _style_str(_truncate_cells(hints, footer_inner_w), "dim", console)
     rows.append(
         f"\x1b[{footer_top};1H\x1b[0m\x1b[2K"
@@ -1859,6 +2192,184 @@ def _prompt_output_dir(default_dir: Path, input_fn: Callable[[str], str] = input
     return Path(raw).expanduser() if raw else default_dir
 
 
+def _run_copy_text_action(
+    state: BrowserState,
+    *,
+    write_tty: Callable[[str], None] | None = None,
+) -> None:
+    text, err = state.resolve_copy_text()
+    if err is not None or text is None:
+        state.status = err or "Nothing to copy."
+        return
+    res = copy_text(text, write_tty=write_tty)
+    state.status = res.message
+
+
+def _start_file_copy(
+    state: BrowserState,
+    node: VfsNode,
+    *,
+    note_prefix: str = "",
+    allow_evict_protected: bool = False,
+    prefetched_bytes: bytes | None = None,
+    client: MoodleClient | None = None,
+    staging_cache: ClipboardStagingCache | None = None,
+) -> None:
+    remote = node.meta.get("remote_file")
+    if not isinstance(remote, Mapping) or not remote.get("url"):
+        state.status = f"{note_prefix}No remote file to copy."
+        return
+    if is_ssh_session():
+        state.status = (
+            f"{note_prefix}File copy to clipboard is not supported over SSH; press d to download."
+        )
+        return
+    size_raw = remote.get("size")
+    size = int(size_raw) if isinstance(size_raw, int) and size_raw > 0 else None
+    max_file_bytes = state.copy_config.max_file_bytes
+    if size is not None and size > max_file_bytes:
+        state.status = (
+            f"File too large (> {state.copy_config.max_file_mb} MB); press d to download."
+        )
+        return
+
+    filename = str(remote.get("filename") or node.label)
+    if state.loader is not None and hasattr(state.loader, "submit_file_copy"):
+        state.status = f"Copying {filename}..."
+        state.loader.submit_file_copy(
+            node,
+            max_file_bytes=max_file_bytes,
+            note_prefix=note_prefix,
+            allow_evict_protected=allow_evict_protected,
+            prefetched_bytes=prefetched_bytes,
+        )
+        return
+
+    # Synchronous fallback when no async loader is attached.
+    cache = (
+        staging_cache
+        if staging_cache is not None
+        else ClipboardStagingCache(max_bytes=state.copy_config.cache_bytes)
+    )
+    url = str(remote["url"])
+    existing = cache.get_existing(url, filename)
+    staged_path = existing
+    data = prefetched_bytes
+    if staged_path is None:
+        if data is None:
+            if client is None:
+                state.status = f"{note_prefix}No client available to fetch file."
+                return
+            try:
+                data = client.fetch_bytes(url, max_bytes=max_file_bytes)
+            except E3Error as exc:
+                if getattr(exc, "errorcode", None) == "toolarge":
+                    state.status = (
+                        f"File too large (> {state.copy_config.max_file_mb} MB);"
+                        " press d to download."
+                    )
+                else:
+                    state.status = f"{note_prefix}Copy failed: {exc}"
+                return
+        if len(data) > cache.max_bytes:
+            state.status = (
+                f"File exceeds {cache.max_bytes // (1024 * 1024)} MB clipboard cache limit;"
+                " tune E3_COPY_CACHE_MB or press d."
+            )
+            return
+        staged_path, protected = cache.stage_bytes(
+            data,
+            cache_key=url,
+            filename=filename,
+            allow_evict_protected=allow_evict_protected,
+        )
+        if protected:
+            state.pending_copy_confirm = _PendingCopyConfirm(
+                node=node,
+                evict_names=tuple(e.file_path.name for e in protected),
+                note_prefix=note_prefix,
+                staged_bytes=data,
+            )
+            return
+    if staged_path is not None:
+        res = copy_files([staged_path])
+        state.status = f"{note_prefix}{res.message}"
+
+
+def _run_copy_action(
+    state: BrowserState,
+    *,
+    reverse: bool = False,
+    write_tty: Callable[[str], None] | None = None,
+    client: MoodleClient | None = None,
+    staging_cache: ClipboardStagingCache | None = None,
+) -> None:
+    target = state.highlighted or state.current_node
+    mode, err = decide_copy_mode(target, state.copy_config, reverse=reverse)
+    if mode == "error":
+        state.status = err or "Cannot copy this item."
+        return
+    if mode == "file":
+        _start_file_copy(state, target, client=client, staging_cache=staging_cache)
+        return
+
+    # Content mode
+    if state.loader is not None:
+        status, _ = state.loader.get_preview_state(target)
+        if status == "loading":
+            state.status = "Preview is still loading; try again once loaded."
+            return
+        payload = state.current_preview_payload()
+        if payload is not None and payload.mode == "pdf" and not payload.pdf_text.strip():
+            _start_file_copy(
+                state,
+                target,
+                note_prefix="No extractable PDF text; ",
+                client=client,
+                staging_cache=staging_cache,
+            )
+            return
+    _run_copy_text_action(state, write_tty=write_tty)
+
+
+def _apply_copy_events(state: BrowserState, loader: _AsyncVfsLoader | None) -> None:
+    if loader is None or not hasattr(loader, "consume_copy_events"):
+        return
+    for status, confirm in loader.consume_copy_events():
+        if confirm is not None:
+            state.pending_copy_confirm = confirm
+        elif status is not None:
+            state.status = status
+
+
+def _post_download_actions(
+    res: ExportResult,
+    *,
+    targets: Sequence[VfsNode],
+    config: BrowseCopyConfig,
+) -> list[str]:
+    produced = res.downloaded_paths + res.written_paths
+    if not produced:
+        return []
+    messages: list[str] = []
+    if len(produced) == 1:
+        copy_targets = [produced[0]]
+        open_target = produced[0]
+    else:
+        open_target = res.output_dir
+        if any(t.is_dir for t in targets) or len(produced) > 10:
+            copy_targets = [res.output_dir]
+        else:
+            copy_targets = produced
+    if config.copy_on_download:
+        clip_res = copy_files(copy_targets)
+        messages.append(clip_res.message)
+    if config.open_on_download:
+        _ok, open_msg = open_path(open_target)
+        messages.append(open_msg)
+    return messages
+
+
 def _run_download_action(
     client: MoodleClient,
     state: BrowserState,
@@ -1936,7 +2447,10 @@ def _run_download_action(
     render_message(summary, level="error" if res.failed else "success", file=sys.stdout)
     for err in res.errors[:5]:
         render_message(err, level="warning")
-    state.status = summary
+    post_msgs = _post_download_actions(res, targets=targets, config=state.copy_config)
+    for msg in post_msgs:
+        render_message(msg, level="note", file=sys.stdout)
+    state.status = f"{summary} · {' · '.join(post_msgs)}" if post_msgs else summary
     if batch and res.failed == 0 and state.selected:
         state.selected.clear()
     try:
@@ -1958,7 +2472,7 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
             print(f"  ({state.status})")
             state.status = ""
         try:
-            cmd = input("cmd (# open, s# select, p# preview, d# dl, D batch, b back, q quit): ").strip()
+            cmd = input("cmd (# open, s# select, p# preview, y# copy, d# dl, D batch, b back, q quit): ").strip()
         except (EOFError, KeyboardInterrupt):
             return 0
         if not cmd or cmd in ("q", "quit", "exit"):
@@ -1973,6 +2487,8 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
             plan = collect_export_plan(targets, out_dir)
             res = execute_export_plan(client, plan, out_dir)
             print(f"Done: {res.downloaded} downloaded, {res.written_files} written, {res.failed} failed")
+            for msg in _post_download_actions(res, targets=targets, config=state.copy_config):
+                print(msg)
         elif cmd.isdigit():
             idx = int(cmd) - 1
             if 0 <= idx < len(entries):
@@ -1981,13 +2497,21 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
                     state.stack.append(_Frame(node=node))
                 else:
                     print("\n" + node.load_preview())
-        elif len(cmd) > 1 and cmd[0] in ("s", "p", "d") and cmd[1:].isdigit():
+        elif len(cmd) > 1 and cmd[0] in ("s", "p", "y", "d") and cmd[1:].isdigit():
             idx = int(cmd[1:]) - 1
             if not (0 <= idx < len(entries)):
                 continue
             node = entries[idx]
             if cmd[0] == "p":
                 print("\n" + node.load_preview())
+            elif cmd[0] == "y":
+                try:
+                    text = node.load_preview()
+                except E3Error as exc:
+                    print(f"Preview unavailable: {exc}")
+                else:
+                    clip_res = copy_text(text)
+                    print(clip_res.message)
             elif cmd[0] == "s":
                 if not node.downloadable:
                     print(f"Cannot select: {node.meta.get('skipped_reason') or 'not downloadable'}")
@@ -2002,6 +2526,8 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
                 plan = collect_export_plan([node], out_dir)
                 res = execute_export_plan(client, plan, out_dir)
                 print(f"Done: {res.downloaded} downloaded, {res.written_files} written, {res.failed} failed")
+                for msg in _post_download_actions(res, targets=[node], config=state.copy_config):
+                    print(msg)
 
 
 def _set_input_raw_keep_opost(fd: int) -> None:
@@ -2027,11 +2553,18 @@ def run_browser(
     *,
     output_dir: Path | None = None,
     update_check: Any | None = None,
+    copy_config: BrowseCopyConfig | None = None,
 ) -> int:
     """Launch the interactive filesystem browser rooted at *root*."""
+    effective_copy_config = copy_config if copy_config is not None else BrowseCopyConfig()
     use_rich = HAS_RICH and termios is not None
     if not use_rich:
-        state = BrowserState(root=root, output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR, loader=None)
+        state = BrowserState(
+            root=root,
+            output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR,
+            copy_config=effective_copy_config,
+            loader=None,
+        )
         return _run_plain_browser(client, state)
 
     assert termios is not None
@@ -2057,7 +2590,11 @@ def run_browser(
             signal.signal(signal.SIGWINCH, _on_sigwinch)
             sigwinch_installed = True
         caps = detect_terminal_capabilities(console)
-        active_loader = _AsyncVfsLoader(client=client, caps=caps)
+        active_loader = _AsyncVfsLoader(
+            client=client,
+            caps=caps,
+            copy_config=effective_copy_config,
+        )
         loader = active_loader
         if isinstance(client, CachingMoodleClient):
             prev_allow_stale = bool(client.allow_stale)
@@ -2067,6 +2604,7 @@ def run_browser(
         state = BrowserState(
             root=root,
             output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR,
+            copy_config=effective_copy_config,
             loader=active_loader,
         )
         if update_check is not None:
@@ -2120,6 +2658,7 @@ def run_browser(
                         )
                         _flush(differ.diff(rows, sz, force_full=True))
                     if key is None:
+                        _apply_copy_events(state, loader)
                         dirty = loader is not None and loader.consume_dirty()
                         active = loader is not None and loader.has_active_loads()
                         if active:
@@ -2133,8 +2672,28 @@ def run_browser(
                     if key == "EOF":
                         return 0
                     action = state.handle_key(key)
-                    if action is not None:
+                    if action == "copy_default":
+                        _run_copy_action(state, reverse=False, write_tty=_write_frame, client=client)
+                        action = None
+                    elif action == "copy_reverse":
+                        _run_copy_action(state, reverse=True, write_tty=_write_frame, client=client)
+                        action = None
+                    elif action == "copy_confirm_yes":
+                        confirm = state.pending_copy_confirm
+                        state.pending_copy_confirm = None
+                        if confirm is not None:
+                            _start_file_copy(
+                                state,
+                                confirm.node,
+                                note_prefix=confirm.note_prefix,
+                                allow_evict_protected=True,
+                                prefetched_bytes=confirm.staged_bytes,
+                                client=client,
+                            )
+                        action = None
+                    elif action is not None:
                         break
+                    _apply_copy_events(state, loader)
                     if loader is not None and loader.consume_dirty():
                         pass
                     rows, sz = _build_frame_rows(

@@ -1,0 +1,722 @@
+# Copyright (c) 2026 e3-sdk Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Stdlib-only, POSIX-focused clipboard helpers, staging cache, and copy configuration."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from typing import Any
+
+from e3_sdk.archive.paths import sanitize_filename
+
+CLIPBOARD_TEXT_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
+OSC52_MAX_BYTES = 74 * 1024  # 74 KiB raw UTF-8 before base64
+CLIPBOARD_SUBPROCESS_TIMEOUT = 3.0
+
+DEFAULT_COPY_MAX_MB = 50
+DEFAULT_COPY_CACHE_MB = 256
+CLIPBOARD_PROTECT_SECONDS = 300.0  # 5 minutes cross-instance protection TTL
+CLIPBOARD_STALE_SECONDS = 24 * 3600.0  # 24 hours startup lazy GC TTL
+
+_MACOS_COPY_FILES_JXA = (
+    "ObjC.import('AppKit');"
+    "function run(argv) {"
+    " var pb = $.NSPasteboard.generalPasteboard;"
+    " pb.clearContents;"
+    " var urls = $.NSMutableArray.alloc.init;"
+    " for (var i = 0; i < argv.length; i++) {"
+    "  urls.addObject($.NSURL.fileURLWithPath(argv[i]));"
+    " }"
+    " if (!pb.writeObjects(urls)) { throw new Error('NSPasteboard writeObjects failed'); }"
+    "}"
+)
+
+
+@dataclass(frozen=True)
+class ClipboardResult:
+    """Outcome of a clipboard copy attempt."""
+
+    ok: bool
+    backend: str  # "pbcopy" | "wl-copy" | "xclip" | "xsel" | "osascript" | "osc52" | "none"
+    message: str
+    bytes_copied: int = 0
+
+
+@dataclass(frozen=True)
+class BrowseCopyConfig:
+    """Resolved browse-mode copy, staging cache, and post-download settings."""
+
+    max_file_mb: int = DEFAULT_COPY_MAX_MB
+    cache_mb: int = DEFAULT_COPY_CACHE_MB
+    text_default: str = "content"  # "content" | "file"
+    ext_rules: Mapping[str, str] = field(default_factory=dict)
+    copy_on_download: bool = True
+    open_on_download: bool = False
+
+    @property
+    def max_file_bytes(self) -> int:
+        return max(1, int(self.max_file_mb)) * 1024 * 1024
+
+    @property
+    def cache_bytes(self) -> int:
+        return max(1, int(self.cache_mb)) * 1024 * 1024
+
+
+def _parse_bool(raw: str | None, default: bool) -> bool:
+    if raw is None:
+        return default
+    val = raw.strip().casefold()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _parse_positive_int(raw: str | None, default: int) -> int:
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return default
+    return parsed if parsed > 0 else default
+
+
+def parse_ext_rules(raw: str | None) -> dict[str, str]:
+    """Parse comma-separated ``ext=mode`` rules (e.g. ``.md=content,pdf=file``)."""
+    rules: dict[str, str] = {}
+    if not raw:
+        return rules
+    for part in raw.split(","):
+        item = part.strip()
+        if not item or "=" not in item:
+            continue
+        ext_raw, mode_raw = item.split("=", 1)
+        ext = ext_raw.strip().lower()
+        mode = mode_raw.strip().lower()
+        if not ext or mode not in ("content", "file"):
+            continue
+        if not ext.startswith("."):
+            ext = f".{ext}"
+        rules[ext] = mode
+    return rules
+
+
+def load_browse_copy_config(
+    *,
+    env_values: Mapping[str, str] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> BrowseCopyConfig:
+    """Resolve browse copy settings honoring ``environ > env_values > default``."""
+    proc = os.environ if environ is None else environ
+    file_map = {} if env_values is None else env_values
+
+    def _get(key: str) -> str | None:
+        if key in proc and proc[key].strip() != "":
+            return proc[key]
+        val = file_map.get(key)
+        if val is not None and val.strip() != "":
+            return val
+        return None
+
+    text_default_raw = (_get("E3_COPY_TEXT_DEFAULT") or "content").strip().lower()
+    text_default = text_default_raw if text_default_raw in ("content", "file") else "content"
+
+    # Merge env-file rules first, then process-env rules so per-ext overrides compose cleanly.
+    merged_rules = parse_ext_rules(file_map.get("E3_COPY_EXT_RULES"))
+    if "E3_COPY_EXT_RULES" in proc:
+        proc_raw = proc["E3_COPY_EXT_RULES"].strip()
+        if not proc_raw:
+            merged_rules = {}
+        else:
+            merged_rules.update(parse_ext_rules(proc_raw))
+
+    return BrowseCopyConfig(
+        max_file_mb=_parse_positive_int(_get("E3_COPY_MAX_MB"), DEFAULT_COPY_MAX_MB),
+        cache_mb=_parse_positive_int(_get("E3_COPY_CACHE_MB"), DEFAULT_COPY_CACHE_MB),
+        text_default=text_default,
+        ext_rules=merged_rules,
+        copy_on_download=_parse_bool(_get("E3_COPY_ON_DOWNLOAD"), True),
+        open_on_download=_parse_bool(_get("E3_OPEN_ON_DOWNLOAD"), False),
+    )
+
+
+def default_clipboard_cache_dir() -> Path:
+    """Return the persistent private staging directory for copied file refs."""
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
+    return base / "e3-sdk" / "clipboard"
+
+
+def is_ssh_session(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when the environment indicates an SSH session."""
+    env_map = os.environ if env is None else env
+    return any(bool(env_map.get(name)) for name in ("SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION"))
+
+
+def detect_text_clipboard_command(
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+) -> tuple[str, list[str]] | None:
+    """Return ``(backend_name, argv)`` for a local POSIX text clipboard tool, or ``None``."""
+    env_map = os.environ if env is None else env
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        return ("pbcopy", ["pbcopy"]) if which("pbcopy") else None
+    if env_map.get("WAYLAND_DISPLAY") and which("wl-copy"):
+        return ("wl-copy", ["wl-copy"])
+    if env_map.get("DISPLAY"):
+        if which("xclip"):
+            return ("xclip", ["xclip", "-selection", "clipboard"])
+        if which("xsel"):
+            return ("xsel", ["xsel", "--clipboard", "--input"])
+    return None
+
+
+def detect_file_clipboard_command(
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+) -> tuple[str, list[str]] | None:
+    """Return ``(backend_name, argv)`` for copying file refs on POSIX, or ``None``."""
+    env_map = os.environ if env is None else env
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        if which("osascript"):
+            return (
+                "osascript",
+                ["osascript", "-l", "JavaScript", "-e", _MACOS_COPY_FILES_JXA, "--"],
+            )
+        return None
+    if env_map.get("WAYLAND_DISPLAY") and which("wl-copy"):
+        return ("wl-copy", ["wl-copy", "--type", "text/uri-list"])
+    if env_map.get("DISPLAY") and which("xclip"):
+        return ("xclip", ["xclip", "-selection", "clipboard", "-t", "text/uri-list"])
+    return None
+
+
+def build_osc52_sequence(raw: bytes) -> str:
+    """Build a standard OSC 52 clipboard write escape sequence for *raw* bytes."""
+    encoded = base64.b64encode(raw).decode("ascii")
+    return f"\x1b]52;c;{encoded}\x07"
+
+
+def _run_clipboard_command(
+    cmd: list[str],
+    raw: bytes,
+    *,
+    timeout: float = CLIPBOARD_SUBPROCESS_TIMEOUT,
+) -> tuple[bool, str | None]:
+    """Feed *raw* bytes to a clipboard tool without hanging on forked holder processes.
+
+    ``stdout`` and ``stderr`` are bound to ``DEVNULL`` rather than piped because
+    selection holders like ``xclip`` and ``wl-copy`` fork a background daemon
+    that inherits those file descriptors and would otherwise block EOF forever.
+    """
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        return False, str(exc)
+
+    try:
+        assert proc.stdin is not None
+        if raw:
+            try:
+                proc.stdin.write(raw)
+            except BrokenPipeError as exc:
+                proc.stdin.close()
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                return False, str(exc)
+        proc.stdin.close()
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        return False, "Clipboard command timed out."
+    except OSError as exc:
+        try:
+            proc.kill()
+            proc.wait()
+        except OSError:
+            pass
+        return False, str(exc)
+
+    if returncode != 0:
+        return False, f"exit code {returncode}"
+    return True, None
+
+
+def copy_text(
+    text: str,
+    *,
+    write_tty: Callable[[str], None] | None = None,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    max_bytes: int = CLIPBOARD_TEXT_MAX_BYTES,
+    osc52_max_bytes: int = OSC52_MAX_BYTES,
+) -> ClipboardResult:
+    """Copy UTF-8 *text* to the system clipboard (native POSIX tool or OSC 52 fallback)."""
+    raw = text.encode("utf-8")
+    if not raw or not text.strip():
+        return ClipboardResult(False, "none", "Nothing to copy.")
+    if len(raw) > max_bytes:
+        return ClipboardResult(
+            False,
+            "none",
+            (
+                f"Content too large for clipboard ({len(raw) // 1024} KB > {max_bytes // 1024} KB);"
+                " press d to download."
+            ),
+        )
+
+    env_map = os.environ if env is None else env
+    plat = sys.platform if platform is None else platform
+    ssh = is_ssh_session(env_map)
+
+    if not ssh:
+        detected = detect_text_clipboard_command(env=env_map, platform=plat, which=which)
+        if detected is not None:
+            name, cmd = detected
+            ok, err = _run_clipboard_command(cmd, raw)
+            if ok:
+                return ClipboardResult(
+                    True,
+                    name,
+                    f"Copied {len(raw):,} bytes ({name}).",
+                    len(raw),
+                )
+            if write_tty is None:
+                return ClipboardResult(
+                    False,
+                    name,
+                    f"Clipboard copy failed ({name}): {err}",
+                )
+
+    if write_tty is not None:
+        if len(raw) > osc52_max_bytes:
+            return ClipboardResult(
+                False,
+                "osc52",
+                (
+                    f"Content exceeds {osc52_max_bytes // 1024} KB OSC 52 limit;"
+                    " press d to download."
+                ),
+            )
+        try:
+            write_tty(build_osc52_sequence(raw))
+        except OSError as exc:
+            return ClipboardResult(False, "osc52", f"OSC 52 copy failed: {exc}")
+        return ClipboardResult(
+            True,
+            "osc52",
+            f"Copied {len(raw):,} bytes (OSC 52).",
+            len(raw),
+        )
+
+    return ClipboardResult(
+        False,
+        "none",
+        "No clipboard utility found (install wl-copy, xclip, or xsel).",
+    )
+
+
+def copy_files(
+    paths: Sequence[Path],
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+) -> ClipboardResult:
+    """Copy local file/folder references to the POSIX system clipboard."""
+    if not paths:
+        return ClipboardResult(False, "none", "Nothing to copy.")
+    env_map = os.environ if env is None else env
+    if is_ssh_session(env_map):
+        return ClipboardResult(
+            False,
+            "none",
+            "File copy to clipboard is not supported over SSH; press d to download.",
+        )
+
+    plat = sys.platform if platform is None else platform
+    detected = detect_file_clipboard_command(env=env_map, platform=plat, which=which)
+    if detected is None:
+        return ClipboardResult(
+            False,
+            "none",
+            "File clipboard copy requires wl-copy or xclip (or osascript on macOS).",
+        )
+
+    resolved = [Path(p).resolve() for p in paths]
+    name, cmd = detected
+    if name == "osascript":
+        ok, err = _run_clipboard_command(cmd + [str(p) for p in resolved], b"")
+    else:
+        uri_payload = ("\r\n".join(p.as_uri() for p in resolved) + "\r\n").encode("utf-8")
+        ok, err = _run_clipboard_command(cmd, uri_payload)
+
+    if not ok:
+        return ClipboardResult(False, name, f"File copy failed ({name}): {err}")
+
+    label = resolved[0].name if len(resolved) == 1 else f"{len(resolved)} items"
+    return ClipboardResult(True, name, f"Copied {label} ({name}).", len(resolved))
+
+
+def open_path(
+    path: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+) -> tuple[bool, str]:
+    """Open a local file or directory detached via ``open`` (macOS) or ``xdg-open`` (Linux)."""
+    target = Path(path).resolve()
+    env_map = os.environ if env is None else env
+    if is_ssh_session(env_map):
+        return (False, "Skipped open (SSH session).")
+
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        cmd = ["open", str(target)] if which("open") else None
+    else:
+        if not (env_map.get("WAYLAND_DISPLAY") or env_map.get("DISPLAY")):
+            return (False, "Skipped open (no display).")
+        cmd = ["xdg-open", str(target)] if which("xdg-open") else None
+
+    if cmd is None:
+        return (False, "Skipped open (no open/xdg-open command found).")
+
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return (False, f"Open failed: {exc}")
+    return (True, f"Opened {target.name}.")
+
+
+@dataclass(frozen=True)
+class StagingEntry:
+    """Metadata describing one staged file inside :class:`ClipboardStagingCache`."""
+
+    key: str
+    entry_dir: Path
+    file_path: Path
+    size: int
+    mtime: float
+    protected: bool
+
+
+class ClipboardStagingCache:
+    """Persistent, private, LRU-bounded staging cache for copied file references.
+
+    Each entry lives in ``<cache_dir>/<short-key>/<sanitized-filename>`` so
+    pasting preserves the original filename while preventing cross-course
+    collisions. Entries written in the current session or modified within
+    ``protect_seconds`` (default 5 minutes, covering concurrent browser
+    instances) are protected from silent eviction.
+    """
+
+    def __init__(
+        self,
+        *,
+        cache_dir: Path | None = None,
+        max_bytes: int = DEFAULT_COPY_CACHE_MB * 1024 * 1024,
+        protect_seconds: float = CLIPBOARD_PROTECT_SECONDS,
+        stale_seconds: float = CLIPBOARD_STALE_SECONDS,
+        now_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self._cache_dir = Path(cache_dir) if cache_dir is not None else default_clipboard_cache_dir()
+        self._max_bytes = max(1, int(max_bytes))
+        self._protect_seconds = max(0.0, float(protect_seconds))
+        self._stale_seconds = max(0.0, float(stale_seconds))
+        self._now_fn = now_fn
+        self._lock = threading.Lock()
+        self._session_keys: set[str] = set()
+
+    @property
+    def cache_dir(self) -> Path:
+        return self._cache_dir
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    def entry_key(self, cache_key: str) -> str:
+        return hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:20]
+
+    def _ensure_dir_locked(self) -> Path:
+        self._cache_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(self._cache_dir, 0o700)
+            except OSError:
+                pass
+        return self._cache_dir
+
+    def _scan_entries_locked(self) -> list[StagingEntry]:
+        if not self._cache_dir.exists():
+            return []
+        now = self._now_fn()
+        entries: list[StagingEntry] = []
+        try:
+            subdirs = list(self._cache_dir.iterdir())
+        except OSError:
+            return []
+        for entry_dir in subdirs:
+            try:
+                if not entry_dir.is_dir():
+                    continue
+                files = [
+                    child
+                    for child in entry_dir.iterdir()
+                    if child.is_file() and not child.name.startswith(".")
+                ]
+            except OSError:
+                continue
+            if not files:
+                continue
+            file_path = max(files, key=lambda p: p.stat().st_mtime if p.exists() else 0.0)
+            try:
+                st = file_path.stat()
+            except OSError:
+                continue
+            key = entry_dir.name
+            protected = (key in self._session_keys) or ((now - st.st_mtime) < self._protect_seconds)
+            entries.append(
+                StagingEntry(
+                    key=key,
+                    entry_dir=entry_dir,
+                    file_path=file_path,
+                    size=st.st_size,
+                    mtime=st.st_mtime,
+                    protected=protected,
+                )
+            )
+        entries.sort(key=lambda e: e.mtime)
+        return entries
+
+    def _remove_entry_locked(self, entry: StagingEntry) -> None:
+        try:
+            shutil.rmtree(entry.entry_dir, ignore_errors=True)
+        except OSError:
+            pass
+        self._session_keys.discard(entry.key)
+
+    def prune_stale(self) -> None:
+        """Silently remove unprotected stale entries and trim above ``max_bytes``."""
+        with self._lock:
+            entries = self._scan_entries_locked()
+            if not entries:
+                return
+            now = self._now_fn()
+            total = sum(e.size for e in entries)
+            kept: list[StagingEntry] = []
+            for entry in entries:
+                if not entry.protected and (now - entry.mtime) >= self._stale_seconds:
+                    self._remove_entry_locked(entry)
+                    total = max(0, total - entry.size)
+                else:
+                    kept.append(entry)
+            for entry in kept:
+                if total <= self._max_bytes:
+                    break
+                if entry.protected:
+                    continue
+                self._remove_entry_locked(entry)
+                total = max(0, total - entry.size)
+
+    def get_existing(self, cache_key: str, filename: str) -> Path | None:
+        """Return an already-staged path if present, touching its mtime and protecting it."""
+        key = self.entry_key(cache_key)
+        safe_name = sanitize_filename(filename or "file")
+        with self._lock:
+            path = self._cache_dir / key / safe_name
+            if not path.is_file():
+                return None
+            now = self._now_fn()
+            try:
+                os.utime(path, (now, now))
+            except OSError:
+                pass
+            self._session_keys.add(key)
+            return path
+
+    def _plan_evictions_locked(
+        self,
+        incoming_bytes: int,
+        *,
+        keep_key: str | None = None,
+    ) -> tuple[list[StagingEntry], list[StagingEntry]]:
+        entries = [e for e in self._scan_entries_locked() if e.key != keep_key]
+        total = sum(e.size for e in entries)
+        if total + incoming_bytes <= self._max_bytes:
+            return ([], [])
+
+        unprotected_evict: list[StagingEntry] = []
+        protected_evict: list[StagingEntry] = []
+
+        for entry in entries:
+            if total + incoming_bytes <= self._max_bytes:
+                break
+            if not entry.protected:
+                unprotected_evict.append(entry)
+                total = max(0, total - entry.size)
+
+        for entry in entries:
+            if total + incoming_bytes <= self._max_bytes:
+                break
+            if entry.protected:
+                protected_evict.append(entry)
+                total = max(0, total - entry.size)
+
+        return (unprotected_evict, protected_evict)
+
+    def plan_evictions(
+        self,
+        incoming_bytes: int,
+        *,
+        cache_key: str | None = None,
+    ) -> tuple[list[StagingEntry], list[StagingEntry]]:
+        """Return ``(unprotected_to_evict, protected_to_evict)`` for *incoming_bytes*."""
+        keep_key = self.entry_key(cache_key) if cache_key is not None else None
+        with self._lock:
+            return self._plan_evictions_locked(incoming_bytes, keep_key=keep_key)
+
+    def _write_staged_locked(
+        self,
+        *,
+        key: str,
+        filename: str,
+        incoming_bytes: int,
+        writer: Callable[[Path], Any],
+        allow_evict_protected: bool,
+    ) -> tuple[Path | None, list[StagingEntry]]:
+        unprotected, protected = self._plan_evictions_locked(incoming_bytes, keep_key=key)
+        if protected and not allow_evict_protected:
+            return (None, protected)
+
+        for entry in unprotected:
+            self._remove_entry_locked(entry)
+        if allow_evict_protected:
+            for entry in protected:
+                self._remove_entry_locked(entry)
+
+        base_dir = self._ensure_dir_locked()
+        entry_dir = base_dir / key
+        entry_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(entry_dir, 0o700)
+            except OSError:
+                pass
+
+        safe_name = sanitize_filename(filename or "file")
+        dest = entry_dir / safe_name
+        tmp_path = entry_dir / f".tmp.{threading.get_ident()}"
+        try:
+            writer(tmp_path)
+            os.replace(tmp_path, dest)
+        except OSError:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+        now = self._now_fn()
+        try:
+            os.utime(dest, (now, now))
+        except OSError:
+            pass
+
+        # Remove any stale sibling file left under the same entry key after a rename.
+        try:
+            for child in entry_dir.iterdir():
+                if child != dest and child.is_file() and not child.name.startswith("."):
+                    child.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        self._session_keys.add(key)
+        return (dest, [])
+
+    def stage_bytes(
+        self,
+        data: bytes,
+        *,
+        cache_key: str,
+        filename: str,
+        allow_evict_protected: bool = False,
+    ) -> tuple[Path | None, list[StagingEntry]]:
+        """Atomically stage *data* into ``<cache_dir>/<key>/<sanitized-filename>``."""
+        key = self.entry_key(cache_key)
+        with self._lock:
+            return self._write_staged_locked(
+                key=key,
+                filename=filename,
+                incoming_bytes=len(data),
+                writer=lambda tmp: tmp.write_bytes(data),
+                allow_evict_protected=allow_evict_protected,
+            )
+
+    def stage_from_file(
+        self,
+        src_path: Path,
+        *,
+        cache_key: str,
+        filename: str,
+        allow_evict_protected: bool = False,
+    ) -> tuple[Path | None, list[StagingEntry]]:
+        """Copy *src_path* atomically into the staging cache (avoiding cross-FS hardlinks)."""
+        size = src_path.stat().st_size
+        key = self.entry_key(cache_key)
+        with self._lock:
+            return self._write_staged_locked(
+                key=key,
+                filename=filename,
+                incoming_bytes=size,
+                writer=lambda tmp: shutil.copyfile(src_path, tmp),
+                allow_evict_protected=allow_evict_protected,
+            )

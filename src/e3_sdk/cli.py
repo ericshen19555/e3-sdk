@@ -102,16 +102,33 @@ def run_browser(
     *,
     output_dir: Path | None = None,
     update_check: Any | None = None,
+    copy_config: Any | None = None,
 ) -> int:
     """Lazily import and launch the interactive TUI browser."""
     from e3_sdk._cli_browser import run_browser as _run_browser
 
-    return _run_browser(client, root, output_dir=output_dir, update_check=update_check)
+    return _run_browser(
+        client,
+        root,
+        output_dir=output_dir,
+        update_check=update_check,
+        copy_config=copy_config,
+    )
 
 
 def _cmd_open(args: argparse.Namespace) -> int:
     if not is_interactive(args) or not sys.stdout.isatty():
         raise E3Error("Interactive browser requires a TTY (and cannot be used with --no-input or --json).")
+
+    from e3_sdk._cli_clipboard import load_browse_copy_config
+
+    env_path, env_enabled = _cli_env.resolve_env_path(args, require_explicit_exists=False)
+    env_values = (
+        _cli_env.load_env_file(env_path)
+        if env_enabled and env_path is not None and env_path.exists()
+        else {}
+    )
+    copy_config = load_browse_copy_config(env_values=env_values)
 
     def _run(client: MoodleClient) -> int:
         if args.course:
@@ -135,8 +152,14 @@ def _cmd_open(args: argparse.Namespace) -> int:
                 root,
                 output_dir=_browser_output_dir(args),
                 update_check=update_check,
+                copy_config=copy_config,
             )
-        return run_browser(client, root, output_dir=_browser_output_dir(args))
+        return run_browser(
+            client,
+            root,
+            output_dir=_browser_output_dir(args),
+            copy_config=copy_config,
+        )
 
     return run_with_client(args, _run)
 

@@ -149,6 +149,8 @@ class ExportResult:
     failed: int = 0
     skipped_items: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    written_paths: list[Path] = field(default_factory=list)
+    downloaded_paths: list[Path] = field(default_factory=list)
 
 
 def _embedded_assets_md(
@@ -310,6 +312,7 @@ def execute_export_plan(
             gen.dest_path.parent.mkdir(parents=True, exist_ok=True)
             gen.dest_path.write_text(gen.content, encoding="utf-8")
             result.written_files += 1
+            result.written_paths.append(gen.dest_path.resolve())
         except OSError as exc:
             result.failed += 1
             result.errors.append(f"{gen.dest_path.name}: {exc}")
@@ -326,6 +329,7 @@ def execute_export_plan(
         for res in dl_results:
             if res.status == "downloaded":
                 result.downloaded += 1
+                result.downloaded_paths.append(res.task.dest_path.resolve())
             elif res.status == "skipped":
                 result.skipped_existing += 1
             else:

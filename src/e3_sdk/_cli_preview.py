@@ -443,6 +443,19 @@ class PreviewTempCache:
             self._evict_locked(keep_key=cache_key)
             return dest
 
+    def get_existing(self, cache_key: str) -> Path | None:
+        """Return a cached temp path for *cache_key* without fetching, or ``None``."""
+        with self._lock:
+            if self._closed or cache_key not in self._entries:
+                return None
+            path, _ = self._entries[cache_key]
+            if path.exists():
+                self._entries.move_to_end(cache_key)
+                return path
+            _, old_size = self._entries.pop(cache_key)
+            self._total_bytes = max(0, self._total_bytes - old_size)
+            return None
+
     def clear(self) -> None:
         """Delete all cached preview files while keeping the cache usable."""
         with self._lock:
