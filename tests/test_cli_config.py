@@ -178,6 +178,7 @@ def test_config_edit_does_not_overwrite_corrupted_file_and_errors(tmp_path, monk
 
 def test_config_partial_fallback_and_cli_error_reporting(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.chdir(tmp_path)
     cfg_path = default_config_path()
     cfg_path.parent.mkdir(parents=True)
     cfg_path.write_text(

@@ -20,6 +20,7 @@ credentials.json
 
 # Default archive outputs
 /archive/
+/e3-archive/
 /downloads/
 *.zip
 *.tar.gz
