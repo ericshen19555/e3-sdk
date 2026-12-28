@@ -139,6 +139,8 @@ class _PendingCopyConfirm:
     evict_names: tuple[str, ...]
     note_prefix: str = ""
     staged_bytes: bytes | None = None
+    nodes: tuple[VfsNode, ...] = ()
+    staged_bytes_map: tuple[tuple[str, bytes], ...] = ()
 
 
 def decide_copy_mode(
@@ -253,7 +255,7 @@ class _AsyncVfsLoader:
         self._copy_gen = 0
         self._copy_inflight = False
         self._desired_copy: (
-            tuple[VfsNode, int, int, str, bool, bytes | None] | None
+            tuple[tuple[VfsNode, ...], int, int, str, bool, dict[str, bytes]] | None
         ) = None
         self._copy_events: list[tuple[str | None, _PendingCopyConfirm | None]] = []
 
@@ -410,19 +412,19 @@ class _AsyncVfsLoader:
                     self._copy_cond.wait()
                 if self._stopped:
                     return
-                node, gen, max_file_bytes, note_prefix, allow_evict, prefetched = self._desired_copy  # type: ignore[misc]
+                nodes, gen, max_file_bytes, note_prefix, allow_evict, prefetched_map = self._desired_copy  # type: ignore[misc]
                 self._desired_copy = None
                 if self._copy_gen != gen:
                     continue
                 self._copy_inflight = True
             try:
-                self._execute_file_copy(
-                    node,
+                self._execute_files_copy(
+                    nodes,
                     gen=gen,
                     max_file_bytes=max_file_bytes,
                     note_prefix=note_prefix,
                     allow_evict_protected=allow_evict,
-                    prefetched_bytes=prefetched,
+                    prefetched_map=prefetched_map,
                 )
             finally:
                 with self._lock:
@@ -430,103 +432,116 @@ class _AsyncVfsLoader:
                         self._copy_inflight = False
                         self._dirty.set()
 
-    def _execute_file_copy(
+    def _execute_files_copy(
         self,
-        node: VfsNode,
+        nodes: Sequence[VfsNode],
         *,
         gen: int,
         max_file_bytes: int,
         note_prefix: str,
         allow_evict_protected: bool,
-        prefetched_bytes: bytes | None,
+        prefetched_map: Mapping[str, bytes],
     ) -> None:
-        remote = node.meta.get("remote_file")
-        if not isinstance(remote, Mapping) or not remote.get("url"):
-            self._emit_copy_event(gen, f"{note_prefix}No remote file to copy.")
-            return
-        url = str(remote["url"])
-        filename = str(remote.get("filename") or node.label)
-
+        staged_paths: list[Path] = []
+        collected_bytes: dict[str, bytes] = dict(prefetched_map)
         try:
-            existing = self._staging_cache.get_existing(url, filename)
-            staged_path: Path | None = existing
-            data_for_confirm: bytes | None = prefetched_bytes
+            for node in nodes:
+                with self._lock:
+                    if self._stopped or self._copy_gen != gen:
+                        return
+                remote = node.meta.get("remote_file")
+                if not isinstance(remote, Mapping) or not remote.get("url"):
+                    self._emit_copy_event(gen, f"{note_prefix}No remote file to copy for {node.label}.")
+                    return
+                url = str(remote["url"])
+                filename = str(remote.get("filename") or node.label)
 
-            if staged_path is None:
-                preview_hit = self._temp_cache.get_existing(url) if prefetched_bytes is None else None
-                if preview_hit is not None:
-                    preview_size = preview_hit.stat().st_size
-                    if preview_size > max_file_bytes:
-                        self._emit_copy_event(
-                            gen,
-                            (
-                                f"File exceeds {max_file_bytes // (1024 * 1024)} MB clipboard limit;"
-                                " press d to download."
-                            ),
-                        )
-                        return
-                    if preview_size > self._staging_cache.max_bytes:
-                        self._emit_copy_event(
-                            gen,
-                            (
-                                f"File exceeds {self._staging_cache.max_bytes // (1024 * 1024)} MB"
-                                " clipboard cache limit; tune E3_COPY_CACHE_MB or press d."
-                            ),
-                        )
-                        return
-                    staged_path, protected = self._staging_cache.stage_from_file(
-                        preview_hit,
-                        cache_key=url,
-                        filename=filename,
-                        allow_evict_protected=allow_evict_protected,
-                    )
-                    if protected:
-                        names = tuple(e.file_path.name for e in protected)
-                        self._emit_copy_event(
-                            gen,
-                            None,
-                            _PendingCopyConfirm(
-                                node=node,
-                                evict_names=names,
-                                note_prefix=note_prefix,
-                                staged_bytes=None,
-                            ),
-                        )
-                        return
-                else:
-                    if data_for_confirm is None:
-                        if self._client is None:
-                            self._emit_copy_event(gen, f"{note_prefix}No client available to fetch file.")
+                existing = self._staging_cache.get_existing(url, filename)
+                staged_path: Path | None = existing
+                data_for_confirm: bytes | None = collected_bytes.get(url)
+
+                if staged_path is None:
+                    preview_hit = self._temp_cache.get_existing(url) if data_for_confirm is None else None
+                    if preview_hit is not None:
+                        preview_size = preview_hit.stat().st_size
+                        if preview_size > max_file_bytes:
+                            self._emit_copy_event(
+                                gen,
+                                (
+                                    f"File exceeds {max_file_bytes // (1024 * 1024)} MB clipboard limit;"
+                                    " press d to download."
+                                ),
+                            )
                             return
-                        data_for_confirm = self._client.fetch_bytes(url, max_bytes=max_file_bytes)
-                    if len(data_for_confirm) > self._staging_cache.max_bytes:
-                        self._emit_copy_event(
-                            gen,
-                            (
-                                f"File exceeds {self._staging_cache.max_bytes // (1024 * 1024)} MB"
-                                " clipboard cache limit; tune E3_COPY_CACHE_MB or press d."
-                            ),
+                        if preview_size > self._staging_cache.max_bytes:
+                            self._emit_copy_event(
+                                gen,
+                                (
+                                    f"File exceeds {self._staging_cache.max_bytes // (1024 * 1024)} MB"
+                                    " clipboard cache limit; tune E3_COPY_CACHE_MB or press d."
+                                ),
+                            )
+                            return
+                        staged_path, protected = self._staging_cache.stage_from_file(
+                            preview_hit,
+                            cache_key=url,
+                            filename=filename,
+                            allow_evict_protected=allow_evict_protected,
                         )
-                        return
-                    staged_path, protected = self._staging_cache.stage_bytes(
-                        data_for_confirm,
-                        cache_key=url,
-                        filename=filename,
-                        allow_evict_protected=allow_evict_protected,
-                    )
-                    if protected:
-                        names = tuple(e.file_path.name for e in protected)
-                        self._emit_copy_event(
-                            gen,
-                            None,
-                            _PendingCopyConfirm(
-                                node=node,
-                                evict_names=names,
-                                note_prefix=note_prefix,
-                                staged_bytes=data_for_confirm,
-                            ),
+                        if protected:
+                            names = tuple(e.file_path.name for e in protected)
+                            self._emit_copy_event(
+                                gen,
+                                None,
+                                _PendingCopyConfirm(
+                                    node=nodes[0],
+                                    evict_names=names,
+                                    note_prefix=note_prefix,
+                                    staged_bytes=None,
+                                    nodes=tuple(nodes),
+                                    staged_bytes_map=tuple(collected_bytes.items()),
+                                ),
+                            )
+                            return
+                    else:
+                        if data_for_confirm is None:
+                            if self._client is None:
+                                self._emit_copy_event(gen, f"{note_prefix}No client available to fetch file.")
+                                return
+                            data_for_confirm = self._client.fetch_bytes(url, max_bytes=max_file_bytes)
+                            collected_bytes[url] = data_for_confirm
+                        if len(data_for_confirm) > self._staging_cache.max_bytes:
+                            self._emit_copy_event(
+                                gen,
+                                (
+                                    f"File exceeds {self._staging_cache.max_bytes // (1024 * 1024)} MB"
+                                    " clipboard cache limit; tune E3_COPY_CACHE_MB or press d."
+                                ),
+                            )
+                            return
+                        staged_path, protected = self._staging_cache.stage_bytes(
+                            data_for_confirm,
+                            cache_key=url,
+                            filename=filename,
+                            allow_evict_protected=allow_evict_protected,
                         )
-                        return
+                        if protected:
+                            names = tuple(e.file_path.name for e in protected)
+                            self._emit_copy_event(
+                                gen,
+                                None,
+                                _PendingCopyConfirm(
+                                    node=nodes[0],
+                                    evict_names=names,
+                                    note_prefix=note_prefix,
+                                    staged_bytes=data_for_confirm if len(nodes) == 1 else None,
+                                    nodes=tuple(nodes),
+                                    staged_bytes_map=tuple(collected_bytes.items()),
+                                ),
+                            )
+                            return
+                if staged_path is not None:
+                    staged_paths.append(staged_path)
         except E3Error as exc:
             if getattr(exc, "errorcode", None) == "toolarge":
                 self._emit_copy_event(
@@ -546,10 +561,36 @@ class _AsyncVfsLoader:
         with self._lock:
             if self._stopped or self._copy_gen != gen:
                 return
-        if staged_path is None:
+        if not staged_paths:
             return
-        clip_res = copy_files([staged_path])
+        clip_res = copy_files(staged_paths)
         self._emit_copy_event(gen, f"{note_prefix}{clip_res.message}")
+
+    def submit_files_copy(
+        self,
+        nodes: Sequence[VfsNode],
+        *,
+        max_file_bytes: int,
+        note_prefix: str = "",
+        allow_evict_protected: bool = False,
+        prefetched_map: Mapping[str, bytes] | None = None,
+    ) -> None:
+        if not nodes:
+            return
+        with self._copy_cond:
+            if self._stopped:
+                return
+            self._copy_gen += 1
+            self._desired_copy = (
+                tuple(nodes),
+                self._copy_gen,
+                max_file_bytes,
+                note_prefix,
+                allow_evict_protected,
+                dict(prefetched_map) if prefetched_map else {},
+            )
+            self._copy_cond.notify()
+            self._dirty.set()
 
     def submit_file_copy(
         self,
@@ -560,20 +601,18 @@ class _AsyncVfsLoader:
         allow_evict_protected: bool = False,
         prefetched_bytes: bytes | None = None,
     ) -> None:
-        with self._copy_cond:
-            if self._stopped:
-                return
-            self._copy_gen += 1
-            self._desired_copy = (
-                node,
-                self._copy_gen,
-                max_file_bytes,
-                note_prefix,
-                allow_evict_protected,
-                prefetched_bytes,
-            )
-            self._copy_cond.notify()
-            self._dirty.set()
+        prefetched_map: dict[str, bytes] = {}
+        if prefetched_bytes is not None:
+            remote = node.meta.get("remote_file")
+            if isinstance(remote, Mapping) and remote.get("url"):
+                prefetched_map[str(remote["url"])] = prefetched_bytes
+        self.submit_files_copy(
+            [node],
+            max_file_bytes=max_file_bytes,
+            note_prefix=note_prefix,
+            allow_evict_protected=allow_evict_protected,
+            prefetched_map=prefetched_map,
+        )
 
     def consume_copy_events(self) -> list[tuple[str | None, _PendingCopyConfirm | None]]:
         with self._lock:
@@ -1291,10 +1330,10 @@ def _help_text() -> str:
         "  c                 Clear all selections\n"
         "\n"
         "Actions\n"
-        "  y                 Copy item (default mode by file type / config)\n"
-        "  Y                 Copy item (reverse mode when supported)\n"
-        "  d                 Download highlighted item\n"
-        "  D                 Batch download selected items (or current folder)\n"
+        "  y                 Copy selected item(s) or highlighted (default mode)\n"
+        "  Y                 Copy selected item(s) or highlighted (reverse mode)\n"
+        "  d                 Download selected item(s) or highlighted\n"
+        "  D                 Download selected item(s) or current folder\n"
         "  r                 Refresh current folder\n"
         "  ?                 Toggle this help\n"
         "  q / Ctrl-C        Quit\n"
@@ -2205,6 +2244,244 @@ def _run_copy_text_action(
     state.status = res.message
 
 
+def _markdown_fence(text: str) -> str:
+    longest = 0
+    cur = 0
+    for ch in text:
+        if ch == "`":
+            cur += 1
+            if cur > longest:
+                longest = cur
+        else:
+            cur = 0
+    return "`" * max(3, longest + 1)
+
+
+def _load_node_content_for_copy(
+    state: BrowserState,
+    node: VfsNode,
+    *,
+    client: MoodleClient | None = None,
+) -> tuple[str | None, str | None]:
+    """Return ``(markdown_section, error)`` for one non-batch node in a multi-copy."""
+    remote = node.meta.get("remote_file")
+    if isinstance(remote, Mapping) and remote.get("url"):
+        url = str(remote["url"])
+        filename = str(remote.get("filename") or node.label)
+        text: str | None = None
+        if state.loader is not None and hasattr(state.loader, "get_preview_payload"):
+            status, _ = state.loader.get_preview_state(node)
+            if status == "ready":
+                payload = state.loader.get_preview_payload(node)
+                if payload is not None and payload.mode == "pdf":
+                    text = payload.pdf_text if payload.pdf_text.strip() else payload.text
+                elif payload is not None:
+                    text = payload.text
+        if text is None and state.loader is not None and hasattr(state.loader, "_temp_cache"):
+            cached = state.loader._temp_cache.get_existing(url)
+            if cached is not None:
+                try:
+                    text = cached.read_bytes().decode("utf-8", errors="replace")
+                except OSError:
+                    text = None
+        if text is None and client is not None:
+            try:
+                raw = client.fetch_bytes(url, max_bytes=state.copy_config.max_file_bytes)
+                text = raw.decode("utf-8", errors="replace")
+            except E3Error as exc:
+                return (None, f"Copy failed for {filename}: {exc}")
+        if text is None or not text.strip():
+            return (None, f"Content unavailable for {filename}; open it or press d to download.")
+        stripped = text.strip("\n").rstrip()
+        lower = filename.casefold()
+        if lower.endswith((".md", ".markdown")):
+            if stripped.lstrip().startswith("#"):
+                return (stripped, None)
+            return (f"# {filename}\n\n{stripped}", None)
+        lexer = detect_syntax_lexer(filename, kind=node.kind, code=stripped)
+        if lexer:
+            fence = _markdown_fence(stripped)
+            return (f"# {filename}\n\n{fence}{lexer}\n{stripped}\n{fence}", None)
+        return (f"# {filename}\n\n{stripped}", None)
+
+    chosen: str | None = None
+    if state.loader is not None:
+        status, preview = state.loader.get_preview_state(node)
+        if status == "ready" and preview:
+            chosen = preview
+    if chosen is None:
+        try:
+            chosen = node.load_preview()
+        except E3Error as exc:
+            return (None, f"Preview unavailable for {node.label}: {exc}")
+    stripped = chosen.strip("\n").rstrip()
+    if not stripped:
+        return ("", None)
+    if node.kind == "meta" or node.label.casefold().endswith(".json"):
+        fence = _markdown_fence(stripped)
+        return (f"# {node.label}\n\n{fence}json\n{stripped}\n{fence}", None)
+    return (stripped, None)
+
+
+def _format_multi_content_markdown(
+    state: BrowserState,
+    targets: Sequence[VfsNode],
+    *,
+    client: MoodleClient | None = None,
+) -> tuple[str | None, str | None]:
+    """Merge multiple selected content nodes into clean Markdown."""
+    sections: list[str] = []
+    batch_groups: dict[tuple[str, str], tuple[Mapping[str, Any], list[dict[str, Any]]]] = {}
+    ordered_slots: list[tuple[str, Any]] = []
+
+    for node in targets:
+        batch_meta = node.meta.get("batch_export")
+        if isinstance(batch_meta, Mapping):
+            key = (str(batch_meta["kind"]), str(batch_meta["group_id"]))
+            if key not in batch_groups:
+                batch_groups[key] = (batch_meta, [])
+                ordered_slots.append(("batch", key))
+            batch_groups[key][1].append(batch_meta["record"])
+        else:
+            ordered_slots.append(("node", node))
+
+    for kind, item in ordered_slots:
+        if kind == "batch":
+            meta, records = batch_groups[item]
+            to_md: Callable[[Sequence[dict[str, Any]]], str] = meta["to_md"]
+            rendered = to_md(records).rstrip()
+            if rendered:
+                sections.append(rendered)
+        else:
+            sec, err = _load_node_content_for_copy(state, item, client=client)
+            if err is not None:
+                return (None, err)
+            if sec:
+                sections.append(sec)
+
+    if not sections:
+        return (None, "Nothing to copy.")
+    return ("\n\n---\n\n".join(sections) + "\n", None)
+
+
+def _start_multi_file_copy(
+    state: BrowserState,
+    nodes: Sequence[VfsNode],
+    *,
+    note_prefix: str = "",
+    allow_evict_protected: bool = False,
+    prefetched_map: Mapping[str, bytes] | None = None,
+    client: MoodleClient | None = None,
+    staging_cache: ClipboardStagingCache | None = None,
+) -> None:
+    if not nodes:
+        state.status = f"{note_prefix}No remote file to copy."
+        return
+    if is_ssh_session():
+        state.status = (
+            f"{note_prefix}File copy to clipboard is not supported over SSH; press d to download."
+        )
+        return
+    max_file_bytes = state.copy_config.max_file_bytes
+    total_known_size = 0
+    for node in nodes:
+        remote = node.meta.get("remote_file")
+        if not isinstance(remote, Mapping) or not remote.get("url"):
+            state.status = f"{note_prefix}No remote file to copy for {node.label}."
+            return
+        size_raw = remote.get("size")
+        size = int(size_raw) if isinstance(size_raw, int) and size_raw > 0 else None
+        if size is not None:
+            if size > max_file_bytes:
+                state.status = (
+                    f"File too large (> {state.copy_config.max_file_mb} MB); press d to download."
+                )
+                return
+            total_known_size += size
+    if len(nodes) > 1 and total_known_size > state.copy_config.cache_bytes:
+        state.status = (
+            f"Selected files exceed {state.copy_config.cache_bytes // (1024 * 1024)} MB"
+            " clipboard cache limit; tune E3_COPY_CACHE_MB or press d."
+        )
+        return
+
+    label = (
+        str(nodes[0].meta["remote_file"].get("filename") or nodes[0].label)
+        if len(nodes) == 1
+        else f"{len(nodes)} files"
+    )
+    if state.loader is not None and hasattr(state.loader, "submit_files_copy"):
+        state.status = f"Copying {label}..."
+        state.loader.submit_files_copy(
+            nodes,
+            max_file_bytes=max_file_bytes,
+            note_prefix=note_prefix,
+            allow_evict_protected=allow_evict_protected,
+            prefetched_map=prefetched_map,
+        )
+        return
+
+    # Synchronous fallback when no async loader is attached.
+    cache = (
+        staging_cache
+        if staging_cache is not None
+        else ClipboardStagingCache(max_bytes=state.copy_config.cache_bytes)
+    )
+    collected_bytes: dict[str, bytes] = dict(prefetched_map) if prefetched_map else {}
+    staged_paths: list[Path] = []
+    for node in nodes:
+        remote = node.meta["remote_file"]
+        url = str(remote["url"])
+        filename = str(remote.get("filename") or node.label)
+        existing = cache.get_existing(url, filename)
+        staged_path = existing
+        data = collected_bytes.get(url)
+        if staged_path is None:
+            if data is None:
+                if client is None:
+                    state.status = f"{note_prefix}No client available to fetch file."
+                    return
+                try:
+                    data = client.fetch_bytes(url, max_bytes=max_file_bytes)
+                    collected_bytes[url] = data
+                except E3Error as exc:
+                    if getattr(exc, "errorcode", None) == "toolarge":
+                        state.status = (
+                            f"File too large (> {state.copy_config.max_file_mb} MB);"
+                            " press d to download."
+                        )
+                    else:
+                        state.status = f"{note_prefix}Copy failed: {exc}"
+                    return
+            if len(data) > cache.max_bytes:
+                state.status = (
+                    f"File exceeds {cache.max_bytes // (1024 * 1024)} MB clipboard cache limit;"
+                    " tune E3_COPY_CACHE_MB or press d."
+                )
+                return
+            staged_path, protected = cache.stage_bytes(
+                data,
+                cache_key=url,
+                filename=filename,
+                allow_evict_protected=allow_evict_protected,
+            )
+            if protected:
+                state.pending_copy_confirm = _PendingCopyConfirm(
+                    node=nodes[0],
+                    evict_names=tuple(e.file_path.name for e in protected),
+                    note_prefix=note_prefix,
+                    staged_bytes=data if len(nodes) == 1 else None,
+                    nodes=tuple(nodes),
+                    staged_bytes_map=tuple(collected_bytes.items()),
+                )
+                return
+        if staged_path is not None:
+            staged_paths.append(staged_path)
+    if staged_paths:
+        res = copy_files(staged_paths)
+        state.status = f"{note_prefix}{res.message}"
+
+
 def _start_file_copy(
     state: BrowserState,
     node: VfsNode,
@@ -2215,85 +2492,20 @@ def _start_file_copy(
     client: MoodleClient | None = None,
     staging_cache: ClipboardStagingCache | None = None,
 ) -> None:
-    remote = node.meta.get("remote_file")
-    if not isinstance(remote, Mapping) or not remote.get("url"):
-        state.status = f"{note_prefix}No remote file to copy."
-        return
-    if is_ssh_session():
-        state.status = (
-            f"{note_prefix}File copy to clipboard is not supported over SSH; press d to download."
-        )
-        return
-    size_raw = remote.get("size")
-    size = int(size_raw) if isinstance(size_raw, int) and size_raw > 0 else None
-    max_file_bytes = state.copy_config.max_file_bytes
-    if size is not None and size > max_file_bytes:
-        state.status = (
-            f"File too large (> {state.copy_config.max_file_mb} MB); press d to download."
-        )
-        return
-
-    filename = str(remote.get("filename") or node.label)
-    if state.loader is not None and hasattr(state.loader, "submit_file_copy"):
-        state.status = f"Copying {filename}..."
-        state.loader.submit_file_copy(
-            node,
-            max_file_bytes=max_file_bytes,
-            note_prefix=note_prefix,
-            allow_evict_protected=allow_evict_protected,
-            prefetched_bytes=prefetched_bytes,
-        )
-        return
-
-    # Synchronous fallback when no async loader is attached.
-    cache = (
-        staging_cache
-        if staging_cache is not None
-        else ClipboardStagingCache(max_bytes=state.copy_config.cache_bytes)
+    prefetched_map: dict[str, bytes] = {}
+    if prefetched_bytes is not None:
+        remote = node.meta.get("remote_file")
+        if isinstance(remote, Mapping) and remote.get("url"):
+            prefetched_map[str(remote["url"])] = prefetched_bytes
+    _start_multi_file_copy(
+        state,
+        [node],
+        note_prefix=note_prefix,
+        allow_evict_protected=allow_evict_protected,
+        prefetched_map=prefetched_map,
+        client=client,
+        staging_cache=staging_cache,
     )
-    url = str(remote["url"])
-    existing = cache.get_existing(url, filename)
-    staged_path = existing
-    data = prefetched_bytes
-    if staged_path is None:
-        if data is None:
-            if client is None:
-                state.status = f"{note_prefix}No client available to fetch file."
-                return
-            try:
-                data = client.fetch_bytes(url, max_bytes=max_file_bytes)
-            except E3Error as exc:
-                if getattr(exc, "errorcode", None) == "toolarge":
-                    state.status = (
-                        f"File too large (> {state.copy_config.max_file_mb} MB);"
-                        " press d to download."
-                    )
-                else:
-                    state.status = f"{note_prefix}Copy failed: {exc}"
-                return
-        if len(data) > cache.max_bytes:
-            state.status = (
-                f"File exceeds {cache.max_bytes // (1024 * 1024)} MB clipboard cache limit;"
-                " tune E3_COPY_CACHE_MB or press d."
-            )
-            return
-        staged_path, protected = cache.stage_bytes(
-            data,
-            cache_key=url,
-            filename=filename,
-            allow_evict_protected=allow_evict_protected,
-        )
-        if protected:
-            state.pending_copy_confirm = _PendingCopyConfirm(
-                node=node,
-                evict_names=tuple(e.file_path.name for e in protected),
-                note_prefix=note_prefix,
-                staged_bytes=data,
-            )
-            return
-    if staged_path is not None:
-        res = copy_files([staged_path])
-        state.status = f"{note_prefix}{res.message}"
 
 
 def _run_copy_action(
@@ -2304,7 +2516,35 @@ def _run_copy_action(
     client: MoodleClient | None = None,
     staging_cache: ClipboardStagingCache | None = None,
 ) -> None:
-    target = state.highlighted or state.current_node
+    targets = list(state.selected.values()) if state.selected else [state.highlighted or state.current_node]
+    if len(targets) > 1:
+        modes: list[tuple[str, str | None]] = []
+        for node in targets:
+            if node.is_dir:
+                state.status = "Cannot copy folders in selection; deselect folders or press d to download."
+                return
+            mode, err = decide_copy_mode(node, state.copy_config, reverse=reverse)
+            if mode == "error":
+                state.status = err or "Cannot copy selected items."
+                return
+            modes.append((mode, err))
+        distinct_modes = {m for m, _ in modes}
+        if len(distinct_modes) > 1:
+            state.status = "Cannot mix text and file items in one copy; select one type or press d to download."
+            return
+        chosen_mode = next(iter(distinct_modes))
+        if chosen_mode == "file":
+            _start_multi_file_copy(state, targets, client=client, staging_cache=staging_cache)
+            return
+        combined, err = _format_multi_content_markdown(state, targets, client=client)
+        if err is not None or combined is None:
+            state.status = err or "Nothing to copy."
+            return
+        res = copy_text(combined, write_tty=write_tty)
+        state.status = res.message
+        return
+
+    target = targets[0]
     mode, err = decide_copy_mode(target, state.copy_config, reverse=reverse)
     if mode == "error":
         state.status = err or "Cannot copy this item."
@@ -2377,9 +2617,13 @@ def _run_download_action(
     batch: bool,
     console: Console,
 ) -> None:
-    if batch:
-        targets = list(state.selected.values()) if state.selected else [state.current_node]
-        label = f"{len(targets)} selected item(s)" if state.selected else state.current_node.label
+    used_selection = bool(state.selected)
+    if used_selection:
+        targets = list(state.selected.values())
+        label = f"{len(targets)} selected item(s)"
+    elif batch:
+        targets = [state.current_node]
+        label = state.current_node.label
     else:
         target = state.highlighted or state.current_node
         targets = [target]
@@ -2451,7 +2695,7 @@ def _run_download_action(
     for msg in post_msgs:
         render_message(msg, level="note", file=sys.stdout)
     state.status = f"{summary} · {' · '.join(post_msgs)}" if post_msgs else summary
-    if batch and res.failed == 0 and state.selected:
+    if used_selection and res.failed == 0 and state.selected:
         state.selected.clear()
     try:
         input("\nPress Enter to return to browser...")
@@ -2472,15 +2716,30 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
             print(f"  ({state.status})")
             state.status = ""
         try:
-            cmd = input("cmd (# open, s# select, p# preview, y# copy, d# dl, D batch, b back, q quit): ").strip()
+            cmd = input("cmd (# open, s# sel, a all, c clear, p# preview, y/y# copy, d/d# dl, D batch, b back, q quit): ").strip()
         except (EOFError, KeyboardInterrupt):
             return 0
         if not cmd or cmd in ("q", "quit", "exit"):
             return 0
         if cmd in ("b", "back", ".."):
             state.back()
-        elif cmd == "D":
-            targets = list(state.selected.values()) if state.selected else [state.current_node]
+        elif cmd == "a":
+            state.select_all_toggle()
+        elif cmd == "c":
+            state.clear_selection()
+        elif cmd == "y":
+            if not state.selected:
+                print("Nothing selected; use y# to copy a single item.")
+                continue
+            _run_copy_action(state, reverse=False, client=client)
+            if state.status:
+                print(state.status)
+                state.status = ""
+        elif cmd == "d":
+            if not state.selected:
+                print("Nothing selected; use d# or D.")
+                continue
+            targets = list(state.selected.values())
             out_dir = _prompt_output_dir(state.output_dir)
             if out_dir is None:
                 continue
@@ -2489,6 +2748,21 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
             print(f"Done: {res.downloaded} downloaded, {res.written_files} written, {res.failed} failed")
             for msg in _post_download_actions(res, targets=targets, config=state.copy_config):
                 print(msg)
+            if res.failed == 0:
+                state.selected.clear()
+        elif cmd == "D":
+            used_selection = bool(state.selected)
+            targets = list(state.selected.values()) if used_selection else [state.current_node]
+            out_dir = _prompt_output_dir(state.output_dir)
+            if out_dir is None:
+                continue
+            plan = collect_export_plan(targets, out_dir)
+            res = execute_export_plan(client, plan, out_dir)
+            print(f"Done: {res.downloaded} downloaded, {res.written_files} written, {res.failed} failed")
+            for msg in _post_download_actions(res, targets=targets, config=state.copy_config):
+                print(msg)
+            if used_selection and res.failed == 0:
+                state.selected.clear()
         elif cmd.isdigit():
             idx = int(cmd) - 1
             if 0 <= idx < len(entries):
@@ -2682,12 +2956,18 @@ def run_browser(
                         confirm = state.pending_copy_confirm
                         state.pending_copy_confirm = None
                         if confirm is not None:
-                            _start_file_copy(
+                            confirm_nodes = confirm.nodes or (confirm.node,)
+                            prefetched_map = dict(confirm.staged_bytes_map)
+                            if not prefetched_map and confirm.staged_bytes is not None:
+                                remote = confirm.node.meta.get("remote_file")
+                                if isinstance(remote, Mapping) and remote.get("url"):
+                                    prefetched_map[str(remote["url"])] = confirm.staged_bytes
+                            _start_multi_file_copy(
                                 state,
-                                confirm.node,
+                                confirm_nodes,
                                 note_prefix=confirm.note_prefix,
                                 allow_evict_protected=True,
-                                prefetched_bytes=confirm.staged_bytes,
+                                prefetched_map=prefetched_map,
                                 client=client,
                             )
                         action = None

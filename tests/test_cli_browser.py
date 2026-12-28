@@ -14,11 +14,13 @@ from e3_sdk._cli_vfs import (
     VfsNode,
     build_announcements_root,
     build_assignments_root,
+    build_calendar_root,
     build_course_grades_root,
     build_grades_overview_root,
     build_mail_root,
     build_materials_root,
     build_quizzes_root,
+    build_roster_root,
     build_workspace_root,
     collect_export_plan,
     execute_export_plan,
@@ -249,10 +251,11 @@ def test_grades_announcements_assignments_quizzes_mail_roots(monkeypatch, tmp_pa
     )
     mail_root = build_mail_root(client)
     mails = mail_root.load_children()
-    assert mails[0].downloadable is False
+    assert mails[0].downloadable is True
     assert "preserve read state" in mails[0].load_preview()
     m_plan = collect_export_plan([mail_root], tmp_path / "m")
     assert any(g.dest_path.name == "inbox.json" for g in m_plan.generated)
+    assert any(g.dest_path.name == "inbox.md" for g in m_plan.generated)
 
 
 def test_browser_state_navigation_filter_and_selection():
@@ -2142,3 +2145,395 @@ def test_decide_copy_mode_confirm_and_post_download(
         )
         mock_copy.assert_called_once_with([out_dir])
         mock_open.assert_called_once_with(out_dir)
+
+
+def test_selective_structured_list_exports(monkeypatch, tmp_path: Path):
+    client = _FakeClient()
+
+    # Grades: selecting 2 of 4 exports only those 2 (including feedback)
+    grade_items_c1 = [
+        {"itemname": "HW1", "gradeformatted": "95", "rangeformatted": "0-100", "percentageformatted": "95%", "weightformatted": "20%", "gradeishidden": False, "feedback": "<p>Great job</p>"},
+        {"itemname": "HW2", "gradeformatted": "80", "rangeformatted": "0-100", "percentageformatted": "80%", "weightformatted": "20%", "gradeishidden": False},
+        {"itemname": "Midterm", "gradeformatted": "88", "rangeformatted": "0-100", "percentageformatted": "88%", "weightformatted": "30%", "gradeishidden": False},
+        {"itemname": "Final", "gradeformatted": "92", "rangeformatted": "0-100", "percentageformatted": "92%", "weightformatted": "30%", "gradeishidden": True},
+    ]
+    grade_items_c2 = [
+        {"itemname": "Lab1", "gradeformatted": "100", "rangeformatted": "0-100", "percentageformatted": "100%", "weightformatted": "50%", "gradeishidden": False},
+    ]
+    monkeypatch.setattr(
+        _cli_vfs,
+        "get_course_grade_items",
+        lambda c, cid, **kw: grade_items_c1 if cid == 101 else grade_items_c2,
+    )
+
+    g1_root = build_course_grades_root(client, 101, course_name="Algorithms")
+    g1_nodes = g1_root.load_children()
+    g2_root = build_course_grades_root(client, 202, course_name="OS")
+    g2_nodes = g2_root.load_children()
+
+    plan_same = collect_export_plan([g1_nodes[0], g1_nodes[2]], tmp_path / "g_same")
+    by_name = {g.dest_path.name: g.content for g in plan_same.generated}
+    assert set(by_name) == {"grades.json", "grades.md"}
+    exported_json = json.loads(by_name["grades.json"])
+    assert [it["itemname"] for it in exported_json] == ["HW1", "Midterm"]
+    assert "| HW1 |" in by_name["grades.md"]
+    assert "| Midterm |" in by_name["grades.md"]
+    assert "HW2" not in by_name["grades.md"]
+    assert "Final" not in by_name["grades.md"]
+    assert "## Feedback" in by_name["grades.md"]
+    assert "Great job" in by_name["grades.md"]
+
+    # Grades across 2 courses write into separate collision-safe subfolders
+    plan_multi = collect_export_plan([g1_nodes[0], g2_nodes[0]], tmp_path / "g_multi")
+    rel_paths = sorted(str(g.dest_path.relative_to(tmp_path / "g_multi")) for g in plan_multi.generated)
+    assert rel_paths == [
+        "Algorithms/grades.json",
+        "Algorithms/grades.md",
+        "OS/grades.json",
+        "OS/grades.md",
+    ]
+
+    # Mail: selecting 1 of 2 exports only that 1 with read-state note
+    monkeypatch.setattr(
+        _cli_vfs,
+        "list_mail",
+        lambda c, **kw: {
+            "folder": "inbox",
+            "messages": [
+                {"subject": "First", "sender": {"fullname": "Alice"}, "course": {"shortname": "CS101"}, "unread": True, "time": 1700000000, "attachments": 1},
+                {"subject": "Second", "sender": {"fullname": "Bob"}, "course": {"shortname": "CS102"}, "unread": False, "time": 1700000100, "attachments": 0},
+            ],
+        },
+    )
+    mail_root = build_mail_root(client)
+    mails = mail_root.load_children()
+    mail_plan = collect_export_plan([mails[0]], tmp_path / "mail")
+    mail_files = {g.dest_path.name: g.content for g in mail_plan.generated}
+    assert set(mail_files) == {"inbox.json", "inbox.md"}
+    assert [m["subject"] for m in json.loads(mail_files["inbox.json"])] == ["First"]
+    assert "| First |" in mail_files["inbox.md"]
+    assert "Second" not in mail_files["inbox.md"]
+    assert "preserve read state" in mail_files["inbox.md"]
+
+    # Calendar: selecting 1 of 2 exports only that 1 with details
+    monkeypatch.setattr(
+        _cli_vfs,
+        "get_action_events",
+        lambda c, **kw: [
+            {"name": "Due A", "course": {"shortname": "CS101"}, "timesort": 1700000000, "eventtype": "due", "url": "https://e3.example/a", "description": "<p>Desc A</p>"},
+            {"name": "Due B", "course": {"shortname": "CS102"}, "timesort": 1700000100, "eventtype": "due"},
+        ],
+    )
+    cal_root = build_calendar_root(client)
+    events = cal_root.load_children()
+    assert all(ev.downloadable for ev in events)
+    cal_plan = collect_export_plan([events[0]], tmp_path / "cal")
+    cal_files = {g.dest_path.name: g.content for g in cal_plan.generated}
+    assert set(cal_files) == {"calendar.json", "calendar.md"}
+    assert [ev["name"] for ev in json.loads(cal_files["calendar.json"])] == ["Due A"]
+    assert "| CS101 | Due A |" in cal_files["calendar.md"]
+    assert "Due B" not in cal_files["calendar.md"]
+    assert "Desc A" in cal_files["calendar.md"]
+
+    # Roster: selecting 1 of 2 exports only that 1
+    monkeypatch.setattr(
+        _cli_vfs,
+        "get_enrolled_roster",
+        lambda c, cid: [
+            {"student_id": "111001", "display_name": "Carol", "roles": ["student"], "email": "carol@example.edu"},
+            {"student_id": "111002", "display_name": "Dave", "roles": ["teacher"], "email": "dave@example.edu"},
+        ],
+    )
+    roster_root = build_roster_root(client, 101)
+    roster = roster_root.load_children()
+    assert all(r.downloadable for r in roster)
+    r_plan = collect_export_plan([roster[1]], tmp_path / "roster")
+    r_files = {g.dest_path.name: g.content for g in r_plan.generated}
+    assert set(r_files) == {"roster.json", "roster.md"}
+    assert [p["display_name"] for p in json.loads(r_files["roster.json"])] == ["Dave"]
+    assert "Carol" not in r_files["roster.md"]
+    assert "Dave" in r_files["roster.md"]
+
+
+def test_collect_export_plan_deduplicates_ancestors_and_paths(tmp_path: Path):
+    from e3_sdk._cli_vfs import ExportPlan, GeneratedFile
+    from e3_sdk.archive.downloader import DownloadTask
+
+    def _file_export(name: str, url: str):
+        return lambda dest_root: ExportPlan(
+            downloads=[DownloadTask(url=url, dest_path=dest_root / name)]
+        )
+
+    child = VfsNode(
+        id="dir:child",
+        label="slide.pdf",
+        kind="file",
+        export_collector=_file_export("slide.pdf", "https://e3.example/slide.pdf"),
+    )
+    parent = VfsNode(
+        id="dir",
+        label="Week 1",
+        kind="section",
+        is_dir=True,
+        rel_path="Week 1",
+        children_loader=lambda: [child],
+    )
+
+    out_dir = tmp_path / "out"
+    plan = collect_export_plan([parent, child, child], out_dir)
+    assert [d.dest_path for d in plan.downloads] == [out_dir / "Week 1" / "slide.pdf"]
+
+    # Duplicate dest_path across distinct nodes is also deduplicated
+    dup_a = VfsNode(
+        id="gen:a",
+        label="note.md",
+        kind="page",
+        export_collector=lambda d: ExportPlan(generated=[GeneratedFile(d / "note.md", "first")]),
+    )
+    dup_b = VfsNode(
+        id="gen:b",
+        label="note.md",
+        kind="page",
+        export_collector=lambda d: ExportPlan(generated=[GeneratedFile(d / "note.md", "second")]),
+    )
+    dup_plan = collect_export_plan([dup_a, dup_b], out_dir)
+    assert len(dup_plan.generated) == 1
+    assert dup_plan.generated[0].content == "first"
+
+
+def test_download_action_selection_first_and_clear_policy(monkeypatch, tmp_path: Path):
+    from unittest.mock import patch
+
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_vfs import ExportPlan, GeneratedFile
+
+    client = _FakeClient()
+    node_a = VfsNode(
+        id="a",
+        label="a.md",
+        kind="page",
+        export_collector=lambda d: ExportPlan(generated=[GeneratedFile(d / "a.md", "A")]),
+    )
+    node_b = VfsNode(
+        id="b",
+        label="b.md",
+        kind="page",
+        export_collector=lambda d: ExportPlan(generated=[GeneratedFile(d / "b.md", "B")]),
+    )
+    node_c = VfsNode(
+        id="c",
+        label="c.md",
+        kind="page",
+        export_collector=lambda d: ExportPlan(generated=[GeneratedFile(d / "c.md", "C")]),
+    )
+    root = VfsNode(id="root", label="Root", kind="dir", is_dir=True, children_loader=lambda: [node_a, node_b, node_c])
+    console = Console(force_terminal=False, width=80)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "")
+    monkeypatch.setattr(_cli_browser, "_prompt_output_dir", lambda default_dir: default_dir)
+
+    # 1. batch=False with empty selection downloads only highlighted
+    state = BrowserState(root=root, output_dir=tmp_path / "dl1")
+    with patch.object(_cli_browser, "_post_download_actions", return_value=[]):
+        _cli_browser._run_download_action(client, state, batch=False, console=console)  # type: ignore[arg-type]
+    assert (tmp_path / "dl1" / "a.md").exists()
+    assert not (tmp_path / "dl1" / "b.md").exists()
+
+    # 2. batch=False with selection downloads selected and clears on success
+    state2 = BrowserState(root=root, output_dir=tmp_path / "dl2")
+    state2.selected = {"a": node_a, "b": node_b}
+    with patch.object(_cli_browser, "_post_download_actions", return_value=[]):
+        _cli_browser._run_download_action(client, state2, batch=False, console=console)  # type: ignore[arg-type]
+    assert (tmp_path / "dl2" / "a.md").exists()
+    assert (tmp_path / "dl2" / "b.md").exists()
+    assert not (tmp_path / "dl2" / "c.md").exists()
+    assert state2.selected == {}
+
+    # 3. Cancelled download preserves selection
+    state3 = BrowserState(root=root, output_dir=tmp_path / "dl3")
+    state3.selected = {"a": node_a, "b": node_b}
+    with patch.object(_cli_browser, "_prompt_output_dir", return_value=None):
+        _cli_browser._run_download_action(client, state3, batch=False, console=console)  # type: ignore[arg-type]
+    assert state3.status == "Download cancelled."
+    assert set(state3.selected) == {"a", "b"}
+
+    # 4. Failed download preserves selection
+    state4 = BrowserState(root=root, output_dir=tmp_path / "dl4")
+    state4.selected = {"a": node_a, "b": node_b}
+    with (
+        patch.object(_cli_browser, "execute_export_plan", return_value=_cli_browser.ExportResult(output_dir=tmp_path / "dl4", failed=1, errors=["boom"])),
+        patch.object(_cli_browser, "_post_download_actions", return_value=[]),
+    ):
+        _cli_browser._run_download_action(client, state4, batch=False, console=console)  # type: ignore[arg-type]
+    assert set(state4.selected) == {"a", "b"}
+
+
+def test_multi_select_copy_markdown_files_and_rejections(monkeypatch, tmp_path: Path):
+    from unittest.mock import patch
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_clipboard import BrowseCopyConfig, ClipboardResult, ClipboardStagingCache
+
+    monkeypatch.delenv("SSH_TTY", raising=False)
+    monkeypatch.delenv("SSH_CLIENT", raising=False)
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+
+    client = _FakeClient()
+
+    # 1. Multi-select grades -> ONE clean Markdown table, selection preserved
+    monkeypatch.setattr(
+        _cli_vfs,
+        "get_course_grade_items",
+        lambda c, cid, **kw: [
+            {"itemname": "HW1", "gradeformatted": "95", "rangeformatted": "0-100", "percentageformatted": "95%", "weightformatted": "20%", "gradeishidden": False},
+            {"itemname": "HW2", "gradeformatted": "80", "rangeformatted": "0-100", "percentageformatted": "80%", "weightformatted": "20%", "gradeishidden": False},
+            {"itemname": "Midterm", "gradeformatted": "88", "rangeformatted": "0-100", "percentageformatted": "88%", "weightformatted": "30%", "gradeishidden": False},
+        ],
+    )
+    g_root = build_course_grades_root(client, 101, course_name="Algorithms")
+    g_nodes = g_root.load_children()
+    g_state = BrowserState(root=g_root)
+    g_state.selected = {g_nodes[0].id: g_nodes[0], g_nodes[2].id: g_nodes[2]}
+
+    with patch.object(
+        _cli_browser,
+        "copy_text",
+        return_value=ClipboardResult(True, "wl-copy", "Copied.", 10),
+    ) as mock_copy_text:
+        _cli_browser._run_copy_action(g_state, client=client)  # type: ignore[arg-type]
+    mock_copy_text.assert_called_once()
+    copied_md = mock_copy_text.call_args[0][0]
+    assert copied_md.count("# Grades — Algorithms") == 1
+    assert "| HW1 |" in copied_md
+    assert "| Midterm |" in copied_md
+    assert "HW2" not in copied_md
+    assert set(g_state.selected) == {g_nodes[0].id, g_nodes[2].id}
+
+    # 2. Multi-select discussion + code file -> Markdown separated by --- with fenced code
+    disc = VfsNode(id="d1", label="Announcement 1", kind="discussion", preview_loader=lambda: "# Announcement 1\n\nHello")
+    code = VfsNode(
+        id="f1",
+        label="sol.py",
+        kind="file",
+        meta={"remote_file": {"url": "https://e3.example/sol.py", "filename": "sol.py", "size": 12, "mimetype": "text/x-python"}},
+    )
+
+    class _BytesClient(_FakeClient):
+        def fetch_bytes(self, url: str, *, max_bytes: int | None = None) -> bytes:
+            if url.endswith(".py"):
+                return b"print('hi')\n"
+            return f"bin:{url}".encode("utf-8")
+
+    bclient = _BytesClient()
+    root_text = VfsNode(id="rt", label="Root", kind="dir", is_dir=True, children_loader=lambda: [disc, code])
+    t_state = BrowserState(root=root_text, copy_config=BrowseCopyConfig())
+    t_state.selected = {"d1": disc, "f1": code}
+    with patch.object(
+        _cli_browser,
+        "copy_text",
+        return_value=ClipboardResult(True, "wl-copy", "Copied.", 20),
+    ) as mock_copy_text:
+        _cli_browser._run_copy_action(t_state, client=bclient)  # type: ignore[arg-type]
+    mock_copy_text.assert_called_once()
+    merged = mock_copy_text.call_args[0][0]
+    assert "# Announcement 1\n\nHello" in merged
+    assert "\n\n---\n\n" in merged
+    assert "```python\nprint('hi')\n```" in merged
+    assert set(t_state.selected) == {"d1", "f1"}
+
+    # 3. Multi-select binary/PDF files -> stages all and calls copy_files once
+    pdf1 = VfsNode(
+        id="p1",
+        label="one.pdf",
+        kind="file",
+        meta={"remote_file": {"url": "https://e3.example/one.pdf", "filename": "one.pdf", "size": 10, "mimetype": "application/pdf"}},
+    )
+    pdf2 = VfsNode(
+        id="p2",
+        label="two.pdf",
+        kind="file",
+        meta={"remote_file": {"url": "https://e3.example/two.pdf", "filename": "two.pdf", "size": 10, "mimetype": "application/pdf"}},
+    )
+    root_pdf = VfsNode(id="rp", label="Root", kind="dir", is_dir=True, children_loader=lambda: [pdf1, pdf2])
+    p_state = BrowserState(root=root_pdf)
+    p_state.selected = {"p1": pdf1, "p2": pdf2}
+    cache = ClipboardStagingCache(cache_dir=tmp_path / "clip-cache")
+    with patch.object(
+        _cli_browser,
+        "copy_files",
+        return_value=ClipboardResult(True, "wl-copy", "Copied 2 files.", 2),
+    ) as mock_copy_files:
+        _cli_browser._run_copy_action(p_state, client=bclient, staging_cache=cache)  # type: ignore[arg-type]
+    mock_copy_files.assert_called_once()
+    staged_arg = mock_copy_files.call_args[0][0]
+    assert [p.name for p in staged_arg] == ["one.pdf", "two.pdf"]
+    assert set(p_state.selected) == {"p1", "p2"}
+
+    # 4. Mixed text + binary selection is rejected
+    mixed_state = BrowserState(root=root_pdf)
+    mixed_state.selected = {"d1": disc, "p1": pdf1}
+    with (
+        patch.object(_cli_browser, "copy_text") as mock_ct,
+        patch.object(_cli_browser, "copy_files") as mock_cf,
+    ):
+        _cli_browser._run_copy_action(mixed_state, client=bclient, staging_cache=cache)  # type: ignore[arg-type]
+    assert "Cannot mix" in mixed_state.status
+    mock_ct.assert_not_called()
+    mock_cf.assert_not_called()
+
+    # 5. Folder inside selection is rejected
+    dir_state = BrowserState(root=root_pdf)
+    dir_state.selected = {"rp": root_pdf, "p1": pdf1}
+    with (
+        patch.object(_cli_browser, "copy_text") as mock_ct,
+        patch.object(_cli_browser, "copy_files") as mock_cf,
+    ):
+        _cli_browser._run_copy_action(dir_state, client=bclient, staging_cache=cache)  # type: ignore[arg-type]
+    assert "Cannot copy folders" in dir_state.status
+    mock_ct.assert_not_called()
+    mock_cf.assert_not_called()
+
+
+def test_plain_browser_selection_parity(monkeypatch, tmp_path: Path):
+    from unittest.mock import patch
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_vfs import ExportPlan, GeneratedFile
+
+    client = _FakeClient()
+    n1 = VfsNode(
+        id="n1",
+        label="n1.md",
+        kind="page",
+        export_collector=lambda d: ExportPlan(generated=[GeneratedFile(d / "n1.md", "1")]),
+    )
+    n2 = VfsNode(
+        id="n2",
+        label="n2.md",
+        kind="page",
+        export_collector=lambda d: ExportPlan(generated=[GeneratedFile(d / "n2.md", "2")]),
+    )
+    root = VfsNode(id="root", label="Root", kind="dir", is_dir=True, children_loader=lambda: [n1, n2])
+    state = BrowserState(root=root, output_dir=tmp_path / "plain")
+
+    cmds = iter(["a", "c", "a", "d", "q"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(cmds))
+    monkeypatch.setattr(_cli_browser, "_prompt_output_dir", lambda default_dir: default_dir)
+    with patch.object(_cli_browser, "_post_download_actions", return_value=[]):
+        rc = _cli_browser._run_plain_browser(client, state)  # type: ignore[arg-type]
+    assert rc == 0
+    assert (tmp_path / "plain" / "n1.md").exists()
+    assert (tmp_path / "plain" / "n2.md").exists()
+    assert state.selected == {}
+
+    # D clears selection on success
+    state2 = BrowserState(root=root, output_dir=tmp_path / "plain2")
+    cmds2 = iter(["s1", "D", "q"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(cmds2))
+    with patch.object(_cli_browser, "_post_download_actions", return_value=[]):
+        rc2 = _cli_browser._run_plain_browser(client, state2)  # type: ignore[arg-type]
+    assert rc2 == 0
+    assert (tmp_path / "plain2" / "n1.md").exists()
+    assert not (tmp_path / "plain2" / "n2.md").exists()
+    assert state2.selected == {}

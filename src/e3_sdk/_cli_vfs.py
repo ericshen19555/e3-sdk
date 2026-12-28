@@ -273,15 +273,128 @@ def _node_export_dir(node: VfsNode, parent_dir: Path) -> Path:
     return parent_dir.joinpath(*parts) if parts else parent_dir
 
 
+def _make_batch_export_meta(
+    *,
+    kind: str,
+    group_id: str,
+    title: str,
+    stem: str,
+    record: dict[str, Any],
+    to_md: Callable[[Sequence[dict[str, Any]]], str],
+    to_json: Callable[[Sequence[dict[str, Any]]], Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "kind": kind,
+        "group_id": group_id,
+        "title": title,
+        "stem": stem,
+        "record": record,
+        "to_md": to_md,
+        "to_json": to_json if to_json is not None else (lambda recs: list(recs)),
+    }
+
+
+def _collect_descendant_ids(
+    dir_node: VfsNode,
+    covered_ids: set[str],
+    visited_dirs: set[str],
+) -> None:
+    if dir_node.id in visited_dirs:
+        return
+    visited_dirs.add(dir_node.id)
+    try:
+        children = dir_node.load_children()
+    except E3Error:
+        return
+    for child in children:
+        covered_ids.add(child.id)
+        if child.is_dir and child.children_loader is not None:
+            _collect_descendant_ids(child, covered_ids, visited_dirs)
+
+
+def _prune_overlapping_nodes(nodes: Sequence[VfsNode]) -> list[VfsNode]:
+    unique: list[VfsNode] = []
+    seen_ids: set[str] = set()
+    for node in nodes:
+        if node.id in seen_ids:
+            continue
+        seen_ids.add(node.id)
+        unique.append(node)
+    if len(unique) <= 1:
+        return unique
+    covered_ids: set[str] = set()
+    visited_dirs: set[str] = set()
+    for node in unique:
+        if node.is_dir and node.downloadable and node.children_loader is not None:
+            _collect_descendant_ids(node, covered_ids, visited_dirs)
+    return [n for n in unique if n.id not in covered_ids]
+
+
+def _deduplicate_plan(plan: ExportPlan) -> ExportPlan:
+    seen_gen: set[Path] = set()
+    generated: list[GeneratedFile] = []
+    for gen in plan.generated:
+        if gen.dest_path in seen_gen:
+            continue
+        seen_gen.add(gen.dest_path)
+        generated.append(gen)
+    seen_dl: set[Path] = set()
+    downloads: list[DownloadTask] = []
+    for dl in plan.downloads:
+        if dl.dest_path in seen_dl:
+            continue
+        seen_dl.add(dl.dest_path)
+        downloads.append(dl)
+    return ExportPlan(downloads=downloads, generated=generated, skipped=list(plan.skipped))
+
+
 def collect_export_plan(nodes: Sequence[VfsNode], output_dir: Path) -> ExportPlan:
     """Recursively collect download tasks and generated files for *nodes*."""
     plan = ExportPlan()
     root = Path(output_dir)
-    for node in nodes:
+    pruned = _prune_overlapping_nodes(nodes)
+
+    grouped_batches: dict[tuple[str, str], tuple[Mapping[str, Any], list[dict[str, Any]]]] = {}
+    regular_nodes: list[VfsNode] = []
+    for node in pruned:
         if not node.downloadable:
             reason = node.meta.get("skipped_reason") or "not downloadable"
             plan.skipped.append(f"{node.label} ({reason})")
             continue
+        batch_meta = node.meta.get("batch_export")
+        if not node.is_dir and isinstance(batch_meta, Mapping):
+            key = (str(batch_meta["kind"]), str(batch_meta["group_id"]))
+            if key not in grouped_batches:
+                grouped_batches[key] = (batch_meta, [])
+            grouped_batches[key][1].append(batch_meta["record"])
+            continue
+        regular_nodes.append(node)
+
+    if grouped_batches:
+        stem_counts: dict[str, int] = {}
+        for meta, _records in grouped_batches.values():
+            stem = str(meta["stem"])
+            stem_counts[stem] = stem_counts.get(stem, 0) + 1
+        for (_kind, group_id), (meta, records) in grouped_batches.items():
+            stem = str(meta["stem"])
+            title = str(meta["title"])
+            dest_dir = root / _safe_segment(title, group_id) if stem_counts[stem] > 1 else root
+            to_json: Callable[[Sequence[dict[str, Any]]], Any] = meta["to_json"]
+            to_md: Callable[[Sequence[dict[str, Any]]], str] = meta["to_md"]
+            plan.generated.append(
+                GeneratedFile(
+                    dest_dir / f"{stem}.json",
+                    json.dumps(to_json(records), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                )
+            )
+            plan.generated.append(
+                GeneratedFile(
+                    dest_dir / f"{stem}.md",
+                    to_md(records),
+                )
+            )
+
+    for node in regular_nodes:
         if node.export_collector is not None:
             plan.merge(node.export_collector(root))
             continue
@@ -293,7 +406,7 @@ def collect_export_plan(nodes: Sequence[VfsNode], output_dir: Path) -> ExportPla
                 plan.skipped.append(f"{node.label} ({exc})")
                 continue
             plan.merge(collect_export_plan(children, child_root))
-    return plan
+    return _deduplicate_plan(plan)
 
 
 def execute_export_plan(
@@ -1230,21 +1343,106 @@ def build_quizzes_root(client: MoodleClient, course_id: int, *, label: str = "qu
     )
 
 
-def _grades_to_md(title: str, items: Sequence[dict[str, Any]]) -> str:
+def _md_cell(value: Any) -> str:
+    return str(value if value is not None and value != "" else "-").replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def _grades_to_md(title: str, items: Sequence[dict[str, Any]], *, base_url: str = "") -> str:
     lines = [
         f"# Grades — {title}",
         "",
         "| Item | Grade | Range | Percentage | Weight | Hidden |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
+    feedback_sections: list[str] = []
     for item in items:
-        name = str(item.get("itemname") or item.get("itemtype") or "-").replace("|", "\\|")
-        grade = str(item.get("gradeformatted") or "-").replace("|", "\\|")
-        rng = str(item.get("rangeformatted") or "-").replace("|", "\\|")
-        pct = str(item.get("percentageformatted") or "-").replace("|", "\\|")
-        wt = str(item.get("weightformatted") or "-").replace("|", "\\|")
+        raw_name = str(item.get("itemname") or item.get("itemtype") or "-")
+        name = _md_cell(raw_name)
+        grade = _md_cell(item.get("gradeformatted"))
+        rng = _md_cell(item.get("rangeformatted"))
+        pct = _md_cell(item.get("percentageformatted"))
+        wt = _md_cell(item.get("weightformatted"))
         hidden = "yes" if item.get("gradeishidden") else "no"
         lines.append(f"| {name} | {grade} | {rng} | {pct} | {wt} | {hidden} |")
+        if item.get("feedback"):
+            fb_md = html_to_markdown(str(item["feedback"]), base_url=base_url)
+            if fb_md:
+                feedback_sections.extend([f"### {raw_name}", "", fb_md, ""])
+    if feedback_sections:
+        lines.extend(["", "## Feedback", "", *feedback_sections])
+        return "\n".join(lines).rstrip() + "\n"
+    return "\n".join(lines) + "\n"
+
+
+def _mail_to_md(title: str, messages: Sequence[Mapping[str, Any]]) -> str:
+    lines = [
+        f"# Mail — {title}",
+        "",
+        "| Subject | From | Course | Time | Status | Attachments |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for m in messages:
+        subject = _md_cell(m.get("subject"))
+        sender_obj = m.get("sender")
+        sender = _md_cell(sender_obj.get("fullname") if isinstance(sender_obj, Mapping) else sender_obj)
+        course_obj = m.get("course")
+        course_name = _md_cell(course_obj.get("shortname") if isinstance(course_obj, Mapping) else course_obj)
+        ts = int(m.get("time") or 0) or None
+        status = "unread" if m.get("unread") else "read"
+        att_count = _md_cell(m.get("attachments") if m.get("attachments") is not None else 0)
+        lines.append(f"| {subject} | {sender} | {course_name} | {_md_cell(_fmt_ts(ts))} | {status} | {att_count} |")
+    lines.extend(["", "_Note: Message bodies are not opened to preserve read state._"])
+    return "\n".join(lines) + "\n"
+
+
+def _calendar_to_md(title: str, events: Sequence[dict[str, Any]], *, base_url: str = "") -> str:
+    lines = [
+        f"# Calendar — {title}",
+        "",
+        "| Course | Event | Kind | Due / Start |",
+        "| --- | --- | --- | --- |",
+    ]
+    details: list[str] = []
+    for ev in events:
+        ev_title = str(ev.get("normalized_name") or ev.get("name") or "-")
+        course = ev.get("course") or {}
+        cname = str(course.get("shortname") or course.get("fullname") or "-") if isinstance(course, Mapping) else "-"
+        ts = int(ev.get("timesort") or ev.get("timestart") or 0) or None
+        kind = str(ev.get("reminder_kind") or ev.get("eventtype") or "-")
+        lines.append(f"| {_md_cell(cname)} | {_md_cell(ev_title)} | {_md_cell(kind)} | {_md_cell(_fmt_ts(ts))} |")
+        url = ev.get("url")
+        desc = ev.get("description")
+        if url or desc:
+            heading = f"[{cname}] {ev_title}" if cname != "-" else ev_title
+            details.extend([f"### {heading}", ""])
+            if url:
+                details.append(f"- URL: {url}")
+            if desc:
+                desc_md = html_to_markdown(str(desc), base_url=base_url)
+                if desc_md:
+                    if url:
+                        details.append("")
+                    details.append(desc_md)
+            details.append("")
+    if details:
+        lines.extend(["", "## Details", "", *details])
+        return "\n".join(lines).rstrip() + "\n"
+    return "\n".join(lines) + "\n"
+
+
+def _roster_to_md(title: str, people: Sequence[dict[str, Any]]) -> str:
+    lines = [
+        f"# Roster — {title}",
+        "",
+        "| Student ID | Name | Roles | Email |",
+        "| --- | --- | --- | --- |",
+    ]
+    for p in people:
+        sid = _md_cell(p.get("student_id"))
+        name = _md_cell(p.get("display_name") or p.get("fullname"))
+        roles = _md_cell(", ".join(str(r) for r in (p.get("roles") or [])))
+        email = _md_cell(p.get("email"))
+        lines.append(f"| {sid} | {name} | {roles} | {email} |")
     return "\n".join(lines) + "\n"
 
 
@@ -1294,11 +1492,12 @@ def build_course_grades_root(
                     lines.extend(["", "## Feedback", "", html_to_markdown(str(it["feedback"]), base_url=client.base_url)])
                 return "\n".join(lines)
 
-            def _grade_export(dest_root: Path, _items: list[dict[str, Any]] = items) -> ExportPlan:
+            def _grade_export(dest_root: Path, _item: dict[str, Any] = item) -> ExportPlan:
+                single = [_item]
                 return ExportPlan(
                     generated=[
-                        GeneratedFile(dest_root / "grades.json", json.dumps(_items, ensure_ascii=False, indent=2, sort_keys=True) + "\n"),
-                        GeneratedFile(dest_root / "grades.md", _grades_to_md(title, _items)),
+                        GeneratedFile(dest_root / "grades.json", json.dumps(single, ensure_ascii=False, indent=2, sort_keys=True) + "\n"),
+                        GeneratedFile(dest_root / "grades.md", _grades_to_md(title, single, base_url=client.base_url)),
                     ]
                 )
 
@@ -1311,6 +1510,16 @@ def build_course_grades_root(
                     badge=f"{grade}{hidden}",
                     preview_loader=_preview,
                     export_collector=_grade_export,
+                    meta={
+                        "batch_export": _make_batch_export_meta(
+                            kind="grades",
+                            group_id=f"c:{course_id}:grades",
+                            title=title,
+                            stem="grades",
+                            record=item,
+                            to_md=lambda recs: _grades_to_md(title, recs, base_url=client.base_url),
+                        )
+                    },
                 )
             )
         return nodes
@@ -1321,7 +1530,7 @@ def build_course_grades_root(
         return ExportPlan(
             generated=[
                 GeneratedFile(g_dir / "grades.json", json.dumps(items, ensure_ascii=False, indent=2, sort_keys=True) + "\n"),
-                GeneratedFile(g_dir / "grades.md", _grades_to_md(title, items)),
+                GeneratedFile(g_dir / "grades.md", _grades_to_md(title, items, base_url=client.base_url)),
             ]
         )
 
@@ -1409,16 +1618,20 @@ def build_mail_root(
     def _load() -> list[VfsNode]:
         data = _fetch()
         messages = data.get("messages") or []
+        stem = _safe_segment(folder, "inbox")
         nodes: list[VfsNode] = []
         for idx, m in enumerate(messages):
-            subject = getattr(m, "subject", None) or (m.get("subject") if isinstance(m, dict) else "-")
-            sender = getattr(getattr(m, "sender", None), "fullname", "-") if not isinstance(m, dict) else str((m.get("sender") or {}).get("fullname") or "-")
-            course_name = getattr(getattr(m, "course", None), "shortname", "-") if not isinstance(m, dict) else str((m.get("course") or {}).get("shortname") or "-")
-            unread = bool(getattr(m, "unread", False) if not isinstance(m, dict) else m.get("unread"))
-            ts = int(getattr(m, "time", 0) if not isinstance(m, dict) else (m.get("time") or 0)) or None
-            att_count = int(getattr(m, "attachments", 0) if not isinstance(m, dict) else (m.get("attachments") or 0))
+            msg_dict: dict[str, Any] = m.to_dict() if hasattr(m, "to_dict") else dict(m)
+            subject = str(msg_dict.get("subject") or "-")
+            sender_obj = msg_dict.get("sender")
+            sender = str(sender_obj.get("fullname") if isinstance(sender_obj, Mapping) else (sender_obj or "-")) or "-"
+            course_obj = msg_dict.get("course")
+            course_name = str(course_obj.get("shortname") if isinstance(course_obj, Mapping) else (course_obj or "-")) or "-"
+            unread = bool(msg_dict.get("unread"))
+            ts = int(msg_dict.get("time") or 0) or None
+            att_count = int(msg_dict.get("attachments") or 0)
 
-            def _preview(_sub: str = str(subject), _snd: str = str(sender), _cn: str = str(course_name), _u: bool = unread, _t: int | None = ts, _a: int = att_count) -> str:
+            def _preview(_sub: str = subject, _snd: str = sender, _cn: str = course_name, _u: bool = unread, _t: int | None = ts, _a: int = att_count) -> str:
                 lines = [
                     f"# {_sub}",
                     "",
@@ -1432,29 +1645,54 @@ def build_mail_root(
                 ]
                 return "\n".join(lines)
 
+            def _mail_export(dest_root: Path, _rec: dict[str, Any] = msg_dict, _stem: str = stem) -> ExportPlan:
+                single = [_rec]
+                return ExportPlan(
+                    generated=[
+                        GeneratedFile(dest_root / f"{_stem}.json", json.dumps(single, ensure_ascii=False, indent=2, sort_keys=True) + "\n"),
+                        GeneratedFile(dest_root / f"{_stem}.md", _mail_to_md(label, single)),
+                    ]
+                )
+
             nodes.append(
                 VfsNode(
                     id=f"mail:{folder}:{idx}",
-                    label=str(subject),
+                    label=subject,
                     kind="mail",
                     is_dir=False,
                     badge="UNREAD" if unread else "READ",
                     timestamp=ts,
-                    downloadable=False,
+                    downloadable=True,
                     preview_loader=_preview,
-                    meta={"skipped_reason": "mail bodies are not fetched to preserve read state"},
+                    export_collector=_mail_export,
+                    meta={
+                        "batch_export": _make_batch_export_meta(
+                            kind="mail",
+                            group_id=f"mail:{folder}",
+                            title=label,
+                            stem=stem,
+                            record=msg_dict,
+                            to_md=lambda recs: _mail_to_md(label, recs),
+                        )
+                    },
                 )
             )
         return nodes
 
     def _export(dest_root: Path) -> ExportPlan:
         data = _serializable(_fetch())
+        stem = _safe_segment(folder, "inbox")
+        messages = [m if isinstance(m, Mapping) else {} for m in data.get("messages", [])]
         return ExportPlan(
             generated=[
                 GeneratedFile(
-                    dest_root / f"{_safe_segment(folder, 'inbox')}.json",
+                    dest_root / f"{stem}.json",
                     json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                )
+                ),
+                GeneratedFile(
+                    dest_root / f"{stem}.md",
+                    _mail_to_md(label, messages),
+                ),
             ]
         )
 
@@ -1515,6 +1753,15 @@ def build_calendar_root(
                     lines.extend(["", html_to_markdown(str(_ev["description"]), base_url=client.base_url)])
                 return "\n".join(lines)
 
+            def _cal_export(dest_root: Path, _ev: dict[str, Any] = ev) -> ExportPlan:
+                single = [_ev]
+                return ExportPlan(
+                    generated=[
+                        GeneratedFile(dest_root / "calendar.json", json.dumps(single, ensure_ascii=False, indent=2, sort_keys=True) + "\n"),
+                        GeneratedFile(dest_root / "calendar.md", _calendar_to_md(label, single, base_url=client.base_url)),
+                    ]
+                )
+
             nodes.append(
                 VfsNode(
                     id=f"cal:{idx}",
@@ -1523,11 +1770,37 @@ def build_calendar_root(
                     is_dir=False,
                     badge=kind.upper(),
                     timestamp=ts,
-                    downloadable=False,
+                    downloadable=True,
                     preview_loader=_preview,
+                    export_collector=_cal_export,
+                    meta={
+                        "batch_export": _make_batch_export_meta(
+                            kind="calendar",
+                            group_id="calendar",
+                            title=label,
+                            stem="calendar",
+                            record=ev,
+                            to_md=lambda recs: _calendar_to_md(label, recs, base_url=client.base_url),
+                        )
+                    },
                 )
             )
         return nodes
+
+    def _export(dest_root: Path) -> ExportPlan:
+        events = _fetch()
+        return ExportPlan(
+            generated=[
+                GeneratedFile(
+                    dest_root / "calendar.json",
+                    json.dumps(events, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                ),
+                GeneratedFile(
+                    dest_root / "calendar.md",
+                    _calendar_to_md(label, events, base_url=client.base_url),
+                ),
+            ]
+        )
 
     return VfsNode(
         id="calendar",
@@ -1537,14 +1810,7 @@ def build_calendar_root(
         badge="CAL",
         rel_path="calendar",
         children_loader=_load,
-        export_collector=lambda dest_root: ExportPlan(
-            generated=[
-                GeneratedFile(
-                    dest_root / "calendar.json",
-                    json.dumps(_fetch(), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                )
-            ]
-        ),
+        export_collector=_export,
         on_clear=cache.clear,
     )
 
@@ -1572,6 +1838,15 @@ def build_roster_root(client: MoodleClient, course_id: int, *, label: str = "ros
                     f"- Email: {p.get('email') or '-'}\n"
                 )
 
+            def _roster_export(dest_root: Path, _p: dict[str, Any] = person) -> ExportPlan:
+                single = [_p]
+                return ExportPlan(
+                    generated=[
+                        GeneratedFile(dest_root / "roster.json", json.dumps(single, ensure_ascii=False, indent=2, sort_keys=True) + "\n"),
+                        GeneratedFile(dest_root / "roster.md", _roster_to_md(label, single)),
+                    ]
+                )
+
             nodes.append(
                 VfsNode(
                     id=f"c:{course_id}:roster:{idx}",
@@ -1579,11 +1854,37 @@ def build_roster_root(client: MoodleClient, course_id: int, *, label: str = "ros
                     kind="roster",
                     is_dir=False,
                     badge=roles,
-                    downloadable=False,
+                    downloadable=True,
                     preview_loader=_roster_preview,
+                    export_collector=_roster_export,
+                    meta={
+                        "batch_export": _make_batch_export_meta(
+                            kind="roster",
+                            group_id=f"c:{course_id}:roster",
+                            title=label,
+                            stem="roster",
+                            record=person,
+                            to_md=lambda recs: _roster_to_md(label, recs),
+                        )
+                    },
                 )
             )
         return nodes
+
+    def _export(dest_root: Path) -> ExportPlan:
+        roster = _fetch()
+        return ExportPlan(
+            generated=[
+                GeneratedFile(
+                    dest_root / "roster.json",
+                    json.dumps(roster, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                ),
+                GeneratedFile(
+                    dest_root / "roster.md",
+                    _roster_to_md(label, roster),
+                ),
+            ]
+        )
 
     return VfsNode(
         id=f"c:{course_id}:roster",
@@ -1593,14 +1894,7 @@ def build_roster_root(client: MoodleClient, course_id: int, *, label: str = "ros
         badge="ROSTER",
         rel_path="roster",
         children_loader=_load,
-        export_collector=lambda dest_root: ExportPlan(
-            generated=[
-                GeneratedFile(
-                    dest_root / "roster.json",
-                    json.dumps(_fetch(), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                )
-            ]
-        ),
+        export_collector=_export,
         on_clear=cache.clear,
     )
 
