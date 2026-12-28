@@ -383,8 +383,16 @@ def render_default_config_template(
                     raw_line = '# output_dir = "/path/to/e3-archive"'
                     lines.append(f"{raw_line:<38} # {cfg_field.comment_hint}")
                 continue
-            if cfg_field.key == "archive.exclude_course_ids" and clean_excludes:
-                lines.append(f"exclude_course_ids = {_format_template_literal(clean_excludes)}")
+            if cfg_field.key == "archive.exclude_course_ids":
+                if clean_excludes:
+                    lines.append(f"exclude_course_ids = {_format_template_literal(clean_excludes)}")
+                else:
+                    raw_line = f"# {cfg_field.name} = {_format_template_literal(cfg_field.default)}"
+                    lines.append(f"{raw_line:<38} # {cfg_field.comment_hint}")
+                lines.append(
+                    "# Per-repo mandatory exclusions (local-only, overrides all options): "
+                    "<output_dir>/.git/e3-archive-policy.toml"
+                )
                 continue
             raw_line = f"# {cfg_field.name} = {_format_template_literal(cfg_field.default)}"
             if cfg_field.comment_hint:

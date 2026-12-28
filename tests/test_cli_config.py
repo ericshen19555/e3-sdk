@@ -33,6 +33,7 @@ def test_default_config_template_is_valid_and_comments_optional_keys():
     assert "# max_workers = 4" in rendered
     assert "# copy_text_default = \"content\"" in rendered
     assert "# check = true" in rendered
+    assert ".git/e3-archive-policy.toml" in rendered
     assert "e3 config show --default" in rendered
 
     with_output = render_default_config_template(output_dir="/tmp/custom-arch")
