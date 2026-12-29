@@ -51,9 +51,9 @@ class ConfigField:
 CONFIG_SCHEMA: tuple[ConfigField, ...] = (
     # [archive] (14 keys)
     ConfigField(
-        "archive.output_dir", "archive", "output_dir", "path", "./e3-archive",
+        "archive.output_dir", "archive", "output_dir", "path", None,
         "Default archive output directory",
-        comment_hint="set an absolute path (runtime default: ./e3-archive)",
+        comment_hint="required unless --output is passed (set an absolute path)",
     ),
     ConfigField("archive.max_workers", "archive", "max_workers", "int", 4, "Concurrent file download workers"),
     ConfigField(
@@ -324,6 +324,34 @@ def format_config_error(loaded: LoadedConfig, *, compact: bool = False) -> str:
     return f"Config error in {loaded.path}: {details}; using defaults for invalid entries."
 
 
+def archive_config_issues(loaded: LoadedConfig) -> list[ConfigIssue]:
+    """Return parse or ``[archive]`` validation issues that must fail ``e3 archive``."""
+    if not loaded.raw_valid:
+        return list(loaded.issues)
+    return [
+        issue
+        for issue in loaded.issues
+        if issue.location == "archive" or issue.location.startswith("archive.")
+    ]
+
+
+def format_archive_config_error(loaded: LoadedConfig, issues: Sequence[ConfigIssue]) -> str:
+    """Format fatal config errors for ``e3 archive`` without claiming fallback defaults."""
+    if not loaded.raw_valid:
+        detail = issues[0].message if issues else "syntax error"
+        return (
+            f"Invalid config {loaded.path}: {detail}. "
+            "Fix it with 'e3 config edit' before running 'e3 archive'."
+        )
+    details = "; ".join(issue.message for issue in issues[:5])
+    if len(issues) > 5:
+        details += f"; +{len(issues) - 5} more"
+    return (
+        f"Invalid [archive] config in {loaded.path}: {details}. "
+        "Fix it with 'e3 config edit' before running 'e3 archive'."
+    )
+
+
 def archive_settings_from_loaded(loaded: LoadedConfig) -> dict[str, Any]:
     """Return validated ``[archive]`` settings with relative ``output_dir`` resolved."""
     result = dict(loaded.sections.get("archive", {}))
@@ -470,6 +498,8 @@ def _parse_env_ext_rules(raw: str | None) -> dict[str, str]:
 
 def format_config_value(value: Any) -> str:
     """Format a Python config value cleanly for CLI tables and plain output."""
+    if value is None:
+        return "(unset)"
     if type(value) is bool:
         return "true" if value else "false"
     if isinstance(value, Path):
@@ -496,7 +526,7 @@ def resolve_effective_entries(
     entries: list[dict[str, Any]] = []
     for cfg_field in CONFIG_SCHEMA:
         value: Any = _clone_default(cfg_field.default)
-        source = "default"
+        source = "unset" if cfg_field.default is None else "default"
         has_key_issue = cfg_field.key in issue_locations or cfg_field.section in issue_locations
         env_name = cfg_field.env_var
         toml_sec = loaded.sections.get(cfg_field.section, {})
@@ -550,7 +580,7 @@ def resolve_effective_entries(
                 resolved = True
 
             if not resolved and (has_key_issue or not loaded.raw_valid):
-                source = "default (fallback)"
+                source = "unset (invalid)" if cfg_field.default is None else "default (fallback)"
 
         entries.append(
             {

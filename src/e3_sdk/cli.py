@@ -417,7 +417,9 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         return run_archive_init(args)
 
     from e3_sdk._cli_config import (
+        archive_config_issues,
         archive_settings_from_loaded,
+        format_archive_config_error,
         format_config_error,
         legacy_archive_config_warning,
         load_config_lenient,
@@ -425,11 +427,15 @@ def _cmd_archive(args: argparse.Namespace) -> int:
     from e3_sdk.archive.exporter import ArchiveOptions
     from e3_sdk.archive.lock import archive_lock
 
+    legacy_warning: str | None = None
     if args.config:
         cfg_path = Path(args.config).expanduser()
         if not cfg_path.exists():
             raise E3Error(f"Cannot read archive config {cfg_path}: file not found")
         loaded = load_config_lenient(cfg_path)
+        arch_issues = archive_config_issues(loaded)
+        if arch_issues:
+            raise E3Error(format_archive_config_error(loaded, arch_issues))
         if loaded.issues:
             render_message(format_config_error(loaded), level="error")
         settings = archive_settings_from_loaded(loaded)
@@ -438,6 +444,9 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         if legacy_warning:
             render_message(legacy_warning, level="warning")
         loaded = getattr(args, "_loaded_config", None) or load_config_lenient()
+        arch_issues = archive_config_issues(loaded)
+        if arch_issues:
+            raise E3Error(format_archive_config_error(loaded, arch_issues))
         if loaded.issues and not getattr(args, "_config_error_reported", False):
             render_message(format_config_error(loaded), level="error")
         settings = archive_settings_from_loaded(loaded) if loaded.exists else {}
@@ -452,7 +461,22 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         raise E3Error("Course IDs must be positive integers.")
     if args.output is not None:
         settings["output_dir"] = Path(args.output)
-    settings.setdefault("output_dir", Path("./e3-archive"))
+    if "output_dir" not in settings:
+        if args.config:
+            raise E3Error(
+                f"No archive output_dir configured in {Path(args.config).expanduser()}. "
+                "Set [archive].output_dir or pass --output <dir>."
+            )
+        if legacy_warning:
+            raise E3Error(
+                "No archive output_dir configured in ~/.config/e3-sdk/config.toml. "
+                "Migrate your settings from archive.toml (or run 'e3 config edit'), "
+                "or pass --output <dir>."
+            )
+        raise E3Error(
+            "No archive output_dir configured. Run 'e3 archive init' "
+            "(or set [archive].output_dir via 'e3 config edit'), or pass --output <dir>."
+        )
     if args.workers is not None:
         if args.workers < 1:
             raise E3Error("Workers must be a positive integer.")

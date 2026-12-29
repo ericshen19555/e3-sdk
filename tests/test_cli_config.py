@@ -76,14 +76,21 @@ def test_config_show_default_and_active_table_and_json(tmp_path, monkeypatch, ca
     schema_json = json.loads(capsys.readouterr().out)
     assert len(schema_json) == len(CONFIG_SCHEMA) == 21
     by_default_key = {item["key"]: item for item in schema_json}
-    assert by_default_key["archive.output_dir"]["default"] == "./e3-archive"
+    assert by_default_key["archive.output_dir"]["default"] is None
 
-    # Missing config file shows defaults
+    # Missing config file shows defaults (and archive.output_dir as unset)
     assert cli.main(["config", "show"]) == 0
     missing_out = capsys.readouterr().out
     assert "not created" in missing_out
+    assert "(unset)" in missing_out
     assert "archive.max_workers" in missing_out
     assert "update.check" in missing_out
+
+    assert cli.main(["config", "show", "--json"]) == 0
+    missing_payload = json.loads(capsys.readouterr().out)
+    missing_by_key = {item["key"]: item for item in missing_payload["entries"]}
+    assert missing_by_key["archive.output_dir"]["value"] is None
+    assert missing_by_key["archive.output_dir"]["source"] == "unset"
 
     # Present config file + process env override
     cfg_path = default_config_path()
@@ -208,7 +215,108 @@ def test_config_partial_fallback_and_cli_error_reporting(tmp_path, monkeypatch, 
     assert by_key["archive.max_workers"]["source"] == "default (fallback)"
     assert by_key["archive.include_mail"]["value"] is True
 
-    # e3 archive reports error on stderr and still runs with valid + fallback values
+    # e3 archive fails fast on [archive] validation errors without touching client/fs
+    called = False
+
+    def unexpected(*a, **kw):
+        nonlocal called
+        called = True
+        raise AssertionError("archive must not run on invalid [archive] config")
+
+    monkeypatch.setattr(cli, "run_with_client", unexpected)
+    monkeypatch.setattr(cli, "run_archive_with_ui", unexpected)
+    assert cli.main(["archive", "--quiet"]) == 1
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "Invalid [archive] config" in err
+    assert "max_workers" in err
+    assert called is False
+    assert not (tmp_path / "e3-archive").exists()
+
+
+def test_archive_requires_explicit_output_dir_without_fallback(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    def unexpected(*a, **kw):
+        raise AssertionError("archive must not run without output_dir")
+
+    monkeypatch.setattr(cli, "run_with_client", unexpected)
+    monkeypatch.setattr(cli, "run_archive_with_ui", unexpected)
+
+    assert cli.main(["archive", "--quiet"]) == 1
+    err = capsys.readouterr().err
+    assert "e3 archive init" in err
+    assert "--output" in err
+    assert not (tmp_path / "e3-archive").exists()
+
+
+def test_archive_legacy_toml_and_unset_output_dir_fail_fast(tmp_path, monkeypatch, capsys):
+    from e3_sdk.archive.config import default_archive_config_path
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.chdir(tmp_path)
+    legacy = default_archive_config_path()
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text('[archive]\noutput_dir = "/tmp/old"\n', encoding="utf-8")
+
+    def unexpected(*a, **kw):
+        raise AssertionError("archive must not fall back to ./e3-archive")
+
+    monkeypatch.setattr(cli, "run_with_client", unexpected)
+    monkeypatch.setattr(cli, "run_archive_with_ui", unexpected)
+
+    # Legacy archive.toml only
+    assert cli.main(["archive", "--quiet"]) == 1
+    err = capsys.readouterr().err
+    assert "warning:" in err
+    assert "archive.toml" in err
+    assert "Migrate your settings from archive.toml" in err
+    assert not (tmp_path / "e3-archive").exists()
+
+    # Legacy archive.toml alongside commented config.toml lacking output_dir
+    cfg_path = default_config_path()
+    cfg_path.write_text(render_default_config_template(), encoding="utf-8")
+    assert cli.main(["archive", "--quiet"]) == 1
+    err = capsys.readouterr().err
+    assert "warning:" in err
+    assert "archive.toml" in err
+    assert "Migrate your settings from archive.toml" in err
+    assert not (tmp_path / "e3-archive").exists()
+
+
+def test_archive_fails_fast_on_toml_syntax_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg_path = default_config_path()
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text("[archive\nbroken", encoding="utf-8")
+
+    def unexpected(*a, **kw):
+        raise AssertionError("archive must not run on broken TOML syntax")
+
+    monkeypatch.setattr(cli, "run_with_client", unexpected)
+    monkeypatch.setattr(cli, "run_archive_with_ui", unexpected)
+
+    assert cli.main(["archive", "--quiet"]) == 1
+    err = capsys.readouterr().err
+    assert "Invalid config" in err
+    assert "e3 config edit" in err
+    assert not (tmp_path / "e3-archive").exists()
+
+
+def test_archive_warns_on_invalid_tui_section_but_runs_valid_archive(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.chdir(tmp_path)
+    out_dir = tmp_path / "real-archive"
+    cfg_path = default_config_path()
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(
+        f'[archive]\noutput_dir = "{out_dir}"\ninclude_mail = true\n'
+        '[tui]\ncopy_max_mb = "oops"\n',
+        encoding="utf-8",
+    )
+
     seen = []
     monkeypatch.setattr(cli, "run_with_client", lambda args, fn: fn(object()))
     monkeypatch.setattr(
@@ -216,10 +324,41 @@ def test_config_partial_fallback_and_cli_error_reporting(tmp_path, monkeypatch, 
         "run_archive_with_ui",
         lambda client, options, **kw: (seen.append(options), ArchiveReport(options.output_dir))[1],
     )
+
     assert cli.main(["archive", "--quiet"]) == 0
     err = capsys.readouterr().err
     assert "error:" in err
-    assert seen[0].max_workers == 4
+    assert "copy_max_mb" in err
+    assert len(seen) == 1
+    assert seen[0].output_dir == out_dir
+    assert seen[0].include_mail is True
+
+
+def test_archive_explicit_config_requires_output_dir_unless_flag_passed(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.chdir(tmp_path)
+    cfg_path = tmp_path / "custom.toml"
+    cfg_path.write_text("[archive]\ninclude_mail = true\n", encoding="utf-8")
+
+    seen = []
+    monkeypatch.setattr(cli, "run_with_client", lambda args, fn: fn(object()))
+    monkeypatch.setattr(
+        cli,
+        "run_archive_with_ui",
+        lambda client, options, **kw: (seen.append(options), ArchiveReport(options.output_dir))[1],
+    )
+
+    assert cli.main(["archive", "--config", str(cfg_path), "--quiet"]) == 1
+    err = capsys.readouterr().err
+    assert f"No archive output_dir configured in {cfg_path}" in err
+    assert "--output" in err
+    assert seen == []
+    assert not (tmp_path / "e3-archive").exists()
+
+    explicit_out = tmp_path / "override-archive"
+    assert cli.main(["archive", "--config", str(cfg_path), "--output", str(explicit_out), "--quiet"]) == 0
+    assert len(seen) == 1
+    assert seen[0].output_dir == explicit_out
     assert seen[0].include_mail is True
 
 
