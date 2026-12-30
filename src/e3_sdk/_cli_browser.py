@@ -2338,11 +2338,11 @@ def _render_dir_preview_lines(
         quota = quota_by_idx[idx]
         shown = grandkids[:quota]
         has_more = len(grandkids) > quota
-        for g_idx, gk in enumerate(shown):
+        for g_idx, grandkid in enumerate(shown):
             branch = "├─ " if (g_idx < len(shown) - 1 or has_more) else "└─ "
             lines.append(
                 _format_preview_list_row(
-                    gk, prefix=branch, width=width, console=console
+                    grandkid, prefix=branch, width=width, console=console
                 )
             )
         if has_more:

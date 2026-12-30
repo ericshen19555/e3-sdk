@@ -623,6 +623,10 @@ def _build_folder_tree_nodes(files: Sequence[MaterialFile], *, prefix: str) -> l
             child_parts = (*path_parts, seg)
             sub_children = _materialize(child_bucket, child_parts)
             count = len(sub_children)
+
+            def _subdir_children(_c: list[VfsNode] = sub_children) -> list[VfsNode]:
+                return list(_c)
+
             out.append(
                 VfsNode(
                     id=f"{prefix}:subdir:{'/'.join(child_parts)}",
@@ -631,7 +635,7 @@ def _build_folder_tree_nodes(files: Sequence[MaterialFile], *, prefix: str) -> l
                     is_dir=True,
                     badge="1 item" if count == 1 else f"{count} items",
                     rel_path=seg,
-                    children_loader=lambda _c=sub_children: list(_c),
+                    children_loader=_subdir_children,
                     expand_in_tree=True,
                 )
             )
