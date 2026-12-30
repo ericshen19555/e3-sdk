@@ -3518,9 +3518,10 @@ def test_build_frame_rows_dir_preview_and_raw_toggle():
     rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
     frame_plain = ansi_re.sub("", "\n".join(rows))
     assert "[2 items]" in frame_plain
+    assert "announcements/" in frame_plain
     assert "TA Wu 12-25" in frame_plain
     assert "Prof. Lin 12-25" in frame_plain
-    assert "✦" in frame_plain
+    assert "✦" not in frame_plain
 
     # Toggling raw mode switches back to raw Markdown format_dir_preview text.
     state.raw_preview = True
@@ -4202,14 +4203,15 @@ def test_build_frame_rows_hides_checkboxes_when_none_selected():
     console = Console(width=100, height=20, force_terminal=True, color_system=None)
 
     f1 = VfsNode(id="f1", label="Alpha.pdf", kind="file", downloadable=True)
-    f2 = VfsNode(id="f2", label="Beta.pdf", kind="file", downloadable=True)
+    f2 = VfsNode(id="f2", label="BetaDir", kind="dir", is_dir=True, downloadable=True)
     f3 = VfsNode(id="f3", label="Locked.mp4", kind="file", downloadable=False)
     other = VfsNode(id="other", label="OtherFolderItem.pdf", kind="file", downloadable=True)
     root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [f1, f2, f3])
     state = BrowserState(root=root, loader=None)
     state.current_entries()
 
-    # When nothing is selected: no [ ] / [x] / · and no stray leading space at col 3.
+    # When nothing is selected: no [ ] / [x] / ·, no prefix icons, 1-cell left padding (col 4),
+    # and trailing '/' on directories.
     rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
     body_rows = rows[4:7]
     for node, row in zip((f1, f2, f3), body_rows, strict=True):
@@ -4217,15 +4219,15 @@ def test_build_frame_rows_hides_checkboxes_when_none_selected():
         assert "[ ]" not in plain
         assert "[x]" not in plain
         assert " · " not in plain
-        icon = _cli_browser._node_icon(node)
-        assert f"\x1b[{rows.index(row) + 1};3H{icon} {node.label}" in ansi_re.sub("", row)
+        expected_name = f"{node.label}/" if node.is_dir else node.label
+        assert f"\x1b[{rows.index(row) + 1};4H{expected_name}" in plain
 
-    # Selecting an item in the current folder shows [x] / [ ] / ·.
+    # Selecting an item in the current folder shows [x] / [ ] / · at col 4.
     state.selected[f1.id] = f1
     sel_rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
-    assert "[x]" in ansi_re.sub("", sel_rows[4])
-    assert "[ ]" in ansi_re.sub("", sel_rows[5])
-    assert " · " in ansi_re.sub("", sel_rows[6])
+    assert "\x1b[5;4H[x] Alpha.pdf" in ansi_re.sub("", sel_rows[4])
+    assert "\x1b[6;4H[ ] BetaDir/" in ansi_re.sub("", sel_rows[5])
+    assert "\x1b[7;4H ·  Locked.mp4" in ansi_re.sub("", sel_rows[6])
 
     # Cross-folder / filtered-out selection keeps checkboxes visible globally.
     state.selected.clear()
@@ -4238,4 +4240,60 @@ def test_build_frame_rows_hides_checkboxes_when_none_selected():
     state.frame.filter_query = "Beta"
     filtered_rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
     assert "[ ]" in ansi_re.sub("", filtered_rows[4])
-    assert "Beta.pdf" in ansi_re.sub("", filtered_rows[4])
+    assert "BetaDir/" in ansi_re.sub("", filtered_rows[4])
+
+
+def test_list_and_preview_rows_omit_icons_and_suffix_dirs():
+    import re
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    console = Console(width=60, height=12, force_terminal=True, color_system=None)
+
+    long_dir = VfsNode(
+        id="d_long",
+        label="Week 01 - Very Long Lecture Materials Folder Name",
+        kind="section",
+        is_dir=True,
+    )
+    slashed_dir = VfsNode(id="d_slash", label="notes/", kind="subdir", is_dir=True)
+    url_node = VfsNode(id="u1", label="Course Syllabus", kind="url", badge="URL")
+    sv_node = VfsNode(id="sv1", label="Lecture Recording", kind="supervideo", badge="VIDEO")
+
+    _, long_name, _ = _cli_browser._format_list_row(
+        long_dir, is_sel=False, inner_width=24, show_checkbox=False
+    )
+    assert long_name.endswith("/")
+    assert not long_name.startswith("▸")
+    assert _cli_browser._display_width(long_name) <= 24
+
+    _, slashed_name, _ = _cli_browser._format_list_row(
+        slashed_dir, is_sel=False, inner_width=24, show_checkbox=False
+    )
+    assert slashed_name == "notes/"
+
+    _, url_name, _ = _cli_browser._format_list_row(
+        url_node, is_sel=False, inner_width=40, show_checkbox=False
+    )
+    _, sv_name, _ = _cli_browser._format_list_row(
+        sv_node, is_sel=False, inner_width=40, show_checkbox=False
+    )
+    assert url_name == "Course Syllabus"
+    assert sv_name == "Lecture Recording"
+
+    preview_dir = ansi_re.sub(
+        "",
+        _cli_browser._format_preview_list_row(long_dir, prefix="", width=24, console=console),
+    )
+    assert preview_dir.endswith("/")
+    assert "▸" not in preview_dir
+
+    preview_url = ansi_re.sub(
+        "",
+        _cli_browser._format_preview_list_row(url_node, prefix="", width=30, console=console),
+    )
+    assert preview_url.startswith("Course Syllabus")
+    assert "↗" not in preview_url
+    assert preview_url.endswith("URL")

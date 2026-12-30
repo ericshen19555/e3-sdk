@@ -875,34 +875,6 @@ def _fmt_size(size: int | None) -> str:
     return f"{size}B"
 
 
-def _node_icon(node: VfsNode) -> str:
-    if node.kind == "supervideo":
-        return "⊘"
-    if node.kind == "course":
-        return "▣"
-    if node.is_dir:
-        return "▸"
-    if node.kind == "url":
-        return "↗"
-    if node.kind == "page":
-        return "▤"
-    if node.kind == "discussion":
-        return "✦"
-    if node.kind == "assignment":
-        return "✎"
-    if node.kind in ("quiz", "attempt"):
-        return "?"
-    if node.kind == "grade":
-        return "%"
-    if node.kind == "mail":
-        return "@"
-    if node.kind == "event":
-        return "◷"
-    if node.kind == "roster":
-        return "●"
-    return "·"
-
-
 @dataclass
 class _CursorMemory:
     node_id: str | None = None
@@ -2012,36 +1984,36 @@ def _node_full_label(node: VfsNode) -> str:
     return f"[{prefix}] {node.label}" if prefix else node.label
 
 
-def _format_name_with_prefix(icon: str, label: str, prefix: str, budget: int) -> str:
-    """Format ``[icon ]label`` or ``[icon ][prefix] label`` with independent prefix capping."""
+def _format_name_with_prefix(
+    label: str, prefix: str, budget: int, *, suffix: str = ""
+) -> str:
+    """Format ``label[suffix]`` or ``[prefix] label[suffix]`` with independent prefix capping."""
     clean_label = _sanitize_terminal_text(label, multiline=False)
-    icon_part = f"{icon} " if icon else ""
+    suffix_w = _display_width(suffix)
+    if suffix_w and budget <= suffix_w:
+        return _truncate_cells(f"{clean_label}{suffix}", budget)
+    text_budget = budget - suffix_w
     if not prefix:
-        return _truncate_cells(f"{icon_part}{clean_label}", budget)
-
-    icon_w = _display_width(icon_part)
-    text_budget = budget - icon_w
-    if text_budget <= 0:
-        return _truncate_cells(icon_part.rstrip(), budget)
+        return _truncate_cells(clean_label, text_budget) + suffix
 
     full = f"[{prefix}] {clean_label}"
     if _display_width(full) <= text_budget:
-        return f"{icon_part}{full}"
+        return f"{full}{suffix}"
 
     max_prefix_block = min(_PREFIX_MAX_CELLS, max(_PREFIX_MIN_BLOCK_W, text_budget // 3))
     label_w = _display_width(clean_label)
     min_label_w = min(label_w, max(6, text_budget - max_prefix_block - 1))
     prefix_inner_budget = text_budget - min_label_w - 3  # "[", "]", " "
     if prefix_inner_budget < 2:
-        return _truncate_cells(f"{icon_part}{clean_label}", budget)
+        return _truncate_cells(clean_label, text_budget) + suffix
     if text_budget < _PREFIX_MIN_TOTAL_W and label_w > min_label_w:
-        return _truncate_cells(f"{icon_part}{clean_label}", budget)
+        return _truncate_cells(clean_label, text_budget) + suffix
 
     prefix_str = _truncate_cells(prefix, prefix_inner_budget)
     used_prefix = _display_width(prefix_str) + 3
     label_budget = max(1, text_budget - used_prefix)
     label_str = _truncate_cells(clean_label, label_budget)
-    return f"{icon_part}[{prefix_str}] {label_str}"
+    return f"[{prefix_str}] {label_str}{suffix}"
 
 
 def _format_row_metadata(
@@ -2147,10 +2119,10 @@ def _format_list_row(
     else:
         chk = ""
         avail = max(4, inner_width)
-    icon = _node_icon(node)
     prefix = _node_prefix(node)
     clean_label = _sanitize_terminal_text(node.label, multiline=False)
-    full_name = f"{icon} [{prefix}] {clean_label}" if prefix else f"{icon} {clean_label}"
+    suffix = "/" if (node.is_dir and not clean_label.endswith("/")) else ""
+    full_name = f"[{prefix}] {clean_label}{suffix}" if prefix else f"{clean_label}{suffix}"
 
     # Reserve: optional mark (3) + gap (1) + optional gap/margin before info + info
     margin_gap = _RIGHT_MARGIN if avail - _RIGHT_MARGIN >= 8 else 0
@@ -2163,7 +2135,7 @@ def _format_list_row(
         name_w = max(2, avail - info_w - 1 - margin_gap)
     else:
         name_w = max(2, avail - margin_gap)
-    name_str = _format_name_with_prefix(icon, node.label, prefix, name_w)
+    name_str = _format_name_with_prefix(node.label, prefix, name_w, suffix=suffix)
     return chk, name_str, info_str
 
 
@@ -2175,31 +2147,30 @@ def _format_preview_list_row(
     console: Console,
 ) -> str:
     """Format one single-line right-pane directory entry matching left-pane layout."""
-    icon = _node_icon(child)
-    icon_part = f"{icon} "
     prefix_w = _display_width(prefix)
-    icon_w = _display_width(icon_part)
     course_prefix = _node_prefix(child)
     clean_label = _sanitize_terminal_text(child.label, multiline=False)
+    suffix = "/" if (child.is_dir and not clean_label.endswith("/")) else ""
     avail = max(4, width - prefix_w)
-    full_text = f"[{course_prefix}] {clean_label}" if course_prefix else clean_label
-    name_need = icon_w + _display_width(full_text)
+    full_text = (
+        f"[{course_prefix}] {clean_label}{suffix}" if course_prefix else f"{clean_label}{suffix}"
+    )
+    name_need = _display_width(full_text)
     info_str = _format_row_metadata(
         child, avail=avail, name_need=name_need, margin_gap=1
     )
     info_w = _display_width(info_str)
     gap_min = 2 if info_w else 0
-    name_budget = max(2, width - prefix_w - icon_w - info_w - gap_min)
-    name_str = _format_name_with_prefix("", child.label, course_prefix, name_budget)
+    name_budget = max(2, width - prefix_w - info_w - gap_min)
+    name_str = _format_name_with_prefix(child.label, course_prefix, name_budget, suffix=suffix)
 
-    left_text = f"{icon_part}{name_str}"
     left_style = "bold cyan" if child.is_dir else ("dim" if not child.downloadable else "")
     parts: list[str] = []
     if prefix:
         parts.append(_style_str(prefix, "dim", console))
-    parts.append(_style_str(left_text, left_style, console))
+    parts.append(_style_str(name_str, left_style, console))
     if info_str:
-        left_w = prefix_w + icon_w + _display_width(name_str)
+        left_w = prefix_w + _display_width(name_str)
         pad = max(1, width - left_w - info_w)
         parts.append(" " * pad)
         parts.append(_style_str(info_str, "dim", console))
@@ -2812,7 +2783,7 @@ def _build_frame_rows(
                 + _box_bottom_row(body_bot_row, 1, term_w, "blue", console)
             )
         else:
-            left_inner_w = max(12, left_w - 4)  # borders + left/right padding
+            left_inner_w = max(11, left_w - 5)  # borders + left padding (2) + right padding (1)
             entries = state.current_entries()
             state.clamp_cursor()
             if entries:
@@ -2838,7 +2809,7 @@ def _build_frame_rows(
                 )
             rows.append(top_row)
 
-            left_msg_w = _content_budget(left_w)
+            left_msg_w = max(8, _content_budget(left_w) - 1)
             left_special: tuple[str, str] | None = None
             if state.current_error:
                 left_special = (
@@ -2868,7 +2839,7 @@ def _build_frame_rows(
                 if left_special is not None:
                     if offset == 0:
                         msg, msg_style = left_special
-                        parts.append(f"\x1b[{r};3H{_style_str(msg, msg_style, console)}")
+                        parts.append(f"\x1b[{r};4H{_style_str(msg, msg_style, console)}")
                 elif offset < len(window):
                     node = window[offset]
                     idx = state.frame.scroll + offset
@@ -2886,11 +2857,11 @@ def _build_frame_rows(
                         cur_text = f"{chk} {name_str}" if chk else name_str
                         parts.append(f"\x1b[{r};3H{_style_str(' ' * fill_w, cur_style, console)}")
                         parts.append(
-                            f"\x1b[{r};3H{_style_str(cur_text, cur_style, console)}"
+                            f"\x1b[{r};4H{_style_str(cur_text, cur_style, console)}"
                         )
                         if info_str:
-                            info_col = max(3, left_w - 1 - _display_width(info_str))
-                            if info_col > 3:
+                            info_col = max(4, left_w - 1 - _display_width(info_str))
+                            if info_col > 4:
                                 parts.append(
                                     f"\x1b[{r};{info_col - 1}H{_style_str(' ' + info_str, cur_style, console)}"
                                 )
@@ -2911,13 +2882,13 @@ def _build_frame_rows(
                         )
                         if chk:
                             parts.append(
-                                f"\x1b[{r};3H{_style_str(chk, chk_style, console)}"
+                                f"\x1b[{r};4H{_style_str(chk, chk_style, console)}"
                                 " "
                                 f"{_style_str(name_str, name_style, console)}"
                             )
                         else:
                             parts.append(
-                                f"\x1b[{r};3H{_style_str(name_str, name_style, console)}"
+                                f"\x1b[{r};4H{_style_str(name_str, name_style, console)}"
                             )
                         if info_str:
                             info_col = max(3, left_w - 1 - _display_width(info_str))
