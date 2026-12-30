@@ -1492,9 +1492,11 @@ def _should_render_markdown(node: VfsNode, text: str) -> bool:
     stripped = text.lstrip()
     if not stripped or text.startswith("Preview unavailable:"):
         return False
-    if node.kind == "meta" or node.label.casefold().endswith(".json"):
-        return False
-    if node.rel_path.casefold().endswith(".json") and stripped.startswith(("{", "[")):
+    if (
+        node.kind == "meta"
+        or node.label.casefold().endswith(".json")
+        or node.rel_path.casefold().endswith(".json")
+    ) and stripped.startswith(("{", "[")):
         return False
     return True
 
@@ -2158,6 +2160,7 @@ def _build_frame_rows(
         preview_content_w = _content_budget(right_w)
         right_x = left_w + 1
         target = state.highlighted or state.current_node
+        loading_preview = state.is_loading_preview(target)
         payload = state.current_preview_payload()
         preview_text = state.current_preview_text()
         rendered_preview: list[str] | None = None
@@ -2184,7 +2187,9 @@ def _build_frame_rows(
 
         if not state.raw_preview:
             dir_children = state.current_preview_dir_children()
-            if (
+            if loading_preview:
+                rendered_preview = _slice_lines(_md_lines(preview_text))
+            elif (
                 dir_children is not None
                 and not preview_text.startswith("Preview unavailable:")
             ):
@@ -2287,7 +2292,6 @@ def _build_frame_rows(
                 formatted_card: str | None = None
                 if (
                     callable(fmt_fn)
-                    and not state.is_loading_preview(target)
                     and not preview_text.startswith("Preview unavailable:")
                 ):
                     try:
@@ -2374,7 +2378,6 @@ def _build_frame_rows(
         if rendered_preview is None:
             rendered_preview = _slice_lines(_wrap_visual_lines(preview_text, preview_content_w))
 
-        loading_preview = state.is_loading_preview(target)
         raw_preview_title = f"Preview: {target.label}"
         if state.raw_preview:
             raw_preview_title += " [RAW]"

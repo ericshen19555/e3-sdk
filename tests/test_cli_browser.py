@@ -3482,3 +3482,72 @@ def test_quiz_attempt_markdown_and_course_json_card(monkeypatch):
     raw_text = _grid_text(_apply_ansi_to_grid(_cli_browser._render_frame(state_meta, console), 90, 22))
     assert "[RAW]" in raw_text
     assert '"id": 25287' in raw_text
+
+
+def test_loading_preview_and_json_fallback_do_not_run_json_syntax_highlighter(monkeypatch):
+    pytest.importorskip("rich")
+    import os
+    from rich.console import Console
+    from e3_sdk import _cli_browser
+
+    monkeypatch.setattr(
+        _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((90, 22))
+    )
+    console = Console(width=90, height=22, force_terminal=True, color_system="truecolor")
+
+    class _LoadingLoader:
+        def get_children_state(self, node):
+            return ("ready", node.load_children(), None)
+
+        def get_preview_state(self, node):
+            if node.id == "meta:loading":
+                return ("loading", "")
+            return ("ready", node.load_preview())
+
+        def get_preview_payload(self, node):
+            return None
+
+        def get_preview_dir_children(self, node):
+            return None
+
+        def has_active_loads(self):
+            return True
+
+    meta_loading = VfsNode(
+        id="meta:loading",
+        label="course.json",
+        kind="meta",
+        rel_path="course.json",
+        preview_loader=lambda: '{"id": 1}',
+        meta={"formatted_preview": lambda: "# Should not render while loading\n"},
+    )
+    remote_json_fallback = VfsNode(
+        id="file:json_fallback",
+        label="config.json",
+        kind="file",
+        rel_path="config.json",
+        preview_loader=lambda: "# config.json\n\n- Size: 50 MB\n\nPress `d` to download.",
+    )
+    root = VfsNode(
+        id="r",
+        label="root",
+        kind="dir",
+        is_dir=True,
+        children_loader=lambda: [meta_loading, remote_json_fallback],
+    )
+    state = BrowserState(root=root, loader=_LoadingLoader())
+
+    # 1. While course.json is loading: no [json], no [CARD], shows (loading...) and Loading preview...
+    loading_text = _grid_text(_apply_ansi_to_grid(_cli_browser._render_frame(state, console), 90, 22))
+    assert "(loading...)" in loading_text
+    assert "Loading preview..." in loading_text
+    assert "[json]" not in loading_text
+    assert "[CARD]" not in loading_text
+    assert "Should not render while loading" not in loading_text
+
+    # 2. Remote .json file with Markdown fallback (payload=None) renders as Markdown, not JSON syntax
+    state.handle_key("DOWN")
+    assert _cli_browser._should_render_markdown(remote_json_fallback, remote_json_fallback.load_preview()) is True
+    fallback_text = _grid_text(_apply_ansi_to_grid(_cli_browser._render_frame(state, console), 90, 22))
+    assert "[json]" not in fallback_text
+    assert "Size: 50 MB" in fallback_text
