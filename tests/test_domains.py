@@ -35,6 +35,7 @@ from e3_sdk.domains.quizzes import parse_review_html
 from e3_sdk.domains.teaching import (
     _parse_grade_row,
     decode_csv_bytes,
+    extract_feedback_files,
     format_grades_csv,
     grades_from_csv,
     is_teacher_role,
@@ -416,3 +417,77 @@ def test_parse_grade_row_rejects_non_finite() -> None:
         parsed = _parse_grade_row({"userid": 10, "grade": "-1.00000", "grader": grader})
         assert parsed["numeric_grade"] is None
         assert parsed["is_graded"] is False
+
+
+def test_assignment_feedback_files_merge_and_filter_editpdf() -> None:
+    raw = {"id": 51352, "name": "Final - graded answer sheets", "nosubmissions": 1, "duedate": 9999}
+    status = {
+        "lastattempt": {"graded": False, "gradingstatus": "notgraded"},
+        "feedback": {
+            "grade": {"id": 1444295, "assignment": 51352, "grade": None},
+            "gradefordisplay": None,
+            "gradeddate": None,
+            "plugins": [
+                {
+                    "type": "editpdf",
+                    "fileareas": [
+                        {"area": "download", "files": [{"filename": "annotated.pdf", "fileurl": "https://e3.example/ann.pdf", "filesize": 200}]},
+                        {"area": "partial", "files": [{"filename": "partial.pdf", "fileurl": "https://e3.example/part.pdf", "filesize": 150}]},
+                        {"area": "pages", "files": [{"filename": "image_page0.png", "fileurl": "https://e3.example/page0.png", "filesize": 50}]},
+                        {"area": "stamps", "files": [{"filename": "cross.png", "fileurl": "https://e3.example/cross.png", "filesize": 10}]},
+                        {"area": "combined", "files": [{"filename": "combined.pdf", "fileurl": "https://e3.example/combined.pdf", "filesize": 100}]},
+                    ],
+                },
+                {
+                    "type": "file",
+                    "fileareas": [
+                        {
+                            "area": "feedback_files",
+                            "files": [
+                                {"filename": "05-4.pdf", "fileurl": "https://e3.example/05-4.pdf", "filesize": 1303360},
+                                {"filename": "annotated.pdf", "fileurl": "https://e3.example/ann.pdf", "filesize": 200},
+                            ],
+                        }
+                    ],
+                },
+            ],
+        },
+    }
+    norm = normalize_assignment(raw, status, now=100)
+    assert [f["filename"] for f in norm["editpdf_files"]] == ["annotated.pdf", "partial.pdf"]
+    assert [f["filename"] for f in norm["feedback_files"]] == ["05-4.pdf", "annotated.pdf", "partial.pdf"]
+    assert norm["graded"] is True
+    assert norm["state"] == "graded"
+
+    teacher_files = extract_feedback_files(status)
+    assert [f["filename"] for f in teacher_files] == ["05-4.pdf", "annotated.pdf", "partial.pdf"]
+
+
+def test_assignment_dict_grade_none_and_sentinel_not_meaningful() -> None:
+    raw = {"id": 99, "name": "HW", "duedate": 9999}
+    for inner in (None, "", "   ", -1, "-1", "-1.00000"):
+        status = {"feedback": {"grade": {"id": 1, "grade": inner}, "plugins": []}}
+        norm = normalize_assignment(raw, status, now=100)
+        assert norm["graded"] is False
+        assert norm["state"] == "todo"
+
+
+def test_assignment_grade_only_past_due_and_marking_workflow() -> None:
+    grade_only = {"id": 48946, "name": "Week13 Supplementary", "nosubmissions": 1, "duedate": 500}
+    assert compute_task_state(grade_only, {"lastattempt": {"submission": {"status": "new"}}}, now=1000) == "closed"
+    norm_go = normalize_assignment(grade_only, {"lastattempt": {"submission": {"status": "new"}}}, now=1000)
+    assert norm_go["state"] == "closed"
+    assert norm_go["is_late"] is False
+
+    wf_raw = {"id": 48052, "name": "Exam1", "nosubmissions": 1, "markingworkflow": 1, "duedate": 0}
+    wf_status = {"lastattempt": {"graded": True, "gradingstatus": "readyforreview"}, "feedback": None}
+    norm_wf = normalize_assignment(wf_raw, wf_status, now=1000)
+    assert norm_wf["graded"] is False
+    assert norm_wf["state"] == "todo"
+    assert norm_wf["grading_status"] == "readyforreview"
+    assert norm_wf["marking_workflow"] is True
+
+    wf_released = {"lastattempt": {"graded": True, "gradingstatus": "released"}, "feedback": None}
+    norm_rel = normalize_assignment(wf_raw, wf_released, now=1000)
+    assert norm_rel["graded"] is True
+    assert norm_rel["state"] == "graded"

@@ -172,7 +172,7 @@ def _extract_feedback(
         elif ptype == "editpdf":
             for area in plugin.get("fileareas") or []:
                 area_name = str(area.get("area") or "")
-                if area_name in ("download", "partial", "pages") or not area_name:
+                if area_name in ("download", "partial") or not area_name:
                     for entry in area.get("files") or []:
                         item = dict(entry)
                         item.setdefault("area", area_name)
@@ -189,12 +189,44 @@ def _extract_feedback(
     return normalized, grade_for_display, editpdf_files
 
 
+def _merge_feedback_files(
+    feedback: dict[str, Any] | None,
+    editpdf_files: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Combine ``assignfeedback_file`` entries (first) with filtered ``editpdf`` files."""
+    merged: list[dict[str, Any]] = []
+    seen: set[Any] = set()
+    sources = list((feedback or {}).get("files") or []) + list(editpdf_files or [])
+    for entry in sources:
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get("fileurl") or entry.get("url") or "").strip()
+        key: Any = url if url else (str(entry.get("filename") or ""), entry.get("filesize"))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(entry)
+    return merged
+
+
 def _has_meaningful_feedback(feedback: dict[str, Any] | None) -> bool:
     """Return True if normalized feedback contains a grade, comment, or file."""
     if not feedback:
         return False
     grade = feedback.get("grade")
-    has_grade = grade is not None and (not isinstance(grade, str) or bool(grade.strip()))
+    if isinstance(grade, dict):
+        inner = grade.get("grade")
+        if inner is None:
+            has_grade = False
+        elif isinstance(inner, str):
+            stripped = inner.strip()
+            has_grade = bool(stripped) and stripped not in ("-1", "-1.00000")
+        elif isinstance(inner, (int, float)) and not isinstance(inner, bool):
+            has_grade = inner != -1
+        else:
+            has_grade = True
+    else:
+        has_grade = grade is not None and (not isinstance(grade, str) or bool(grade.strip()))
     grade_for_display = feedback.get("grade_for_display")
     comments = feedback.get("comments")
     return bool(
@@ -204,6 +236,31 @@ def _has_meaningful_feedback(feedback: dict[str, Any] | None) -> bool:
         or feedback.get("files")
         or feedback.get("editpdf_files")
     )
+
+
+def _is_effectively_graded(
+    raw_assign: dict[str, Any],
+    status: dict[str, Any] | None,
+    feedback: dict[str, Any] | None,
+) -> bool:
+    """Return True when feedback is meaningful or grading is finalized/released."""
+    if _has_meaningful_feedback(feedback):
+        return True
+    lastattempt = (status or {}).get("lastattempt") or {}
+    if not lastattempt.get("graded"):
+        return False
+    gradingstatus = str(lastattempt.get("gradingstatus") or "").strip().lower()
+    if gradingstatus in ("graded", "released"):
+        return True
+    if bool(raw_assign.get("markingworkflow")) or gradingstatus in (
+        "notgraded",
+        "inmarking",
+        "readyforreview",
+        "inreview",
+        "readyforrelease",
+    ):
+        return False
+    return True
 
 
 def compute_task_state(
@@ -218,7 +275,7 @@ def compute_task_state(
     sub = _active_submission(status)
 
     feedback, _, _ = _extract_feedback(status)
-    if _has_meaningful_feedback(feedback) or lastattempt.get("graded"):
+    if _is_effectively_graded(raw_assign, status, feedback):
         return "graded"
     if sub and sub.get("status") == "submitted":
         return "submitted"
@@ -232,6 +289,13 @@ def compute_task_state(
     effective_due = max(duedate, extension)
     if not effective_due or effective_due > current_ts:
         return "todo"
+
+    rules = extract_assign_rules(raw_assign)
+    is_grade_only = bool(raw_assign.get("nosubmissions")) or (
+        not rules["file_enabled"] and not rules["text_enabled"]
+    )
+    if is_grade_only:
+        return "closed"
 
     cutoff = int(raw_assign.get("cutoffdate") or 0)
     if cutoff and cutoff < current_ts:
@@ -273,6 +337,10 @@ def normalize_assignment(
         is_late = False
 
     feedback, grade_for_display, editpdf_files = _extract_feedback(status)
+    feedback_files = _merge_feedback_files(feedback, editpdf_files)
+    grading_status = str(lastattempt.get("gradingstatus") or "").strip() or None
+    marking_workflow = bool(raw_assign.get("markingworkflow"))
+    graded = _is_effectively_graded(raw_assign, status, feedback)
 
     return {
         "id": int(raw_assign.get("id") or 0),
@@ -299,12 +367,15 @@ def normalize_assignment(
         "submitted_files": _extract_submitted_files(sub),
         "online_text": _extract_online_text(sub),
         "feedback": feedback,
+        "feedback_files": feedback_files,
         "grade_for_display": grade_for_display,
         "editpdf_files": editpdf_files,
+        "grading_status": grading_status,
+        "marking_workflow": marking_workflow,
         "allowed_filetypes": rules["allowed_filetypes"],
         "rules": rules,
         "state": compute_task_state(raw_assign, status, now=current_ts),
-        "graded": bool(_has_meaningful_feedback(feedback) or lastattempt.get("graded")),
+        "graded": graded,
         "raw": raw_assign,
         "raw_status": status,
     }

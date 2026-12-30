@@ -492,3 +492,88 @@ def test_archive_sanitizes_traversal_server_ids(tmp_path: Path) -> None:
     }]
     assert len(long_attempts) == 2
     assert all(len(p.name.encode("utf-8")) <= 220 for p in long_attempts)
+
+
+def test_archive_assignment_feedback_dict_and_files(tmp_path: Path) -> None:
+    fb_url = "https://e3p.nycu.edu.tw/webservice/pluginfile.php/468043/assignfeedback_file/feedback_files/1444295/05-4.pdf"
+
+    class _StubAssignClient:
+        base_url = "https://e3p.nycu.edu.tw"
+        token = "TOK"
+
+        def get_site_info(self) -> dict[str, Any]:
+            return {"userid": 7}
+
+        def call(self, wsfunction: str, params: dict[str, Any] | None = None) -> Any:
+            if wsfunction == "core_enrol_get_users_courses":
+                return [
+                    {
+                        "id": 25287,
+                        "shortname": "1151.515509",
+                        "fullname": "1151.515509.計算機網路概論 Intro. to Computer Networks",
+                        "categoryname": "115上學期",
+                    }
+                ]
+            if wsfunction == "core_user_get_course_user_profiles":
+                return [{"roles": [{"shortname": "student"}]}]
+            if wsfunction == "core_course_get_contents":
+                return []
+            if wsfunction == "mod_folder_get_folders_by_courses":
+                return {"folders": []}
+            if wsfunction == "mod_assign_get_assignments":
+                return {
+                    "courses": [
+                        {
+                            "id": 25287,
+                            "assignments": [
+                                {"id": 51352, "cmid": 99, "course": 25287, "name": "Final - graded answer sheets", "nosubmissions": 1, "duedate": 0}
+                            ],
+                        }
+                    ]
+                }
+            if wsfunction == "mod_assign_get_submission_status":
+                return {
+                    "lastattempt": {"graded": False, "gradingstatus": "notgraded"},
+                    "feedback": {
+                        "grade": {"id": 1444295, "assignment": 51352, "grade": None},
+                        "gradefordisplay": None,
+                        "gradeddate": 1798616401,
+                        "plugins": [
+                            {"type": "comments", "editorfields": [{"text": "<p>Checked sheet</p>"}]},
+                            {"type": "editpdf", "fileareas": [{"area": "pages", "files": [{"filename": "image_page0.png", "fileurl": "https://e3p.nycu.edu.tw/page0.png", "filesize": 5571}]}]},
+                            {"type": "file", "fileareas": [{"area": "feedback_files", "files": [{"filename": "05-4.pdf", "fileurl": fb_url, "filesize": 12}]}]},
+                        ],
+                    },
+                }
+            return {}
+
+        def call_many_safe(self, reqs: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+            return [{"ok": True, "data": self.call(fn, p)} for fn, p in reqs]
+
+        def download_stream(self, url: str, dest: Path, chunk_size: int = 1024) -> int:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"%PDF-1.4 ok\n")
+            return 12
+
+    out_dir = tmp_path / "archive"
+    archiver = CourseArchiver(
+        _StubAssignClient(),
+        ArchiveOptions(
+            output_dir=out_dir,
+            include_quizzes=False,
+            include_grades=False,
+            include_site_news=False,
+            git_commit=False,
+        ),
+    )
+    report = archiver.run()
+    assert report.files_failed == 0
+    assert report.files_downloaded == 1
+
+    a_dir = out_dir / "1151" / "515509_計算機網路概論" / "assignments" / "51352_Final - graded answer sheets"
+    assert (a_dir / "feedback_files" / "05-4.pdf").exists()
+    assert not (a_dir / "feedback_files" / "image_page0.png").exists()
+    md = (a_dir / "assignment.md").read_text(encoding="utf-8")
+    assert "{'grade'" not in md
+    assert "Checked sheet" in md
+    assert "[05-4.pdf](feedback_files/05-4.pdf)" in md

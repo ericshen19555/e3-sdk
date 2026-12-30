@@ -1489,13 +1489,12 @@ def _help_text() -> str:
 
 def _should_render_markdown(node: VfsNode, text: str) -> bool:
     """Return True when *text* for *node* should be rendered as Markdown."""
-    if not text.strip() or text.startswith("Preview unavailable:"):
+    stripped = text.lstrip()
+    if not stripped or text.startswith("Preview unavailable:"):
         return False
-    if (
-        node.kind == "meta"
-        or node.label.casefold().endswith(".json")
-        or node.rel_path.casefold().endswith(".json")
-    ):
+    if node.kind == "meta" or node.label.casefold().endswith(".json"):
+        return False
+    if node.rel_path.casefold().endswith(".json") and stripped.startswith(("{", "[")):
         return False
     return True
 
@@ -2284,49 +2283,25 @@ def _build_frame_rows(
                     combined = text_lines
                 rendered_preview = _slice_lines(combined)
             else:
-                syntax_lexer: str | None = None
-                if payload is not None and payload.mode == "syntax" and payload.lexer:
-                    syntax_lexer = payload.lexer
-                elif (
-                    payload is None
-                    and preview_text.strip()
+                fmt_fn = target.meta.get("formatted_preview") if payload is None else None
+                formatted_card: str | None = None
+                if (
+                    callable(fmt_fn)
+                    and not state.is_loading_preview(target)
                     and not preview_text.startswith("Preview unavailable:")
-                    and not _should_render_markdown(target, preview_text)
                 ):
-                    syntax_lexer = detect_syntax_lexer(
-                        target.label, kind=target.kind, code=preview_text
-                    ) or detect_syntax_lexer(
-                        target.rel_path, kind=target.kind, code=preview_text
-                    )
-
-                if syntax_lexer:
-                    title_badge = f" [{payload.badge}]" if (payload and payload.badge) else f" [{syntax_lexer}]"
                     try:
-                        syn_lines = _render_syntax_lines(
-                            preview_text,
-                            syntax_lexer,
-                            preview_content_w,
-                            console,
-                            state._syntax_render_cache,
-                        )
-                        total_lines = len(syn_lines)
-                        max_scroll = max(0, total_lines - inner_h)
-                        if state.preview_scroll > max_scroll:
-                            state.preview_scroll = max_scroll
-                        visible_syn = syn_lines[state.preview_scroll : state.preview_scroll + inner_h]
-                        rendered_preview = [
-                            _render_segment_line(seg_line, console) for seg_line in visible_syn
-                        ]
+                        candidate = fmt_fn()
+                        if isinstance(candidate, str) and candidate.strip():
+                            formatted_card = candidate
                     except Exception:
-                        rendered_preview = None
-                elif (payload is not None and payload.mode == "markdown") or (
-                    payload is None and _should_render_markdown(target, preview_text)
-                ):
-                    if payload and payload.badge:
-                        title_badge = f" [{payload.badge}]"
+                        formatted_card = None
+
+                if formatted_card is not None:
+                    title_badge = " [CARD]"
                     try:
                         md_lines = _render_markdown_lines(
-                            preview_text, preview_content_w, console, state._preview_render_cache
+                            formatted_card, preview_content_w, console, state._preview_render_cache
                         )
                         total_lines = len(md_lines)
                         max_scroll = max(0, total_lines - inner_h)
@@ -2337,9 +2312,64 @@ def _build_frame_rows(
                             _render_segment_line(seg_line, console) for seg_line in visible_md
                         ]
                     except Exception:
-                        rendered_preview = None
-                elif payload is not None and payload.mode == "plain" and payload.badge:
-                    title_badge = f" [{payload.badge}]"
+                        rendered_preview = _slice_lines(_wrap_visual_lines(formatted_card, preview_content_w))
+                else:
+                    syntax_lexer: str | None = None
+                    if payload is not None and payload.mode == "syntax" and payload.lexer:
+                        syntax_lexer = payload.lexer
+                    elif (
+                        payload is None
+                        and preview_text.strip()
+                        and not preview_text.startswith("Preview unavailable:")
+                        and not _should_render_markdown(target, preview_text)
+                    ):
+                        syntax_lexer = detect_syntax_lexer(
+                            target.label, kind=target.kind, code=preview_text
+                        ) or detect_syntax_lexer(
+                            target.rel_path, kind=target.kind, code=preview_text
+                        )
+
+                    if syntax_lexer:
+                        title_badge = f" [{payload.badge}]" if (payload and payload.badge) else f" [{syntax_lexer}]"
+                        try:
+                            syn_lines = _render_syntax_lines(
+                                preview_text,
+                                syntax_lexer,
+                                preview_content_w,
+                                console,
+                                state._syntax_render_cache,
+                            )
+                            total_lines = len(syn_lines)
+                            max_scroll = max(0, total_lines - inner_h)
+                            if state.preview_scroll > max_scroll:
+                                state.preview_scroll = max_scroll
+                            visible_syn = syn_lines[state.preview_scroll : state.preview_scroll + inner_h]
+                            rendered_preview = [
+                                _render_segment_line(seg_line, console) for seg_line in visible_syn
+                            ]
+                        except Exception:
+                            rendered_preview = None
+                    elif (payload is not None and payload.mode == "markdown") or (
+                        payload is None and _should_render_markdown(target, preview_text)
+                    ):
+                        if payload and payload.badge:
+                            title_badge = f" [{payload.badge}]"
+                        try:
+                            md_lines = _render_markdown_lines(
+                                preview_text, preview_content_w, console, state._preview_render_cache
+                            )
+                            total_lines = len(md_lines)
+                            max_scroll = max(0, total_lines - inner_h)
+                            if state.preview_scroll > max_scroll:
+                                state.preview_scroll = max_scroll
+                            visible_md = md_lines[state.preview_scroll : state.preview_scroll + inner_h]
+                            rendered_preview = [
+                                _render_segment_line(seg_line, console) for seg_line in visible_md
+                            ]
+                        except Exception:
+                            rendered_preview = None
+                    elif payload is not None and payload.mode == "plain" and payload.badge:
+                        title_badge = f" [{payload.badge}]"
 
         if rendered_preview is None:
             rendered_preview = _slice_lines(_wrap_visual_lines(preview_text, preview_content_w))

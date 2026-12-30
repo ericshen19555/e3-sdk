@@ -305,11 +305,29 @@ def extract_feedback_files(status: dict[str, Any] | None) -> list[dict[str, Any]
     if not status:
         return []
     feedback = status.get("feedback") or {}
-    files: list[dict[str, Any]] = []
+    file_entries: list[dict[str, Any]] = []
+    editpdf_entries: list[dict[str, Any]] = []
     for plugin in feedback.get("plugins") or []:
-        if plugin.get("type") == "file":
+        ptype = plugin.get("type")
+        if ptype == "file":
             for area in plugin.get("fileareas") or []:
-                files.extend(area.get("files") or [])
+                file_entries.extend(area.get("files") or [])
+        elif ptype == "editpdf":
+            for area in plugin.get("fileareas") or []:
+                area_name = str(area.get("area") or "")
+                if area_name in ("download", "partial") or not area_name:
+                    editpdf_entries.extend(area.get("files") or [])
+    files: list[dict[str, Any]] = []
+    seen: set[Any] = set()
+    for entry in file_entries + editpdf_entries:
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get("fileurl") or entry.get("url") or "").strip()
+        key: Any = url if url else (str(entry.get("filename") or ""), entry.get("filesize"))
+        if key in seen:
+            continue
+        seen.add(key)
+        files.append(entry)
     return files
 
 

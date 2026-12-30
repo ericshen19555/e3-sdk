@@ -3368,3 +3368,117 @@ def test_materials_section_preview_and_nested_folder_tree_export(tmp_path: Path)
         "201_Lab Pack/week1/hw.pdf",
         "201_Lab Pack/week1/slides/ch1.pdf",
     ]
+
+
+def test_assignment_node_feedback_dict_files_and_rules():
+    from e3_sdk._cli_vfs import _assignment_node
+
+    assign = {
+        "id": 51352,
+        "name": "Final - graded answer sheets",
+        "duedate": 0,
+        "state": "graded",
+        "is_late": False,
+        "is_grade_only": False,
+        "submissiondrafts": True,
+        "grading_status": "readyforreview",
+        "marking_workflow": True,
+        "allowed_filetypes": ["c", "cpp"],
+        "rules": {
+            "file_enabled": True,
+            "text_enabled": False,
+            "max_files": 3,
+            "max_bytes": 10240,
+            "allowed_filetypes": ["c", "cpp"],
+            "word_limit": None,
+        },
+        "intro": "",
+        "intro_attachments": [],
+        "submitted_files": [],
+        "editpdf_files": [],
+        "feedback_files": [
+            {
+                "filename": "05-4.pdf",
+                "fileurl": "https://e3.example/05-4.pdf",
+                "filesize": 1303360,
+                "mimetype": "application/pdf",
+            }
+        ],
+        "feedback": {
+            "grade": {"id": 1444295, "grade": None},
+            "grade_for_display": None,
+            "graded_date": 1798616401,
+            "comments": "<p>Good job</p>",
+            "files": [{"filename": "05-4.pdf", "fileurl": "https://e3.example/05-4.pdf", "filesize": 1303360}],
+            "editpdf_files": [],
+        },
+    }
+    node = _assignment_node(_FakeClient(), 25287, assign)
+    md = node.load_preview()
+    assert "{'grade'" not in md
+    assert "Good job" in md
+    assert "05-4.pdf" in md
+    assert "## Feedback Files" in md
+    assert "readyforreview" in md
+    assert ".c, .cpp" in md
+    assert "max 3 files" in md
+    assert "drafts confirmation required" in md
+
+    children = node.load_children()
+    assert [c.label for c in children] == ["05-4.pdf"]
+    assert children[0].badge == "FEEDBACK"
+
+
+def test_quiz_attempt_markdown_and_course_json_card(monkeypatch):
+    pytest.importorskip("rich")
+    import os
+    from rich.console import Console
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_vfs import build_course_root
+    from e3_sdk.domains.courses import parse_course
+
+    monkeypatch.setattr(
+        _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((90, 22))
+    )
+    console = Console(width=90, height=22, force_terminal=True, color_system="truecolor")
+
+    attempt_node = VfsNode(
+        id="att:1",
+        label="Attempt #1",
+        kind="attempt",
+        rel_path="attempt_1.json",
+        preview_loader=lambda: "# Quiz — Attempt #1\n\n- State: `finished`\n",
+    )
+    assert _cli_browser._should_render_markdown(attempt_node, attempt_node.load_preview()) is True
+
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [attempt_node])
+    state = BrowserState(root=root)
+    att_text = _grid_text(_apply_ansi_to_grid(_cli_browser._render_frame(state, console), 90, 22))
+    assert "[json]" not in att_text
+    assert "Attempt #1" in att_text
+
+    # course.json built by build_course_root renders formatted [CARD] by default, raw JSON with 'm'
+    class _CourseClient(_FakeClient):
+        def get_site_info(self):
+            return {"userid": 7}
+
+        def call(self, wsfunction, params=None):
+            if wsfunction == "core_user_get_course_user_profiles":
+                return [{"roles": [{"shortname": "student"}]}]
+            return super().call(wsfunction, params)
+
+    course = parse_course({"id": 25287, "shortname": "1151.515509", "fullname": "1151.515509.計算機網路概論 Intro. to Computer Networks"})
+    c_root = build_course_root(_CourseClient(), course)
+    meta_node = next(n for n in c_root.load_children() if n.label == "course.json")
+    assert callable(meta_node.meta.get("formatted_preview"))
+
+    state_meta = BrowserState(root=VfsNode(id="rm", label="rm", kind="dir", is_dir=True, children_loader=lambda: [meta_node]))
+    card_text = _grid_text(_apply_ansi_to_grid(_cli_browser._render_frame(state_meta, console), 90, 22))
+    assert "[CARD]" in card_text
+    assert "25287" in card_text
+    assert "student" in card_text
+
+    state_meta.handle_key("m")
+    raw_text = _grid_text(_apply_ansi_to_grid(_cli_browser._render_frame(state_meta, console), 90, 22))
+    assert "[RAW]" in raw_text
+    assert '"id": 25287' in raw_text

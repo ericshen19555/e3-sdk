@@ -1193,14 +1193,71 @@ def build_site_news_root(
     )
 
 
+def _assignment_feedback_files(assign: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return merged feedback files (``assignfeedback_file`` + filtered ``editpdf``)."""
+    if "feedback_files" in assign and assign.get("feedback_files") is not None:
+        return [f for f in (assign.get("feedback_files") or []) if isinstance(f, dict)]
+    fb = assign.get("feedback")
+    sources: list[Any] = []
+    if isinstance(fb, dict):
+        sources.extend(fb.get("files") or [])
+    sources.extend(assign.get("editpdf_files") or [])
+    out: list[dict[str, Any]] = []
+    seen: set[Any] = set()
+    for f in sources:
+        if not isinstance(f, dict):
+            continue
+        url = str(f.get("fileurl") or f.get("url") or "").strip()
+        key: Any = url if url else (str(f.get("filename") or ""), f.get("filesize"))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(f)
+    return out
+
+
+def _assignment_rules_summary(assign: dict[str, Any]) -> str | None:
+    """Return a concise one-line summary of assignment submission rules."""
+    if assign.get("is_grade_only"):
+        return "none (grade/info only)"
+    rules = assign.get("rules")
+    if not isinstance(rules, dict):
+        return None
+    parts: list[str] = []
+    modes: list[str] = []
+    if rules.get("file_enabled"):
+        modes.append("file")
+    if rules.get("text_enabled"):
+        modes.append("online text")
+    if modes:
+        parts.append(" + ".join(modes))
+    filetypes = rules.get("allowed_filetypes") or assign.get("allowed_filetypes") or []
+    if filetypes:
+        parts.append("types: " + ", ".join(f".{ext}" for ext in filetypes))
+    if rules.get("file_enabled"):
+        max_files = rules.get("max_files")
+        if max_files is not None and int(max_files) > 0:
+            parts.append(f"max {int(max_files)} file{'s' if int(max_files) != 1 else ''}")
+        max_bytes = rules.get("max_bytes")
+        if max_bytes is not None and int(max_bytes) > 0:
+            parts.append(f"limit {_fmt_size(int(max_bytes))}")
+    word_limit = rules.get("word_limit")
+    if word_limit:
+        parts.append(f"word limit {word_limit}")
+    if assign.get("submissiondrafts"):
+        parts.append("drafts confirmation required")
+    return " · ".join(parts) if parts else None
+
+
 def _assignment_file_entries(assign: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
     out: list[tuple[str, str, dict[str, Any]]] = []
-    for folder, key, tag in (
-        ("attachments", "intro_attachments", "ATTACH"),
-        ("submitted", "submitted_files", "SUBMIT"),
-        ("feedback_files", "editpdf_files", "FEEDBACK"),
-    ):
-        for f in assign.get(key) or []:
+    groups: list[tuple[str, str, list[Any]]] = [
+        ("attachments", "ATTACH", list(assign.get("intro_attachments") or [])),
+        ("submitted", "SUBMIT", list(assign.get("submitted_files") or [])),
+        ("feedback_files", "FEEDBACK", _assignment_feedback_files(assign)),
+    ]
+    for folder, tag, entries in groups:
+        for f in entries:
             if isinstance(f, dict) and (f.get("fileurl") or f.get("url")):
                 out.append((folder, tag, f))
     return out
@@ -1223,6 +1280,14 @@ def _assignment_node(client: MoodleClient, course_id: int, assign: dict[str, Any
             f"- Cutoff: {_fmt_ts(assign.get('cutoffdate'))}",
             f"- Late: `{assign.get('is_late', False)}`",
         ]
+        grading_status = str(assign.get("grading_status") or "").strip()
+        if grading_status and (
+            assign.get("marking_workflow") or grading_status.lower() != "notgraded"
+        ):
+            lines.append(f"- Grading status: `{grading_status}`")
+        rules_summary = _assignment_rules_summary(assign)
+        if rules_summary:
+            lines.append(f"- Submission: {rules_summary}")
         if assign.get("grade_for_display"):
             lines.append(f"- Grade: {assign['grade_for_display']}")
         lines.append("")
@@ -1241,12 +1306,11 @@ def _assignment_node(client: MoodleClient, course_id: int, assign: dict[str, Any
                 intro_md = html_to_markdown(intro_html, base_url=client.base_url)
             if intro_md:
                 lines.extend(["## Description", "", intro_md, ""])
-        for heading, folder, key in (
-            ("Teacher Attachments", "attachments", "intro_attachments"),
-            ("Submitted Files", "submitted", "submitted_files"),
-            ("Feedback Files", "feedback_files", "editpdf_files"),
+        for heading, folder, entries in (
+            ("Teacher Attachments", "attachments", assign.get("intro_attachments") or []),
+            ("Submitted Files", "submitted", assign.get("submitted_files") or []),
+            ("Feedback Files", "feedback_files", _assignment_feedback_files(assign)),
         ):
-            entries = assign.get(key) or []
             if not entries:
                 continue
             used: set[str] = set()
@@ -1263,8 +1327,24 @@ def _assignment_node(client: MoodleClient, course_id: int, assign: dict[str, Any
             lines.append("")
         if assign.get("online_text"):
             lines.extend(["## Online Text Submission", "", html_to_markdown(str(assign["online_text"])), ""])
-        if assign.get("feedback"):
-            lines.extend(["## Feedback", "", html_to_markdown(str(assign["feedback"]), base_url=client.base_url), ""])
+        fb = assign.get("feedback")
+        if isinstance(fb, dict):
+            comments = str(fb.get("comments") or "").strip()
+            graded_date = fb.get("graded_date")
+            grade_disp = fb.get("grade_for_display")
+            fb_lines: list[str] = []
+            if graded_date:
+                fb_lines.append(f"- Graded: {_fmt_ts(graded_date)}")
+            if grade_disp and not assign.get("grade_for_display"):
+                fb_lines.append(f"- Grade: {grade_disp}")
+            if comments:
+                if fb_lines:
+                    fb_lines.append("")
+                fb_lines.append(html_to_markdown(comments, base_url=client.base_url))
+            if fb_lines:
+                lines.extend(["## Feedback", "", *fb_lines, ""])
+        elif isinstance(fb, str) and fb.strip():
+            lines.extend(["## Feedback", "", html_to_markdown(fb, base_url=client.base_url), ""])
         return "\n".join(lines).rstrip() + "\n"
 
     def _export(dest_root: Path) -> ExportPlan:
@@ -2228,6 +2308,29 @@ def build_course_root(client: MoodleClient, course: ParsedCourse) -> VfsNode:
             "roles": _roles(),
         }
 
+    def _course_meta_md() -> str:
+        meta = _course_meta()
+        heading = str(meta.get("title_zh") or meta.get("title_en") or meta.get("fullname") or course.display_title)
+        roles_list = meta.get("roles") or []
+        lines = [f"# {heading}", ""]
+        if meta.get("title_en") and meta.get("title_en") != heading:
+            lines.extend([f"*{meta['title_en']}*", ""])
+        lines.extend(
+            [
+                f"- **Course ID**: `{meta.get('id')}`",
+                f"- **Term**: {meta.get('term') or '-'}",
+                f"- **Code**: `{meta.get('code') or '-'}`",
+                f"- **Shortname**: {meta.get('shortname') or '-'}",
+                f"- **Fullname**: {meta.get('fullname') or '-'}",
+                f"- **Category**: {meta.get('category') or '-'}",
+                f"- **ICT**: {'yes' if meta.get('is_ict') else 'no'}",
+                f"- **Roles**: {', '.join(f'`{r}`' for r in roles_list) if roles_list else '-'}",
+                "",
+                "_Press `m` for raw JSON, `d` to export `course.json`._",
+            ]
+        )
+        return "\n".join(lines) + "\n"
+
     def _load() -> list[VfsNode]:
         is_staff = is_teacher_role(_roles())
         nodes = [
@@ -2256,6 +2359,7 @@ def build_course_root(client: MoodleClient, course: ParsedCourse) -> VfsNode:
                         )
                     ]
                 ),
+                meta={"formatted_preview": _course_meta_md},
             )
         )
         return nodes

@@ -560,22 +560,57 @@ class CourseArchiver:
                     lines.append(f"- [{fname}]({folder}/{unique})")
                 lines.append("")
 
+            fb = assign.get("feedback")
+            if "feedback_files" in assign and assign.get("feedback_files") is not None:
+                feedback_files = [f for f in (assign.get("feedback_files") or []) if isinstance(f, dict)]
+            else:
+                sources: list[Any] = []
+                if isinstance(fb, dict):
+                    sources.extend(fb.get("files") or [])
+                sources.extend(assign.get("editpdf_files") or [])
+                feedback_files = []
+                seen_fb: set[Any] = set()
+                for f in sources:
+                    if not isinstance(f, dict):
+                        continue
+                    url = str(f.get("fileurl") or f.get("url") or "").strip()
+                    key: Any = url if url else (str(f.get("filename") or ""), f.get("filesize"))
+                    if key in seen_fb:
+                        continue
+                    seen_fb.add(key)
+                    feedback_files.append(f)
+
             add_file_section("Teacher Attachments", "attachments", assign.get("intro_attachments") or [])
             add_file_section("Submitted Files", "submitted", assign.get("submitted_files") or [])
-            add_file_section("Feedback Files", "feedback_files", assign.get("editpdf_files") or [])
+            add_file_section("Feedback Files", "feedback_files", feedback_files)
 
             if assign.get("online_text"):
                 lines.extend(
                     ["## Online Text Submission", "", html_to_markdown(str(assign["online_text"])), ""]
                 )
-            if assign.get("grade_for_display") or assign.get("feedback"):
+            fb_lines: list[str] = []
+            if assign.get("grade_for_display"):
+                fb_lines.append(f"- Grade: {assign['grade_for_display']}")
+            if isinstance(fb, dict):
+                graded_date = fb.get("graded_date")
+                if graded_date:
+                    fb_lines.append(f"- Graded: {_format_ts(graded_date)}")
+                grade_disp = fb.get("grade_for_display")
+                if grade_disp and not assign.get("grade_for_display"):
+                    fb_lines.append(f"- Grade: {grade_disp}")
+                comments = str(fb.get("comments") or "").strip()
+                if comments:
+                    if fb_lines:
+                        fb_lines.append("")
+                    fb_lines.append(html_to_markdown(comments, base_url=self.client.base_url))
+            elif isinstance(fb, str) and fb.strip():
+                if fb_lines:
+                    fb_lines.append("")
+                fb_lines.append(html_to_markdown(fb, base_url=self.client.base_url))
+            if fb_lines:
                 lines.append("## Feedback & Grade")
                 lines.append("")
-                if assign.get("grade_for_display"):
-                    lines.append(f"- Grade: {assign['grade_for_display']}")
-                if assign.get("feedback"):
-                    lines.append("")
-                    lines.append(html_to_markdown(str(assign["feedback"]), base_url=self.client.base_url))
+                lines.extend(fb_lines)
                 lines.append("")
 
             md_path = a_dir / "assignment.md"
