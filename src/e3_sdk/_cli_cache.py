@@ -385,7 +385,7 @@ class CachingMoodleClient:
         self._mem: dict[str, tuple[Any, float]] = {}
         self._inflight: dict[str, threading.Event] = {}
 
-        self._reval_cond = threading.Condition(self._lock)
+        self._reval_cond = threading.Condition()
         self._reval_pending: dict[str, tuple[str, dict[str, Any]]] = {}
         self._reval_thread: threading.Thread | None = None
         self._closed = False
@@ -538,6 +538,9 @@ class CachingMoodleClient:
 
         while True:
             now = time.time()
+            stale_data: Any = None
+            is_stale = False
+            inflight_ev: threading.Event | None = None
             with self._lock:
                 mem_entry = self._mem.get(key)
                 if mem_entry is not None:
@@ -546,13 +549,17 @@ class CachingMoodleClient:
                     if state == "fresh":
                         return copy.deepcopy(data)
                     if state == "stale":
-                        self._schedule_revalidate([(key, wsfunction, params)])
-                        return copy.deepcopy(data)
-
-                inflight_ev = self._inflight.get(key)
-                if inflight_ev is None:
-                    # Check L2 disk cache before claiming in-flight slot.
-                    break
+                        stale_data = copy.deepcopy(data)
+                        is_stale = True
+                if not is_stale:
+                    inflight_ev = self._inflight.get(key)
+                    if inflight_ev is None:
+                        # Check L2 disk cache before claiming in-flight slot.
+                        break
+            if is_stale:
+                self._schedule_revalidate([(key, wsfunction, params)])
+                return stale_data
+            assert inflight_ev is not None
             inflight_ev.wait()
 
         if self._disk is not None:

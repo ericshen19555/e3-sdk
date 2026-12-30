@@ -285,3 +285,46 @@ def test_caching_client_close_joins_inflight_reval_thread(tmp_path: Path):
         assert not reval_cb.is_set()
     finally:
         store.close()
+
+
+def test_caching_client_l1_stale_hit_does_not_deadlock():
+    inner = _StubMoodleClient()
+    revalidated = threading.Event()
+    client = CachingMoodleClient(
+        inner,
+        disk_store=None,
+        allow_stale=True,
+        on_revalidate=lambda _k: revalidated.set(),
+    )
+    try:
+        params = {"courseid": 1}
+        first = client.call("core_course_get_contents", params)
+        assert first["seq"] == 1
+
+        # Age the L1 entry past fresh_ttl (180s) while remaining inside stale_ttl.
+        key = make_cache_key("core_course_get_contents", params)
+        data, _ = client._mem[key]
+        client._mem[key] = (data, time.time() - 200.0)
+
+        result_box: list[dict[str, Any]] = []
+        error_box: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                result_box.append(client.call("core_course_get_contents", params))
+            except BaseException as exc:  # pragma: no cover - diagnostic capture
+                error_box.append(exc)
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        thread.join(timeout=2.0)
+
+        assert not thread.is_alive(), "CachingMoodleClient.call deadlocked on stale L1 hit"
+        assert not error_box
+        assert result_box == [first]
+        assert revalidated.wait(timeout=2.0)
+
+        refreshed = client.call("core_course_get_contents", params)
+        assert refreshed["seq"] == 2
+    finally:
+        client.close()

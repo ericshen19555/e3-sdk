@@ -255,7 +255,7 @@ class _AsyncVfsLoader:
         self._preload_cond = threading.Condition(self._lock)
         self._desired_preload: tuple[list[tuple[str, dict[str, Any]]], float] | None = None
 
-        self._copy_cond = threading.Condition(self._lock)
+        self._copy_cond = threading.Condition()
         self._copy_gen = 0
         self._copy_inflight = False
         self._desired_copy: (
@@ -435,7 +435,7 @@ class _AsyncVfsLoader:
         *,
         kind: str = "sticky",
     ) -> None:
-        with self._lock:
+        with self._copy_cond:
             if not self._stopped and self._copy_gen == gen:
                 self._copy_events.append((status, kind, confirm))
                 self._dirty.set()
@@ -463,7 +463,7 @@ class _AsyncVfsLoader:
                     prefetched_map=prefetched_map,
                 )
             finally:
-                with self._lock:
+                with self._copy_cond:
                     if self._copy_gen == gen:
                         self._copy_inflight = False
                         self._dirty.set()
@@ -482,7 +482,7 @@ class _AsyncVfsLoader:
         collected_bytes: dict[str, bytes] = dict(prefetched_map)
         try:
             for node in nodes:
-                with self._lock:
+                with self._copy_cond:
                     if self._stopped or self._copy_gen != gen:
                         return
                 remote = node.meta.get("remote_file")
@@ -602,7 +602,7 @@ class _AsyncVfsLoader:
             self._emit_copy_event(gen, f"{note_prefix}Copy failed: {exc}")
             return
 
-        with self._lock:
+        with self._copy_cond:
             if self._stopped or self._copy_gen != gen:
                 return
         if not staged_paths:
@@ -659,7 +659,7 @@ class _AsyncVfsLoader:
         )
 
     def consume_copy_events(self) -> list[tuple[str | None, str, _PendingCopyConfirm | None]]:
-        with self._lock:
+        with self._copy_cond:
             if not self._copy_events:
                 return []
             events = list(self._copy_events)
@@ -804,13 +804,10 @@ class _AsyncVfsLoader:
 
     def has_active_loads(self) -> bool:
         with self._lock:
-            return bool(
-                self._dir_inflight
-                or self._prev_inflight
-                or self._desired_preview is not None
-                or self._copy_inflight
-                or self._desired_copy is not None
-            )
+            if self._dir_inflight or self._prev_inflight or self._desired_preview is not None:
+                return True
+        with self._copy_cond:
+            return bool(self._copy_inflight or self._desired_copy is not None)
 
     def consume_dirty(self) -> bool:
         if self._dirty.is_set():
@@ -823,10 +820,11 @@ class _AsyncVfsLoader:
             self._stopped = True
             self._desired_preview = None
             self._desired_preload = None
-            self._desired_copy = None
-            self._copy_gen += 1
             self._prev_cond.notify_all()
             self._preload_cond.notify_all()
+        with self._copy_cond:
+            self._desired_copy = None
+            self._copy_gen += 1
             self._copy_cond.notify_all()
         while True:
             try:
