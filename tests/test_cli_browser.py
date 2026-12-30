@@ -2742,3 +2742,629 @@ def test_download_summary_status_clock_starts_after_pause(monkeypatch, tmp_path:
     now[0] = 223.0
     assert state.expire_status(on_keypress=True) is True
     assert state.status == ""
+
+
+def test_format_dir_preview_and_sync_load_preview():
+    from e3_sdk._cli_vfs import format_dir_preview
+
+    empty = VfsNode(id="e", label="Empty", kind="dir", is_dir=True, badge="FORUM", children_loader=lambda: [])
+    empty_md = empty.load_preview()
+    assert "# Empty" in empty_md
+    assert "_FORUM · empty_" in empty_md
+    assert "Type: `dir`" not in empty_md
+
+    kids = [
+        VfsNode(id="d1", label="Week 1", kind="section", is_dir=True, badge="3 items"),
+        VfsNode(id="f1", label="syllabus.pdf", kind="file", is_dir=False, badge="PDF", size=2048),
+        VfsNode(id="f2", label="notes.txt", kind="file", is_dir=False),
+    ]
+    folder = VfsNode(id="m", label="materials", kind="dir", is_dir=True, badge="MATERIALS", children_loader=lambda: kids)
+    md = folder.load_preview()
+    assert "# materials" in md
+    assert "_3 items_" in md
+    assert "- **Week 1/** — `3 items`" in md
+    assert "- syllabus.pdf — `PDF` · 2.0 KB" in md
+    assert "- notes.txt" in md
+    assert "Type: `dir`" not in md
+
+    many = [VfsNode(id=f"x{i}", label=f"Item {i}", kind="file") for i in range(65)]
+    trunc = format_dir_preview(folder, many, max_items=10)
+    assert "Item 9" in trunc
+    assert "Item 10" not in trunc
+    assert "55 more items (press Enter to browse)" in trunc
+
+
+def test_auto_preview_children_false_skips_children_loader():
+    calls = 0
+
+    def _load():
+        nonlocal calls
+        calls += 1
+        return [VfsNode(id="c1", label="Child 1", kind="file")]
+
+    node = VfsNode(
+        id="heavy",
+        label="submissions",
+        kind="dir",
+        is_dir=True,
+        badge="TEACHING",
+        auto_preview_children=False,
+        children_loader=_load,
+    )
+    assert node.wants_dir_preview() is False
+    md = node.load_preview()
+    assert calls == 0
+    assert "Type: `dir`" in md
+    assert "_Press Enter to load contents._" in md
+
+
+def test_async_dir_preview_debounce_and_shared_cache():
+    import threading
+    import time
+
+    from e3_sdk import _cli_browser
+
+    calls: dict[str, int] = {}
+    calls_lock = threading.Lock()
+
+    def _make_dir(idx: int) -> VfsNode:
+        did = f"d{idx}"
+
+        def _load():
+            with calls_lock:
+                calls[did] = calls.get(did, 0) + 1
+            return [VfsNode(id=f"{did}:c1", label=f"Child {idx}", kind="file")]
+
+        return VfsNode(id=did, label=f"Dir {idx}", kind="dir", is_dir=True, badge="DIR", children_loader=_load)
+
+    dirs = [_make_dir(i) for i in range(5)]
+    root = VfsNode(id="r", label="Root", kind="dir", is_dir=True, children_loader=lambda: dirs)
+    loader = _cli_browser._AsyncVfsLoader(preview_debounce=0.06, preload_debounce=0.5)
+    try:
+        state = BrowserState(root=root, loader=loader)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and state.is_loading_entries():
+            time.sleep(0.01)
+
+        # Scroll rapidly through dirs; only final highlighted dir should fetch preview.
+        state.handle_key("DOWN")
+        state.handle_key("DOWN")
+        state.handle_key("DOWN")
+        state.handle_key("DOWN")
+
+        deadline = time.monotonic() + 1.5
+        preview = ""
+        while time.monotonic() < deadline:
+            preview = state.current_preview_text()
+            if "Child 4" in preview:
+                break
+            time.sleep(0.01)
+
+        assert "Child 4" in preview
+        assert calls.get("d4") == 1
+        assert "d1" not in calls and "d2" not in calls and "d3" not in calls
+
+        # Pressing Enter reuses _dir_results with 0 additional children_loader calls.
+        state.enter()
+        entries = state.current_entries()
+        assert [e.label for e in entries] == ["Child 4"]
+        assert calls["d4"] == 1
+
+        # Go back and trigger refresh on highlighted dir d4; preview updates.
+        state.back()
+        state.refresh()
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and calls.get("d4", 0) < 2:
+            time.sleep(0.01)
+        assert calls["d4"] == 2
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            status, refreshed_text = loader.get_preview_state(dirs[4])
+            if status == "ready" and "Child 4" in refreshed_text:
+                break
+            time.sleep(0.01)
+        assert status == "ready"
+        assert "Child 4" in refreshed_text
+    finally:
+        loader.close()
+
+
+def test_async_dir_preview_dedups_inflight_dir_worker():
+    import threading
+    import time
+
+    from e3_sdk import _cli_browser
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def _load():
+        nonlocal calls
+        calls += 1
+        started.set()
+        release.wait(timeout=2.0)
+        return [VfsNode(id="item", label="Loaded Item", kind="file")]
+
+    node = VfsNode(id="slow", label="SlowDir", kind="dir", is_dir=True, children_loader=_load)
+    loader = _cli_browser._AsyncVfsLoader(preview_debounce=0.0, preload_debounce=0.5)
+    try:
+        loader.request_children(node, refresh=False)
+        assert started.wait(timeout=1.0)
+        # While _dir_worker is in flight, get_preview_state must not queue a duplicate fetch.
+        status, _ = loader.get_preview_state(node)
+        assert status == "loading"
+        release.set()
+
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            status, text = loader.get_preview_state(node)
+            if status == "ready":
+                assert "Loaded Item" in text
+                break
+            time.sleep(0.01)
+        assert status == "ready"
+        assert calls == 1
+    finally:
+        loader.close()
+
+
+def test_window_preload_multi_requests_cursor_outward_and_dir_radius():
+    import threading
+    import time
+
+    from e3_sdk import _cli_browser
+
+    batches: list[list[tuple[str, dict[str, Any]]]] = []
+    done = threading.Event()
+
+    class _CaptureClient:
+        def call_many_safe(self, reqs):
+            batches.append(list(reqs))
+            done.set()
+            return [{"ok": True, "data": {}} for _ in reqs]
+
+    # 1. Directory items use tighter radius (±2) and flatten preload_requests.
+    dir_items = [
+        VfsNode(
+            id=f"dir{i}",
+            label=f"Dir {i}",
+            kind="dir",
+            is_dir=True,
+            preload_requests=(
+                ("fn_a", {"i": i}),
+                ("fn_b", {"i": i}),
+            ),
+        )
+        for i in range(10)
+    ]
+    dir_root = VfsNode(id="dr", label="dirs", kind="dir", is_dir=True, children_loader=lambda: dir_items)
+    loader = _cli_browser._AsyncVfsLoader(client=_CaptureClient(), preview_debounce=0.5, preload_debounce=0.03)
+    try:
+        state = BrowserState(root=dir_root, loader=loader)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and state.is_loading_entries():
+            time.sleep(0.01)
+        state.frame.cursor = 5
+        state._schedule_window_preload(dir_items)
+        assert done.wait(timeout=1.5)
+        order = [p["i"] for _, p in batches[0]]
+        # Radius 2 outward from 5: 5, 6, 4, 7, 3 (each twice: fn_a, fn_b).
+        assert order == [5, 5, 6, 6, 4, 4, 7, 7, 3, 3]
+    finally:
+        loader.close()
+
+    # 2. Leaf items keep radius (±5) and 12-request cap prioritizes nearest cursor.
+    batches.clear()
+    done.clear()
+    leaf_items = [
+        VfsNode(
+            id=f"l{i}",
+            label=f"Leaf {i}",
+            kind="page",
+            preload_requests=(("fn_x", {"i": i}), ("fn_y", {"i": i})),
+        )
+        for i in range(20)
+    ]
+    leaf_root = VfsNode(id="lr", label="leaves", kind="dir", is_dir=True, children_loader=lambda: leaf_items)
+    loader2 = _cli_browser._AsyncVfsLoader(client=_CaptureClient(), preview_debounce=0.5, preload_debounce=0.03)
+    try:
+        state2 = BrowserState(root=leaf_root, loader=loader2)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and state2.is_loading_entries():
+            time.sleep(0.01)
+        state2.frame.cursor = 10
+        state2._schedule_window_preload(leaf_items)
+        assert done.wait(timeout=1.5)
+        assert len(batches[0]) == 12
+        ids_seen = {p["i"] for _, p in batches[0]}
+        assert ids_seen == {10, 11, 9, 12, 8, 13}
+    finally:
+        loader2.close()
+
+
+def test_vfs_builder_preload_hints_and_course_preview():
+    from e3_sdk._cli_vfs import (
+        build_announcements_root,
+        build_assignments_root,
+        build_course_root,
+        build_grades_overview_root,
+        build_materials_root,
+        build_quizzes_root,
+        build_roster_root,
+        build_teaching_submissions_root,
+    )
+    from e3_sdk.domains.courses import ParsedCourse
+
+    class _NoCallClient:
+        base_url = "https://e3.example"
+
+        def call(self, *args, **kwargs):
+            raise AssertionError(f"unexpected call: {args} {kwargs}")
+
+    client = _NoCallClient()
+    mat = build_materials_root(client, 42)  # type: ignore[arg-type]
+    assert mat.iter_preload_requests() == [
+        ("core_course_get_contents", {"courseid": 42}),
+        ("mod_folder_get_folders_by_courses", {"courseids": [42]}),
+    ]
+    ann_c = build_announcements_root(client, course_id=42)  # type: ignore[arg-type]
+    assert ann_c.iter_preload_requests() == [
+        ("mod_forum_get_forums_by_courses", {"courseids": [42]}),
+    ]
+    ann_all = build_announcements_root(client, course_id=None)  # type: ignore[arg-type]
+    assert ann_all.iter_preload_requests() == []
+
+    assign = build_assignments_root(client, 42)  # type: ignore[arg-type]
+    assert assign.iter_preload_requests() == [
+        ("mod_assign_get_assignments", {"courseids": [42]}),
+    ]
+    quiz = build_quizzes_root(client, 42)  # type: ignore[arg-type]
+    assert quiz.iter_preload_requests() == [
+        ("mod_quiz_get_quizzes_by_courses", {"courseids": [42]}),
+    ]
+    grades_ov = build_grades_overview_root(client)  # type: ignore[arg-type]
+    assert grades_ov.iter_preload_requests() == [
+        ("gradereport_overview_get_course_grades", {}),
+    ]
+    roster = build_roster_root(client, 42)  # type: ignore[arg-type]
+    assert roster.iter_preload_requests() == [
+        ("core_enrol_get_enrolled_users", {"courseid": 42}),
+        ("core_grades_get_gradable_users", {"courseid": 42, "groupid": 0, "onlyactive": False}),
+    ]
+
+    sub_heavy = build_teaching_submissions_root(client, 42, 7, fetch_statuses=True)  # type: ignore[arg-type]
+    assert sub_heavy.auto_preview_children is False
+    sub_light = build_teaching_submissions_root(client, 42, 7, fetch_statuses=False)  # type: ignore[arg-type]
+    assert sub_light.auto_preview_children is True
+
+    course = ParsedCourse(
+        id=42,
+        shortname="CS101",
+        fullname="Intro to CS",
+        term="1141",
+        code="CS101",
+        title_zh="計算機概論",
+        title_en="Intro to CS",
+        display_title="計算機概論",
+        category="CS",
+        is_test_zone=False,
+        is_ict=False,
+        archive_path="1141/CS101",
+    )
+    course_node = build_course_root(client, course)  # type: ignore[arg-type]
+    md = course_node.load_preview()
+    for section in ("materials/", "announcements/", "assignments/", "quizzes/", "grades/", "course.json"):
+        assert section in md
+    assert "roster/" not in md
+
+
+def test_format_preview_list_row_truncation_and_right_align():
+    import re
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    console = Console(width=100, height=20, force_terminal=True, color_system=None)
+    # 2026-12-25 12:00 Asia/Taipei
+    ts = 1798171200
+    node = VfsNode(
+        id="d1",
+        label="A very long announcement title that definitely exceeds the narrow preview pane width",
+        kind="discussion",
+        badge="Prof. Lin",
+        size=4096,
+        timestamp=ts,
+    )
+    row = _cli_browser._format_preview_list_row(node, prefix="", width=52, console=console)
+    plain = ansi_re.sub("", row)
+    assert "…" in plain
+    assert plain.endswith("Prof. Lin 4.0K 12-25")
+    assert _cli_browser._display_width(plain) == 52
+    assert "\n" not in plain
+
+    # Even very narrow width with tree prefix must never overflow.
+    narrow = _cli_browser._format_preview_list_row(node, prefix="├─ ", width=12, console=console)
+    narrow_plain = ansi_re.sub("", narrow)
+    assert _cli_browser._display_width(narrow_plain) <= 12
+
+
+def test_render_dir_preview_lines_header_shallow_tree_and_no_lazy_load():
+    import re
+    from collections import OrderedDict
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    console = Console(width=100, height=24, force_terminal=True, color_system=None)
+
+    lazy_calls = 0
+
+    def _lazy_load():
+        nonlocal lazy_calls
+        lazy_calls += 1
+        return [VfsNode(id="never", label="ShouldNotLoad", kind="file")]
+
+    lazy_dir = VfsNode(
+        id="lazy",
+        label="LazyCourse",
+        kind="course",
+        is_dir=True,
+        badge="1141",
+        children_loader=_lazy_load,
+    )
+    sec_kids = [
+        VfsNode(id=f"f{i}", label=f"lecture_{i}.pdf", kind="file", badge="PDF", size=1024 * (i + 1))
+        for i in range(7)
+    ]
+    in_mem_dir = VfsNode(
+        id="sec1",
+        label="Week 1",
+        kind="section",
+        is_dir=True,
+        badge="7 items",
+        children_loader=lambda: sec_kids,
+        meta={"in_memory_children": True},
+    )
+    parent = VfsNode(
+        id="mat",
+        label="materials",
+        kind="dir",
+        is_dir=True,
+        meta={"dir_preview_header": "Line 1\n\nLine 2\n\nLine 3\n\nLine 4\n\nLine 5\n\nLine 6"},
+    )
+    lines = _cli_browser._render_dir_preview_lines(
+        parent,
+        [in_mem_dir, lazy_dir],
+        50,
+        console,
+        OrderedDict(),
+    )
+    plain_lines = [ansi_re.sub("", ln) for ln in lines]
+
+    # Header is capped at 4 lines (3 content + ellipsis) followed by divider.
+    div_idx = next(i for i, ln in enumerate(plain_lines) if ln.startswith("─"))
+    assert div_idx == 4
+    assert plain_lines[div_idx - 1].strip() == "…"
+
+    # Single expandable in-memory section expands all 7 items (scrollable).
+    body = plain_lines[div_idx + 1 :]
+    assert any("Week 1" in ln for ln in body)
+    assert sum(1 for ln in body if "lecture_" in ln) == 7
+    assert any("├─ " in ln and "lecture_0.pdf" in ln for ln in body)
+    assert any("└─ " in ln and "lecture_6.pdf" in ln for ln in body)
+    assert not any("more" in ln for ln in body)
+
+    # Lazy non-cached dir MUST NOT invoke children_loader.
+    assert any("LazyCourse" in ln for ln in body)
+    assert not any("ShouldNotLoad" in ln for ln in body)
+    assert lazy_calls == 0
+
+
+def test_allocate_tree_quotas_and_weighted_multi_dir_preview():
+    import re
+    from collections import OrderedDict
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    # Single expandable directory expands completely even when larger than budget.
+    assert _cli_browser._allocate_tree_quotas([25], budget=6) == [25]
+    assert _cli_browser._allocate_tree_quotas([], budget=10) == []
+
+    # Fits completely within budget -> no truncation.
+    assert _cli_browser._allocate_tree_quotas([4, 3, 2], budget=20) == [4, 3, 2]
+
+    # Exceeds budget -> weighted allocation fills budget exactly, floor 3, no +1 more.
+    counts = [30, 10, 5]
+    alloc = _cli_browser._allocate_tree_quotas(counts, budget=19, min_per_dir=3)
+    used = sum(_cli_browser._tree_rows_used(a, n) for a, n in zip(alloc, counts))
+    assert used == 19
+    assert alloc[0] > alloc[1] >= alloc[2] >= 3
+    for a, n in zip(alloc, counts):
+        assert a != n - 1
+
+    # Very tight budget still respects min_per_dir=3 floor (or total when < 3).
+    tight = _cli_browser._allocate_tree_quotas([10, 10, 2], budget=4, min_per_dir=3)
+    assert tight == [3, 3, 2]
+
+    # Integration with _render_dir_preview_lines(max_rows=20) across 3 dirs (3 dir rows + 17 budget).
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    console = Console(width=100, height=24, force_terminal=True, color_system=None)
+
+    def _mk_dir(did: str, n: int) -> VfsNode:
+        kids = [VfsNode(id=f"{did}:{i}", label=f"{did}_f{i}.pdf", kind="file") for i in range(n)]
+        return VfsNode(
+            id=did,
+            label=did,
+            kind="section",
+            is_dir=True,
+            children_loader=lambda _k=kids: list(_k),
+            meta={"in_memory_children": True},
+        )
+
+    parent = VfsNode(id="mat", label="materials", kind="dir", is_dir=True)
+    dirs = [_mk_dir("big", 20), _mk_dir("mid", 8), _mk_dir("small", 4)]
+    lines = _cli_browser._render_dir_preview_lines(
+        parent, dirs, 50, console, OrderedDict(), max_rows=20
+    )
+    plain = [ansi_re.sub("", ln) for ln in lines]
+    assert len(plain) == 20
+    big_n = sum(1 for ln in plain if "big_f" in ln)
+    mid_n = sum(1 for ln in plain if "mid_f" in ln)
+    small_n = sum(1 for ln in plain if "small_f" in ln)
+    assert big_n > mid_n >= small_n >= 3
+    assert big_n != 19 and mid_n != 7 and small_n != 3
+
+
+def test_build_frame_rows_dir_preview_and_raw_toggle():
+    import re
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    console = Console(width=100, height=20, force_terminal=True, color_system=None)
+
+    ts = 1798171200  # 2026-12-25
+    posts = [
+        VfsNode(
+            id="p1",
+            label="Very important announcement regarding the final exam schedule and room assignments",
+            kind="discussion",
+            badge="TA Wu",
+            timestamp=ts,
+        ),
+        VfsNode(
+            id="p2",
+            label="Homework 3 deadline extended",
+            kind="discussion",
+            badge="Prof. Lin",
+            timestamp=ts,
+        ),
+    ]
+    ann_dir = VfsNode(
+        id="ann",
+        label="announcements",
+        kind="dir",
+        is_dir=True,
+        badge="FORUM",
+        children_loader=lambda: posts,
+    )
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [ann_dir])
+    state = BrowserState(root=root, loader=None)
+    # Sync load root & ann_dir children cache.
+    state.current_entries()
+    ann_dir.load_children()
+
+    rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    frame_plain = ansi_re.sub("", "\n".join(rows))
+    assert "[2 items]" in frame_plain
+    assert "TA Wu 12-25" in frame_plain
+    assert "Prof. Lin 12-25" in frame_plain
+    assert "✦" in frame_plain
+
+    # Toggling raw mode switches back to raw Markdown format_dir_preview text.
+    state.raw_preview = True
+    raw_rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    raw_plain = ansi_re.sub("", "\n".join(raw_rows))
+    assert "[RAW]" in raw_plain
+    assert "# announcements" in raw_plain
+
+
+def test_materials_section_preview_and_nested_folder_tree_export(tmp_path: Path):
+    from e3_sdk._cli_vfs import collect_export_plan
+    from e3_sdk.domains.materials import CourseMaterials, MaterialFile, MaterialItem
+
+    def _mf(name: str, filepath: str, size: int) -> MaterialFile:
+        return MaterialFile(
+            key=f"{filepath}{name}",
+            filename=name,
+            filepath=filepath,
+            url=f"https://e3.example/files{filepath}{name}",
+            size=size,
+            timemodified=1798171200,
+            server_mimetype="application/pdf" if name.endswith(".pdf") else "text/plain",
+            ext=".pdf" if name.endswith(".pdf") else ".txt",
+            kind="pdf" if name.endswith(".pdf") else "text",
+            is_video=False,
+            is_intro_file=False,
+        )
+
+    folder_item = MaterialItem(
+        cmid=201,
+        instance=1,
+        modname="folder",
+        kind="folder",
+        title="Lab Pack",
+        section_id=1,
+        section_name="Week 1",
+        visible=True,
+        description="<p>Read instructions carefully.</p>",
+        afterlink="",
+        url="https://e3.example/mod/folder/view.php?id=201",
+        href="https://e3.example/mod/folder/view.php?id=201",
+        files=[
+            _mf("ch1.pdf", "/week1/slides/", 1024),
+            _mf("hw.pdf", "/week1/", 2048),
+            _mf("readme.txt", "/", 128),
+        ],
+        intro_files=[],
+        dates={},
+        raw_dates=[],
+        timemodified=1798171200,
+    )
+    mats = CourseMaterials(
+        course_id=42,
+        sections=[{"id": 1, "name": "Week 1", "section": 1}],
+        items=[folder_item],
+        folders=[folder_item],
+        resources=[],
+        urls=[],
+        pages=[],
+        labels=[],
+        supervideo_items=[],
+    )
+    client = _FakeClient()
+    mat_root = build_materials_root(client, 42, materials=mats)
+    sections = mat_root.load_children()
+    assert len(sections) == 1
+    sec = sections[0]
+    assert sec.wants_dir_preview() is True
+    assert sec.meta.get("in_memory_children") is True
+
+    sec_items = sec.load_children()
+    assert len(sec_items) == 1
+    folder_node = sec_items[0]
+    assert folder_node.wants_dir_preview() is True
+    assert folder_node.meta.get("in_memory_children") is True
+    assert "Read instructions carefully." in str(folder_node.meta.get("dir_preview_header"))
+
+    # Nested filepath subdirectories are restored as real subdir VfsNodes.
+    top_children = folder_node.load_children()
+    assert [c.label for c in top_children] == ["week1", "readme.txt"]
+    week1 = top_children[0]
+    assert week1.is_dir is True
+    assert week1.kind == "subdir"
+    assert week1.meta.get("in_memory_children") is True
+
+    week1_children = week1.load_children()
+    assert [c.label for c in week1_children] == ["slides", "hw.pdf"]
+    slides = week1_children[0]
+    assert slides.is_dir is True
+    assert [c.label for c in slides.load_children()] == ["ch1.pdf"]
+
+    # Exporting nested subdir or individual file must NOT double-nest paths.
+    plan_week1 = collect_export_plan([week1], tmp_path / "out_sub")
+    rel_week1 = sorted(str(t.dest_path.relative_to(tmp_path / "out_sub")) for t in plan_week1.downloads)
+    assert rel_week1 == ["week1/hw.pdf", "week1/slides/ch1.pdf"]
+
+    plan_folder = collect_export_plan([folder_node], tmp_path / "out_all")
+    rel_folder = sorted(str(t.dest_path.relative_to(tmp_path / "out_all")) for t in plan_folder.downloads)
+    assert rel_folder == [
+        "201_Lab Pack/readme.txt",
+        "201_Lab Pack/week1/hw.pdf",
+        "201_Lab Pack/week1/slides/ch1.pdf",
+    ]

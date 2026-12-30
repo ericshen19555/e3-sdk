@@ -222,11 +222,29 @@ class VfsNode:
     preview_loader: Callable[[], str] | None = None
     export_collector: Callable[[Path], ExportPlan] | None = None
     preload_request: tuple[str, dict[str, Any]] | None = None
+    preload_requests: tuple[tuple[str, dict[str, Any]], ...] = ()
+    auto_preview_children: bool = True
     on_clear: Callable[[], None] | None = None
     meta: dict[str, Any] = field(default_factory=dict)
 
     _children_cache: list[VfsNode] | None = field(default=None, init=False, repr=False)
     _preview_cache: str | None = field(default=None, init=False, repr=False)
+
+    def iter_preload_requests(self) -> list[tuple[str, dict[str, Any]]]:
+        reqs: list[tuple[str, dict[str, Any]]] = []
+        if self.preload_request is not None:
+            reqs.append(self.preload_request)
+        if self.preload_requests:
+            reqs.extend(self.preload_requests)
+        return reqs
+
+    def wants_dir_preview(self) -> bool:
+        return bool(
+            self.is_dir
+            and self.children_loader is not None
+            and self.preview_loader is None
+            and self.auto_preview_children
+        )
 
     def load_children(self, *, refresh: bool = False) -> list[VfsNode]:
         if not self.is_dir or self.children_loader is None:
@@ -239,6 +257,9 @@ class VfsNode:
         if refresh or self._preview_cache is None:
             if self.preview_loader is not None:
                 self._preview_cache = self.preview_loader()
+            elif self.wants_dir_preview():
+                children = self.load_children(refresh=refresh)
+                self._preview_cache = format_dir_preview(self, children)
             else:
                 self._preview_cache = self.default_preview()
         return self._preview_cache
@@ -264,7 +285,58 @@ class VfsNode:
             lines.append(f"- Updated: {_fmt_ts(self.timestamp)}")
         if self.is_dir and self._children_cache is not None:
             lines.append(f"- Items: {len(self._children_cache)}")
+        if self.is_dir and not self.auto_preview_children:
+            lines.extend(["", "_Press Enter to load contents._"])
         return "\n".join(lines)
+
+
+def format_dir_preview(
+    node: VfsNode,
+    children: Sequence[VfsNode],
+    *,
+    max_items: int = 60,
+) -> str:
+    """Render a directory node's inner contents as Markdown for the preview pane."""
+    lines = [f"# {node.label}", ""]
+    header = str(node.meta.get("dir_preview_header") or "").strip()
+    if header:
+        lines.extend([header, ""])
+    if not children:
+        if node.badge and node.badge.upper() != node.label.upper():
+            lines.append(f"_{node.badge} · empty_")
+        else:
+            lines.append("_(empty)_")
+        return "\n".join(lines)
+
+    count_label = "1 item" if len(children) == 1 else f"{len(children)} items"
+    if node.badge and node.badge.upper() != node.label.upper():
+        lines.append(f"_{node.badge} · {count_label}_")
+    else:
+        lines.append(f"_{count_label}_")
+    lines.append("")
+
+    for child in children[:max_items]:
+        name = f"**{child.label}/**" if child.is_dir else child.label
+        parts: list[str] = []
+        if child.badge:
+            parts.append(f"`{child.badge}`")
+        if not child.is_dir and child.size:
+            parts.append(_fmt_size(child.size))
+        if child.timestamp:
+            ts_str = _fmt_ts(child.timestamp)
+            if ts_str and ts_str != "-":
+                parts.append(ts_str[:10])
+        suffix = f" — {' · '.join(parts)}" if parts else ""
+        lines.append(f"- {name}{suffix}")
+
+    if len(children) > max_items:
+        lines.extend(
+            [
+                "",
+                f"_… and {len(children) - max_items} more items (press Enter to browse)_",
+            ]
+        )
+    return "\n".join(lines)
 
 
 def _node_export_dir(node: VfsNode, parent_dir: Path) -> Path:
@@ -455,15 +527,28 @@ def execute_export_plan(
 # Node builders covering everything `archive` crawls + `calendar`
 # ---------------------------------------------------------------------------
 
-def _material_file_node(mf: MaterialFile, *, prefix: str, parent_sub: str = "") -> VfsNode:
-    sub = _safe_rel_subpath(mf.filepath)
-    rel = str(Path(parent_sub) / sub / sanitize_filename(mf.filename)) if parent_sub else str(sub / sanitize_filename(mf.filename))
+def _material_file_node(
+    mf: MaterialFile,
+    *,
+    prefix: str,
+    parent_sub: str = "",
+    use_filepath_sub: bool = True,
+) -> VfsNode:
+    fname = sanitize_filename(mf.filename)
+    if use_filepath_sub:
+        sub = _safe_rel_subpath(mf.filepath)
+        rel = str(Path(parent_sub) / sub / fname) if parent_sub else str(sub / fname)
+    else:
+        rel = str(Path(parent_sub) / fname) if parent_sub else fname
     badge = mf.kind.upper() if mf.kind else "FILE"
     if mf.is_intro_file:
         badge = f"INTRO/{badge}"
 
     def _export(dest_root: Path) -> ExportPlan:
-        dest = dest_root / _safe_rel_subpath(mf.filepath) / sanitize_filename(mf.filename)
+        if use_filepath_sub:
+            dest = dest_root / _safe_rel_subpath(mf.filepath) / fname
+        else:
+            dest = dest_root / fname
         return ExportPlan(
             downloads=[
                 DownloadTask(
@@ -511,6 +596,47 @@ def _material_file_node(mf: MaterialFile, *, prefix: str, parent_sub: str = "") 
             }
         },
     )
+
+
+def _build_folder_tree_nodes(files: Sequence[MaterialFile], *, prefix: str) -> list[VfsNode]:
+    """Build ordered nested subdir VfsNodes from ``MaterialFile.filepath`` segments."""
+    root_bucket: dict[str, Any] = {"dirs": {}, "files": []}
+
+    for mf in files:
+        parts = _safe_rel_subpath(mf.filepath).parts
+        bucket = root_bucket
+        for seg in parts:
+            dirs_map: dict[str, dict[str, Any]] = bucket["dirs"]
+            nxt = dirs_map.get(seg)
+            if nxt is None:
+                nxt = {"dirs": {}, "files": []}
+                dirs_map[seg] = nxt
+            bucket = nxt
+        bucket["files"].append(mf)
+
+    def _materialize(bucket: dict[str, Any], path_parts: tuple[str, ...]) -> list[VfsNode]:
+        out: list[VfsNode] = []
+        for seg, child_bucket in bucket["dirs"].items():
+            child_parts = (*path_parts, seg)
+            sub_children = _materialize(child_bucket, child_parts)
+            count = len(sub_children)
+            out.append(
+                VfsNode(
+                    id=f"{prefix}:subdir:{'/'.join(child_parts)}",
+                    label=seg,
+                    kind="subdir",
+                    is_dir=True,
+                    badge="1 item" if count == 1 else f"{count} items",
+                    rel_path=seg,
+                    children_loader=lambda _c=sub_children: list(_c),
+                    meta={"in_memory_children": True},
+                )
+            )
+        for mf in bucket["files"]:
+            out.append(_material_file_node(mf, prefix=prefix, use_filepath_sub=False))
+        return out
+
+    return _materialize(root_bucket, ())
 
 
 def _material_item_node(
@@ -707,16 +833,32 @@ def _material_item_node(
 
     def _children() -> list[VfsNode]:
         out: list[VfsNode] = []
+        prefix = f"c:{course_id}:m:{item.cmid}"
         if item.intro_files:
             for mf in item.intro_files:
-                out.append(_material_file_node(mf, prefix=f"c:{course_id}:m:{item.cmid}", parent_sub="intro_files"))
-        for mf in item.files:
-            out.append(_material_file_node(mf, prefix=f"c:{course_id}:m:{item.cmid}"))
+                out.append(_material_file_node(mf, prefix=prefix, parent_sub="intro_files"))
+        if any(bool(_safe_rel_subpath(mf.filepath).parts) for mf in item.files):
+            out.extend(_build_folder_tree_nodes(item.files, prefix=prefix))
+        else:
+            for mf in item.files:
+                out.append(_material_file_node(mf, prefix=prefix))
         return out
 
     is_dir = has_children and (item.modname == "folder" or len(item.files) + len(item.intro_files) > 1)
     item_meta: dict[str, Any] = {}
-    if not is_dir and item.modname == "resource" and len(item.files) == 1 and not item.intro_files:
+    if is_dir:
+        item_meta["in_memory_children"] = True
+        header_parts: list[str] = []
+        if item.description:
+            desc_md = html_to_markdown(item.description, base_url=client.base_url).strip()
+            if desc_md:
+                header_parts.append(desc_md)
+        item_url = item.url or item.href
+        if item_url and all(item_url not in p for p in header_parts):
+            header_parts.append(f"URL: {item_url}")
+        if header_parts:
+            item_meta["dir_preview_header"] = "\n".join(header_parts)
+    elif item.modname == "resource" and len(item.files) == 1 and not item.intro_files:
         mf0 = item.files[0]
         item_meta["remote_file"] = {
             "url": mf0.url,
@@ -736,7 +878,7 @@ def _material_item_node(
         timestamp=item.timemodified or None,
         rel_path=item_rel,
         children_loader=_children if has_children else None,
-        preview_loader=_preview_item,
+        preview_loader=None if is_dir else _preview_item,
         export_collector=_export_item,
         preload_request=(
             ("mod_page_get_pages_by_courses", {"courseids": [course_id]})
@@ -786,13 +928,6 @@ def build_materials_root(
             def _sec_children(_items: list[VfsNode] = item_nodes) -> list[VfsNode]:
                 return list(_items)
 
-            def _sec_preview(_sn: str = sec_name, _si: list[Any] = sec_items) -> str:
-                return f"# {_sn}\n\n" + "\n".join(
-                    f"- [{it.kind.upper()}] {it.title}"
-                    + (f" (skipped: {it.skipped_reason})" if it.modname == "supervideo" else "")
-                    for it in _si
-                )
-
             nodes.append(
                 VfsNode(
                     id=f"c:{course_id}:sec:{sec_rel}",
@@ -802,7 +937,7 @@ def build_materials_root(
                     badge=f"{len(item_nodes)} items",
                     rel_path=sec_rel,
                     children_loader=_sec_children,
-                    preview_loader=_sec_preview,
+                    meta={"in_memory_children": True},
                 )
             )
         return nodes
@@ -815,6 +950,10 @@ def build_materials_root(
         badge="MATERIALS",
         rel_path="materials",
         children_loader=_load,
+        preload_requests=(
+            ("core_course_get_contents", {"courseid": int(course_id)}),
+            ("mod_folder_get_folders_by_courses", {"courseids": [int(course_id)]}),
+        ),
         on_clear=_clear,
     )
 
@@ -1001,6 +1140,7 @@ def build_announcements_root(
                     badge=f"{len(dnodes)} posts",
                     rel_path=frel,
                     children_loader=_forum_children,
+                    meta={"in_memory_children": True},
                 )
             )
         return nodes
@@ -1013,6 +1153,11 @@ def build_announcements_root(
         badge="FORUM",
         rel_path="announcements",
         children_loader=_load,
+        preload_request=(
+            ("mod_forum_get_forums_by_courses", {"courseids": [int(course_id)]})
+            if course_id is not None
+            else None
+        ),
     )
 
 
@@ -1207,6 +1352,7 @@ def build_assignments_root(
         badge="ASSIGN",
         rel_path="assignments",
         children_loader=_load,
+        preload_request=("mod_assign_get_assignments", {"courseids": [int(course_id)]}),
     )
 
 
@@ -1340,6 +1486,7 @@ def build_quizzes_root(client: MoodleClient, course_id: int, *, label: str = "qu
         badge="QUIZ",
         rel_path="quizzes",
         children_loader=_load,
+        preload_request=("mod_quiz_get_quizzes_by_courses", {"courseids": [int(course_id)]}),
     )
 
 
@@ -1592,6 +1739,7 @@ def build_grades_overview_root(
         badge="GRADES",
         rel_path="grades",
         children_loader=_load,
+        preload_request=("gradereport_overview_get_course_grades", {}),
     )
 
 
@@ -1895,6 +2043,13 @@ def build_roster_root(client: MoodleClient, course_id: int, *, label: str = "ros
         rel_path="roster",
         children_loader=_load,
         export_collector=_export,
+        preload_requests=(
+            ("core_enrol_get_enrolled_users", {"courseid": int(course_id)}),
+            (
+                "core_grades_get_gradable_users",
+                {"courseid": int(course_id), "groupid": 0, "onlyactive": False},
+            ),
+        ),
         on_clear=cache.clear,
     )
 
@@ -2038,6 +2193,7 @@ def build_teaching_submissions_root(
         is_dir=True,
         badge="TEACHING",
         rel_path="teaching",
+        auto_preview_children=not fetch_statuses,
         children_loader=_load,
         export_collector=_export,
         on_clear=cache.clear,
@@ -2112,8 +2268,24 @@ def build_course_root(client: MoodleClient, course: ParsedCourse) -> VfsNode:
             f"- Code: {course.code or '-'}",
             f"- Archive path: `{archive_rel}`",
         ]
+        roles = state.get("roles") if state.has("roles") else None
         if state.has("roles"):
-            lines.append(f"- Roles: {', '.join(state.get('roles') or []) or '-'}")
+            lines.append(f"- Roles: {', '.join(roles or []) or '-'}")
+        lines.extend(
+            [
+                "",
+                "## Contents",
+                "",
+                "- **materials/** — `MATERIALS`",
+                "- **announcements/** — `FORUM`",
+                "- **assignments/** — `ASSIGN`",
+                "- **quizzes/** — `QUIZ`",
+                "- **grades/** — `GRADES`",
+            ]
+        )
+        if roles and is_teacher_role(roles):
+            lines.append("- **roster/** — `ROSTER`")
+        lines.append("- course.json — `META`")
         return "\n".join(lines) + "\n"
 
     return VfsNode(

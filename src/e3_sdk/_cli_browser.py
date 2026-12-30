@@ -69,6 +69,7 @@ from e3_sdk._cli_vfs import (
     VfsNode,
     collect_export_plan,
     execute_export_plan,
+    format_dir_preview,
 )
 from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import E3Error
@@ -314,6 +315,9 @@ class _AsyncVfsLoader:
                     else:
                         self._dir_results[node.id] = entries
                         self._dir_errors.pop(node.id, None)
+                    if node.wants_dir_preview():
+                        self._prev_results.pop(node.id, None)
+                        self._prev_errors.pop(node.id, None)
                     self._dirty.set()
                 self._preload_cond.notify()
 
@@ -332,23 +336,42 @@ class _AsyncVfsLoader:
                 self._desired_preview = None
                 if self._prev_versions.get(node.id, 0) != version:
                     continue
+                dir_version = self._dir_versions.get(node.id, 0)
                 self._prev_inflight.add(node.id)
+            is_dir_preview = node.wants_dir_preview()
+            loaded_entries: list[VfsNode] | None = None
             payload: PreviewPayload | None = None
             try:
-                text = self._run_with_refresh(
-                    refresh, lambda: node.load_preview(refresh=refresh)
-                )
-                remote_meta = node.meta.get("remote_file")
-                if remote_meta and self._client is not None:
-                    payload = load_remote_file_preview(
-                        self._client,
-                        remote_meta,
-                        fallback_md=text,
-                        temp_cache=self._temp_cache,
-                        caps=self._caps,
-                        refresh=refresh,
+                if is_dir_preview:
+                    cached_entries: list[VfsNode] | None = None
+                    if not refresh:
+                        with self._lock:
+                            if node.id in self._dir_results:
+                                cached_entries = list(self._dir_results[node.id])
+                    if cached_entries is not None:
+                        loaded_entries = cached_entries
+                    else:
+                        loaded_entries = list(
+                            self._run_with_refresh(
+                                refresh, lambda: node.load_children(refresh=refresh)
+                            )
+                        )
+                    text = format_dir_preview(node, loaded_entries)
+                else:
+                    text = self._run_with_refresh(
+                        refresh, lambda: node.load_preview(refresh=refresh)
                     )
-                    text = payload.text
+                    remote_meta = node.meta.get("remote_file")
+                    if remote_meta and self._client is not None:
+                        payload = load_remote_file_preview(
+                            self._client,
+                            remote_meta,
+                            fallback_md=text,
+                            temp_cache=self._temp_cache,
+                            caps=self._caps,
+                            refresh=refresh,
+                        )
+                        text = payload.text
                 err: str | None = None
             except E3Error as exc:
                 text = ""
@@ -370,6 +393,14 @@ class _AsyncVfsLoader:
                         else:
                             self._prev_payloads.pop(node.id, None)
                         self._prev_errors.pop(node.id, None)
+                        if (
+                            is_dir_preview
+                            and loaded_entries is not None
+                            and self._dir_versions.get(node.id, 0) == dir_version
+                            and node.id not in self._dir_inflight
+                        ):
+                            self._dir_results[node.id] = loaded_entries
+                            self._dir_errors.pop(node.id, None)
                     self._dirty.set()
                 self._preload_cond.notify()
 
@@ -687,19 +718,40 @@ class _AsyncVfsLoader:
             self._dir_versions[node.id] = version
             self._dir_results.pop(node.id, None)
             self._dir_errors.pop(node.id, None)
+            if node.wants_dir_preview():
+                self._prev_results.pop(node.id, None)
+                self._prev_errors.pop(node.id, None)
             self._dir_inflight.add(node.id)
             self._dir_queue.put((node, version, refresh))
             self._dirty.set()
 
     def get_preview_state(self, node: VfsNode) -> tuple[str, str]:
-        if node.preview_loader is None:
+        wants_dir = node.wants_dir_preview()
+        if node.preview_loader is None and not wants_dir:
             return ("ready", node.default_preview())
         with self._prev_cond:
             if node.id in self._prev_results:
                 return ("ready", self._prev_results[node.id])
             if node.id in self._prev_errors:
                 return ("error", self._prev_errors[node.id])
-            if node._preview_cache is not None and node.id not in self._prev_inflight:
+            if wants_dir:
+                if node.id in self._dir_results and node.id not in self._dir_inflight:
+                    text = format_dir_preview(node, self._dir_results[node.id])
+                    self._prev_results[node.id] = text
+                    return ("ready", text)
+                if (
+                    node._children_cache is not None
+                    and node.id not in self._dir_inflight
+                    and node.id not in self._prev_inflight
+                ):
+                    text = format_dir_preview(node, node._children_cache)
+                    self._prev_results[node.id] = text
+                    return ("ready", text)
+                if node.id in self._dir_errors and node.id not in self._dir_inflight:
+                    return ("error", f"Preview unavailable: {self._dir_errors[node.id]}")
+                if node.id in self._dir_inflight:
+                    return ("loading", "")
+            elif node._preview_cache is not None and node.id not in self._prev_inflight:
                 return ("ready", node._preview_cache)
             if node.id not in self._prev_inflight:
                 if self._stopped:
@@ -714,8 +766,23 @@ class _AsyncVfsLoader:
         with self._prev_cond:
             return self._prev_payloads.get(node.id)
 
+    def get_preview_dir_children(self, node: VfsNode) -> list[VfsNode] | None:
+        if not node.wants_dir_preview():
+            return None
+        with self._prev_cond:
+            if node.id in self._dir_results and node.id not in self._dir_inflight:
+                return list(self._dir_results[node.id])
+            if (
+                node._children_cache is not None
+                and node.id not in self._dir_inflight
+                and node.id not in self._prev_inflight
+            ):
+                return list(node._children_cache)
+            return None
+
     def request_preview(self, node: VfsNode, *, refresh: bool = True) -> None:
-        if node.preview_loader is None:
+        wants_dir = node.wants_dir_preview()
+        if node.preview_loader is None and not wants_dir:
             return
         with self._prev_cond:
             if self._stopped:
@@ -726,6 +793,10 @@ class _AsyncVfsLoader:
             self._prev_payloads.pop(node.id, None)
             self._prev_errors.pop(node.id, None)
             self._prev_inflight.discard(node.id)
+            if wants_dir and refresh:
+                self._dir_versions[node.id] = self._dir_versions.get(node.id, 0) + 1
+                self._dir_results.pop(node.id, None)
+                self._dir_errors.pop(node.id, None)
             self._desired_preview = (node, version, refresh, time.monotonic())
             self._prev_cond.notify()
             self._dirty.set()
@@ -1023,13 +1094,16 @@ class BrowserState:
         if not entries:
             return
         cur = max(0, min(self.frame.cursor, len(entries) - 1))
-        start = max(0, cur - 5)
-        end = min(len(entries), cur + 6)
-        reqs = [
-            n.preload_request
-            for n in entries[start:end]
-            if n.preload_request is not None
-        ]
+        radius = 2 if entries[cur].is_dir else 5
+        indices: list[int] = [cur]
+        for offset in range(1, radius + 1):
+            if cur + offset < len(entries):
+                indices.append(cur + offset)
+            if cur - offset >= 0:
+                indices.append(cur - offset)
+        reqs: list[tuple[str, dict[str, Any]]] = []
+        for idx in indices:
+            reqs.extend(entries[idx].iter_preload_requests())
         if reqs:
             self.loader.schedule_preload(reqs)
 
@@ -1091,7 +1165,7 @@ class BrowserState:
             self._entries_cache.pop(self.current_node.id, None)
             self._errors.pop(self.current_node.id, None)
             self.loader.request_children(self.current_node, refresh=True)
-            if target is not None and not target.is_dir and target.preview_loader is not None:
+            if target is not None and (target.preview_loader is not None or target.wants_dir_preview()):
                 target.clear_cache()
                 self.loader.request_preview(target, refresh=True)
             self.clamp_cursor()
@@ -1150,6 +1224,16 @@ class BrowserState:
             return None
         target = self.highlighted or self.current_node
         return self.loader.get_preview_payload(target)
+
+    def current_preview_dir_children(self) -> list[VfsNode] | None:
+        target = self.highlighted or self.current_node
+        if not target.wants_dir_preview():
+            return None
+        if self.loader is not None:
+            if hasattr(self.loader, "get_preview_dir_children"):
+                return self.loader.get_preview_dir_children(target)
+            return None
+        return list(target._children_cache) if target._children_cache is not None else None
 
     def current_preview_text(self) -> str:
         target = self.highlighted or self.current_node
@@ -1688,6 +1772,211 @@ def _format_list_row(node: VfsNode, *, is_sel: bool, inner_width: int) -> tuple[
     return chk, name_str, info_str
 
 
+def _format_preview_list_row(
+    child: VfsNode,
+    *,
+    prefix: str,
+    width: int,
+    console: Console,
+) -> str:
+    """Format one single-line right-pane directory entry matching left-pane layout."""
+    info_parts: list[str] = []
+    if child.badge:
+        info_parts.append(child.badge)
+    sz = _fmt_size(child.size)
+    if sz:
+        info_parts.append(sz)
+    dt = _fmt_short_date(child.timestamp)
+    if dt:
+        info_parts.append(dt)
+    info = _sanitize_terminal_text(" ".join(info_parts), multiline=False)
+
+    icon = _node_icon(child)
+    icon_part = f"{icon} "
+    prefix_w = _display_width(prefix)
+    icon_w = _display_width(icon_part)
+    max_info_w = max(0, min(_display_width(info), width // 2, width - prefix_w - icon_w - 4))
+    info_str = _truncate_cells(info, max_info_w) if max_info_w >= 3 else ""
+    info_w = _display_width(info_str)
+    gap_min = 2 if info_w else 0
+    name_budget = max(2, width - prefix_w - icon_w - info_w - gap_min)
+    label = _sanitize_terminal_text(child.label, multiline=False)
+    name_str = _truncate_cells(label, name_budget)
+
+    left_text = f"{icon_part}{name_str}"
+    left_style = "bold cyan" if child.is_dir else ("dim" if not child.downloadable else "")
+    parts: list[str] = []
+    if prefix:
+        parts.append(_style_str(prefix, "dim", console))
+    parts.append(_style_str(left_text, left_style, console))
+    if info_str:
+        left_w = prefix_w + icon_w + _display_width(name_str)
+        pad = max(1, width - left_w - info_w)
+        parts.append(" " * pad)
+        parts.append(_style_str(info_str, "dim", console))
+    return "".join(parts)
+
+
+def _tree_rows_used(shown: int, total: int) -> int:
+    """Return rendered row count for *shown* of *total* children (including +more row)."""
+    return total if shown >= total - 1 else shown + 1
+
+
+def _allocate_tree_quotas(
+    counts: Sequence[int],
+    budget: int,
+    *,
+    min_per_dir: int = 3,
+) -> list[int]:
+    """Allocate visible child counts across expandable directories to fill *budget* rows.
+
+    - A single expandable directory expands fully (scrollable in the preview pane).
+    - Multiple directories receive a floor of *min_per_dir* items, then remaining
+      rows are distributed proportionally to unshown item counts without ever
+      leaving a wasteful ``+1 more`` row.
+    """
+    if not counts:
+        return []
+    if len(counts) == 1:
+        return [counts[0]]
+
+    alloc = [min(n, min_per_dir) for n in counts]
+    for i, n in enumerate(counts):
+        if alloc[i] == n - 1:
+            alloc[i] = n
+
+    used = sum(_tree_rows_used(a, n) for a, n in zip(alloc, counts))
+    while used < budget:
+        unsat = [i for i, (a, n) in enumerate(zip(alloc, counts)) if a < n]
+        if not unsat:
+            break
+        rem = budget - used
+        weights = {i: counts[i] - alloc[i] for i in unsat}
+        total_w = sum(weights.values())
+        exact = {i: rem * weights[i] / total_w for i in unsat}
+        progressed = False
+        for i in unsat:
+            grant = min(counts[i] - alloc[i], int(exact[i]))
+            if grant > 0:
+                alloc[i] += grant
+                if alloc[i] == counts[i] - 1:
+                    alloc[i] = counts[i]
+                progressed = True
+        used = sum(_tree_rows_used(a, n) for a, n in zip(alloc, counts))
+        if used >= budget:
+            break
+        if not progressed:
+            ranked = sorted(
+                unsat,
+                key=lambda i: (exact[i] - int(exact[i]), counts[i] - alloc[i], -i),
+                reverse=True,
+            )
+            stepped = False
+            for i in ranked:
+                if alloc[i] >= counts[i]:
+                    continue
+                cur_rows = _tree_rows_used(alloc[i], counts[i])
+                candidate = counts[i] if alloc[i] >= counts[i] - 2 else alloc[i] + 1
+                new_rows = _tree_rows_used(candidate, counts[i])
+                if used + (new_rows - cur_rows) <= budget:
+                    alloc[i] = candidate
+                    used += new_rows - cur_rows
+                    stepped = True
+                    if used >= budget:
+                        break
+            if not stepped:
+                break
+
+    for i, n in enumerate(counts):
+        if alloc[i] == n - 1:
+            alloc[i] = n
+    return alloc
+
+
+def _render_dir_preview_lines(
+    node: VfsNode,
+    children: Sequence[VfsNode],
+    width: int,
+    console: Console,
+    md_cache: OrderedDict[Any, Any],
+    *,
+    max_rows: int | None = None,
+    min_tree_children: int = 3,
+    max_header_lines: int = 4,
+) -> list[str]:
+    """Render directory preview as compact optional header + list / shallow 2-level tree."""
+    lines: list[str] = []
+    header_md = str(node.meta.get("dir_preview_header") or "").strip()
+    if header_md:
+        try:
+            segs = _render_markdown_lines(header_md, width, console, md_cache)
+            hdr_lines = [_render_segment_line(seg_line, console) for seg_line in segs]
+        except Exception:
+            hdr_lines = _wrap_visual_lines(header_md, width)
+        while hdr_lines and not hdr_lines[-1].strip():
+            hdr_lines.pop()
+        if hdr_lines:
+            if len(hdr_lines) > max_header_lines:
+                hdr_lines = hdr_lines[: max(1, max_header_lines - 1)] + [
+                    _style_str("…", "dim", console)
+                ]
+            lines.extend(hdr_lines)
+            lines.append(_style_str("─" * max(4, width), "dim", console))
+
+    if not children:
+        lines.append(_style_str("(empty)", "dim", console))
+        return lines
+
+    header_rows = len(lines)
+    grandkids_map: dict[int, list[VfsNode]] = {}
+    exp_indices: list[int] = []
+    for idx, child in enumerate(children):
+        if child.is_dir and (
+            child._children_cache is not None or child.meta.get("in_memory_children")
+        ):
+            gk = (
+                child._children_cache
+                if child._children_cache is not None
+                else child.load_children()
+            )
+            if gk:
+                grandkids_map[idx] = list(gk)
+                exp_indices.append(idx)
+
+    pane_rows = max_rows if max_rows is not None else max(12, console.size.height - 8)
+    tree_budget = max(0, pane_rows - header_rows - len(children))
+    quotas = _allocate_tree_quotas(
+        [len(grandkids_map[idx]) for idx in exp_indices],
+        tree_budget,
+        min_per_dir=min_tree_children,
+    )
+    quota_by_idx = dict(zip(exp_indices, quotas))
+
+    for idx, child in enumerate(children):
+        lines.append(
+            _format_preview_list_row(child, prefix="", width=width, console=console)
+        )
+        grandkids = grandkids_map.get(idx)
+        if not grandkids:
+            continue
+        quota = quota_by_idx[idx]
+        shown = grandkids[:quota]
+        has_more = len(grandkids) > quota
+        for g_idx, gk in enumerate(shown):
+            branch = "├─ " if (g_idx < len(shown) - 1 or has_more) else "└─ "
+            lines.append(
+                _format_preview_list_row(
+                    gk, prefix=branch, width=width, console=console
+                )
+            )
+        if has_more:
+            more_txt = _truncate_cells(
+                f"└─ … +{len(grandkids) - quota} more", width
+            )
+            lines.append(_style_str(more_txt, "dim", console))
+    return lines
+
+
 _COLOR_SYSTEM_MAP: dict[str, ColorSystem] | None = None
 if HAS_RICH:
     _COLOR_SYSTEM_MAP = {
@@ -1895,7 +2184,27 @@ def _build_frame_rows(
             return all_lines[state.preview_scroll : state.preview_scroll + inner_h]
 
         if not state.raw_preview:
-            if payload is not None and payload.mode == "pdf" and payload.pdf_path is not None:
+            dir_children = state.current_preview_dir_children()
+            if (
+                dir_children is not None
+                and not preview_text.startswith("Preview unavailable:")
+            ):
+                n_items = len(dir_children)
+                title_badge = (
+                    " [empty]"
+                    if n_items == 0
+                    else (" [1 item]" if n_items == 1 else f" [{n_items} items]")
+                )
+                dir_lines = _render_dir_preview_lines(
+                    target,
+                    dir_children,
+                    preview_content_w,
+                    console,
+                    state._preview_render_cache,
+                    max_rows=inner_h,
+                )
+                rendered_preview = _slice_lines(dir_lines)
+            elif payload is not None and payload.mode == "pdf" and payload.pdf_path is not None:
                 caps = (
                     state.loader._caps
                     if state.loader is not None and hasattr(state.loader, "_caps")
