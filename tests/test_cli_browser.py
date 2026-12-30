@@ -3644,3 +3644,250 @@ def test_request_preview_refresh_clears_dir_inflight():
     finally:
         release.set()
         loader.close()
+
+
+def test_async_refresh_preserves_cursor_scroll_and_page_and_tracks_reorder():
+    import threading
+    import time
+
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    release = threading.Event()
+    started = threading.Event()
+    phase = 0
+
+    def _make_item(nid: str, label: str) -> VfsNode:
+        return VfsNode(
+            id=nid,
+            label=label,
+            kind="file",
+            preview_loader=lambda: "\n".join(f"line {i}" for i in range(60)),
+        )
+
+    items_v1 = [_make_item(f"i{i}", f"Item {i}") for i in range(5)]
+    items_v2 = [_make_item("new0", "New 0"), *items_v1]
+    items_v3 = [n for n in items_v2 if n.id != "i3"]
+
+    def _load_dir() -> list[VfsNode]:
+        nonlocal phase
+        phase += 1
+        if phase == 1:
+            return items_v1
+        started.set()
+        release.wait(timeout=2.0)
+        return items_v2 if phase == 2 else items_v3
+
+    root = VfsNode(id="root", label="root", kind="dir", is_dir=True, children_loader=_load_dir)
+    console = Console(width=100, height=16, force_terminal=True, color_system=None)
+    loader = _cli_browser._AsyncVfsLoader(preview_debounce=0.0, preload_debounce=0.0)
+    try:
+        state = BrowserState(root=root, loader=loader)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and state.is_loading_entries():
+            time.sleep(0.01)
+        state.move(3)
+        state.frame.scroll = 2
+        state.preview_scroll = 12
+        state.pdf_page = 3
+        assert state.highlighted is not None and state.highlighted.id == "i3"
+
+        # 1. Refresh while same item survives (shifted down by new0).
+        state.refresh()
+        assert started.wait(timeout=1.0)
+        # Render during loading must NOT reset cursor, scroll, preview_scroll, or pdf_page.
+        _cli_browser._render_frame(state, console, size=(100, 16))
+        assert state.frame.cursor == 3
+        assert state.frame.scroll == 2
+        assert state.preview_scroll == 12
+        assert state.pdf_page == 3
+
+        release.set()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and state.is_loading_entries():
+            time.sleep(0.01)
+        assert state.highlighted is not None and state.highlighted.id == "i3"
+        assert state.frame.cursor == 4
+        assert state.preview_scroll == 12
+        assert state.pdf_page == 3
+
+        # 2. Refresh when highlighted item disappears -> clamp near old index & reset preview/page.
+        started.clear()
+        release.clear()
+        state.refresh()
+        assert started.wait(timeout=1.0)
+        release.set()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and state.is_loading_entries():
+            time.sleep(0.01)
+        assert state.frame.cursor == 4
+        assert state.highlighted is not None and state.highlighted.id == "i4"
+        assert state.preview_scroll == 0
+        assert state.pdf_page == 1
+    finally:
+        release.set()
+        loader.close()
+
+
+def test_filter_keeps_anchor_on_typing_backspace_and_esc():
+    items = [
+        VfsNode(id=f"n{i}", label=lbl, kind="file", preview_loader=lambda: "line\n" * 30)
+        for i, lbl in enumerate(["Alpha", "Beta", "Gamma", "HW1", "HW2", "HW3", "Omega"])
+    ]
+    root = VfsNode(id="root", label="root", kind="dir", is_dir=True, children_loader=lambda: items)
+    state = BrowserState(root=root)
+    state.move(5)
+    state.preview_scroll = 9
+    state.pdf_page = 2
+    assert state.highlighted is not None and state.highlighted.id == "n5"
+
+    # Typing a matching filter keeps anchor and preview state.
+    state.handle_key("/")
+    state.handle_key("h")
+    state.handle_key("w")
+    assert [n.id for n in state.current_entries()] == ["n3", "n4", "n5"]
+    assert state.highlighted is not None and state.highlighted.id == "n5"
+    assert state.frame.cursor == 2
+    assert state.preview_scroll == 9
+    assert state.pdf_page == 2
+
+    # Pressing ESC clears filter while staying anchored on n5 in full list.
+    state.handle_key("ESC")
+    assert state.frame.filter_query == ""
+    assert state.highlighted is not None and state.highlighted.id == "n5"
+    assert state.frame.cursor == 5
+    assert state.preview_scroll == 9
+    assert state.pdf_page == 2
+
+    # Filtering to 0 matches then ESC restores pre-filter item (n5).
+    state.handle_key("/")
+    state.handle_key("z")
+    state.handle_key("z")
+    assert state.current_entries() == []
+    assert state.preview_scroll == 0
+    assert state.pdf_page == 1
+    state.handle_key("ESC")
+    assert state.highlighted is not None and state.highlighted.id == "n5"
+    assert state.frame.cursor == 5
+
+    # Filtering to another match, then BACKSPACE keeps anchored on the new match.
+    state.handle_key("/")
+    for ch in "bet":
+        state.handle_key(ch)
+    assert state.highlighted is not None and state.highlighted.id == "n1"
+    assert state.preview_scroll == 0
+    state.preview_scroll = 4
+    state.handle_key("BACKSPACE")
+    state.handle_key("BACKSPACE")
+    assert state.highlighted is not None and state.highlighted.id == "n1"
+    assert state.preview_scroll == 4
+    state.handle_key("ESC")
+    assert state.highlighted is not None and state.highlighted.id == "n1"
+    assert state.frame.cursor == 1
+
+
+def test_directory_history_and_filter_dropped_on_navigation():
+    import time
+
+    from e3_sdk import _cli_browser
+
+    sub_items = [VfsNode(id=f"s{i}", label=f"Sub {i}", kind="file") for i in range(6)]
+    sub_dir = VfsNode(
+        id="sub", label="TargetDir", kind="dir", is_dir=True, children_loader=lambda: sub_items
+    )
+    other_dir = VfsNode(
+        id="other", label="OtherDir", kind="dir", is_dir=True, children_loader=lambda: []
+    )
+    parent_items = [
+        VfsNode(id="p0", label="Intro", kind="file"),
+        VfsNode(id="p1", label="Notes", kind="file"),
+        sub_dir,
+        other_dir,
+    ]
+    root = VfsNode(
+        id="root", label="root", kind="dir", is_dir=True, children_loader=lambda: parent_items
+    )
+
+    # Sync check: enter from filtered parent drops filter; back + re-enter restores cursor/scroll.
+    state = BrowserState(root=root)
+    state.handle_key("/")
+    for ch in "tar":
+        state.handle_key(ch)
+    state.handle_key("ENTER")  # finish filtering
+    assert state.highlighted is sub_dir
+    state.handle_key("ENTER")  # enter sub_dir
+    assert state.current_node is sub_dir
+    assert state.frame.filter_query == ""
+
+    state.move(4)
+    state.frame.scroll = 2
+    assert state.highlighted is not None and state.highlighted.id == "s4"
+
+    state.back()
+    assert state.current_node is root
+    assert state.frame.filter_query == ""
+    assert state.highlighted is sub_dir
+    assert state.frame.cursor == 2
+
+    state.enter()
+    assert state.current_node is sub_dir
+    assert state.highlighted is not None and state.highlighted.id == "s4"
+    assert state.frame.cursor == 4
+    assert state.frame.scroll == 2
+
+    # Async re-enter restores saved cursor memory even after async load completes.
+    loader = _cli_browser._AsyncVfsLoader(preview_debounce=0.0, preload_debounce=0.0)
+    try:
+        astate = BrowserState(root=root, loader=loader)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and astate.is_loading_entries():
+            time.sleep(0.01)
+        astate.move(2)
+        astate.enter()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and astate.is_loading_entries():
+            time.sleep(0.01)
+        astate.move(3)
+        astate.frame.scroll = 1
+        astate.back()
+        astate._entries_cache.pop(sub_dir.id, None)
+        astate.enter()
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and astate.is_loading_entries():
+            time.sleep(0.01)
+        assert astate.highlighted is not None and astate.highlighted.id == "s3"
+        assert astate.frame.cursor == 3
+        assert astate.frame.scroll == 1
+    finally:
+        loader.close()
+
+
+def test_swr_entries_prepend_keeps_cursor_anchored():
+    import time
+
+    from e3_sdk import _cli_browser
+
+    v1 = [VfsNode(id=f"a{i}", label=f"A{i}", kind="file") for i in range(4)]
+    v2 = [VfsNode(id="new", label="New", kind="file"), *v1]
+    holder = [v1]
+    root = VfsNode(id="swr_root", label="root", kind="dir", is_dir=True, children_loader=lambda: holder[0])
+
+    loader = _cli_browser._AsyncVfsLoader(preview_debounce=0.0, preload_debounce=0.0)
+    try:
+        state = BrowserState(root=root, loader=loader)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and state.is_loading_entries():
+            time.sleep(0.01)
+        state.move(2)
+        assert state.highlighted is not None and state.highlighted.id == "a2"
+
+        # Simulate background SWR replacing _dir_results with a prepended entry.
+        with loader._lock:
+            loader._dir_results[root.id] = v2
+        entries = state.raw_entries()
+        assert [n.id for n in entries] == ["new", "a0", "a1", "a2", "a3"]
+        assert state.highlighted is not None and state.highlighted.id == "a2"
+        assert state.frame.cursor == 3
+    finally:
+        loader.close()

@@ -893,11 +893,22 @@ def _node_icon(node: VfsNode) -> str:
 
 
 @dataclass
+class _CursorMemory:
+    node_id: str | None = None
+    cursor: int = 0
+    scroll: int = 0
+
+
+@dataclass
 class _Frame:
     node: VfsNode
     cursor: int = 0
     scroll: int = 0
     filter_query: str = ""
+    anchor_id: str | None = None
+    pre_filter_anchor_id: str | None = None
+    pre_filter_cursor: int = 0
+    pre_filter_scroll: int = 0
 
 
 @dataclass
@@ -927,6 +938,8 @@ class BrowserState:
     _clock: Callable[[], float] = field(default=time.monotonic, repr=False)
     _entries_cache: dict[str, list[VfsNode]] = field(default_factory=dict, repr=False)
     _errors: dict[str, str] = field(default_factory=dict, repr=False)
+    _cursor_history: dict[str, _CursorMemory] = field(default_factory=dict, repr=False)
+    _refresh_anchor_id: str | None = field(default=None, repr=False)
     _preview_render_cache: OrderedDict[tuple[str, int, str | None, bool], list[list[Any]]] = field(
         default_factory=OrderedDict, repr=False
     )
@@ -1036,7 +1049,11 @@ class BrowserState:
             if status == "ready":
                 self._errors.pop(node.id, None)
                 prev_cached = self._entries_cache.get(node.id)
+                prev_ids = None if prev_cached is None else [n.id for n in prev_cached]
+                new_ids = [n.id for n in entries]
                 self._entries_cache[node.id] = entries
+                if prev_ids is None or prev_ids != new_ids:
+                    self._reconcile_entries_ready(entries)
                 if prev_cached is None:
                     self._schedule_window_preload(entries)
                 self._clear_completed_refresh_status()
@@ -1044,6 +1061,7 @@ class BrowserState:
             if status == "error":
                 self._errors[node.id] = err or "Failed to load"
                 self._entries_cache[node.id] = []
+                self._refresh_anchor_id = None
                 self._clear_completed_refresh_status()
                 return []
             self._errors.pop(node.id, None)
@@ -1062,20 +1080,47 @@ class BrowserState:
     def current_error(self) -> str | None:
         return self._errors.get(self.current_node.id)
 
-    def current_entries(self) -> list[VfsNode]:
-        items = self.raw_entries()
+    def _filter_entries(self, items: list[VfsNode]) -> list[VfsNode]:
         q = self.frame.filter_query.strip()
         if not q:
             return items
         return [it for it in items if is_subsequence(q, f"{it.label} {it.badge}")]
 
-    def clamp_cursor(self) -> None:
-        entries = self.current_entries()
+    def current_entries(self) -> list[VfsNode]:
+        return self._filter_entries(self.raw_entries())
+
+    def _clamp_cursor_for(self, entries: list[VfsNode]) -> None:
         if not entries:
             self.frame.cursor = 0
             self.frame.scroll = 0
             return
+        if self.frame.anchor_id is not None:
+            if (
+                0 <= self.frame.cursor < len(entries)
+                and entries[self.frame.cursor].id == self.frame.anchor_id
+            ):
+                return
+            for idx, node in enumerate(entries):
+                if node.id == self.frame.anchor_id:
+                    self.frame.cursor = idx
+                    return
         self.frame.cursor = max(0, min(self.frame.cursor, len(entries) - 1))
+        self.frame.anchor_id = entries[self.frame.cursor].id
+
+    def _reconcile_entries_ready(self, raw_items: list[VfsNode]) -> None:
+        entries = self._filter_entries(raw_items)
+        self._clamp_cursor_for(entries)
+        if self._refresh_anchor_id is not None:
+            cur_id = entries[self.frame.cursor].id if entries else None
+            if cur_id != self._refresh_anchor_id:
+                self.preview_scroll = 0
+                self.pdf_page = 1
+            self._refresh_anchor_id = None
+
+    def clamp_cursor(self) -> None:
+        if self.is_loading_entries():
+            return
+        self._clamp_cursor_for(self.current_entries())
 
     @property
     def highlighted(self) -> VfsNode | None:
@@ -1106,42 +1151,85 @@ class BrowserState:
         if reqs:
             self.loader.schedule_preload(reqs)
 
+    def _save_cursor_memory(self, frame: _Frame) -> None:
+        anchor_id = frame.anchor_id
+        if frame is self.frame and not self.is_loading_entries():
+            entries = self.current_entries()
+            if entries and 0 <= frame.cursor < len(entries):
+                anchor_id = entries[frame.cursor].id
+        self._cursor_history[frame.node.id] = _CursorMemory(
+            node_id=anchor_id,
+            cursor=frame.cursor,
+            scroll=frame.scroll,
+        )
+
     def move(self, delta: int) -> None:
         entries = self.current_entries()
         if not entries:
             return
+        self.clamp_cursor()
         new_cursor = max(0, min(len(entries) - 1, self.frame.cursor + delta))
         if new_cursor != self.frame.cursor:
             self.frame.cursor = new_cursor
+            self.frame.anchor_id = entries[new_cursor].id
+            self._refresh_anchor_id = None
             self.preview_scroll = 0
             self.pdf_page = 1
             self._schedule_window_preload(entries)
 
     def jump_top(self) -> None:
-        if self.frame.cursor != 0:
+        entries = self.current_entries()
+        if not entries:
+            return
+        if self.frame.cursor != 0 or self.frame.scroll != 0:
             self.frame.cursor = 0
             self.frame.scroll = 0
+            self.frame.anchor_id = entries[0].id
+            self._refresh_anchor_id = None
             self.preview_scroll = 0
             self.pdf_page = 1
-            self._schedule_window_preload()
+            self._schedule_window_preload(entries)
 
     def jump_bottom(self) -> None:
         entries = self.current_entries()
         if entries:
-            self.frame.cursor = len(entries) - 1
-            self.preview_scroll = 0
-            self.pdf_page = 1
-            self._schedule_window_preload(entries)
+            last = len(entries) - 1
+            if self.frame.cursor != last:
+                self.frame.cursor = last
+                self.frame.anchor_id = entries[last].id
+                self._refresh_anchor_id = None
+                self.preview_scroll = 0
+                self.pdf_page = 1
+                self._schedule_window_preload(entries)
 
     def enter(self) -> None:
         target = self.highlighted
         if target is None:
             return
         if target.is_dir and target.children_loader is not None:
-            self.stack.append(_Frame(node=target))
+            self.frame.anchor_id = target.id
+            self.filtering = False
+            self.frame.filter_query = ""
+            self.clamp_cursor()
+            self._save_cursor_memory(self.frame)
+            mem = self._cursor_history.get(target.id)
+            if mem is not None:
+                self.stack.append(
+                    _Frame(
+                        node=target,
+                        cursor=mem.cursor,
+                        scroll=mem.scroll,
+                        anchor_id=mem.node_id,
+                    )
+                )
+            else:
+                self.stack.append(_Frame(node=target))
             self.preview_scroll = 0
             self.pdf_page = 1
+            self._refresh_anchor_id = None
+            self.clamp_cursor()
             self.expire_status(on_keypress=True)
+            self._schedule_window_preload()
         else:
             # Toggle wide preview for leaf items on Enter/right
             self.wide_preview = not self.wide_preview
@@ -1151,15 +1239,23 @@ class BrowserState:
             self.wide_preview = False
             return
         if len(self.stack) > 1:
+            self._save_cursor_memory(self.frame)
             self.stack.pop()
+            self.filtering = False
+            self.frame.filter_query = ""
+            self.clamp_cursor()
             self.preview_scroll = 0
             self.pdf_page = 1
+            self._refresh_anchor_id = None
             self.expire_status(on_keypress=True)
+            self._schedule_window_preload()
 
     def refresh(self) -> None:
         target = self.highlighted
+        anchor_id = target.id if target is not None else self.frame.anchor_id
+        self.frame.anchor_id = anchor_id
+        self._refresh_anchor_id = anchor_id
         self.current_node.clear_cache()
-        self.pdf_page = 1
         if self.loader is not None:
             self._entries_cache.pop(self.current_node.id, None)
             self._errors.pop(self.current_node.id, None)
@@ -1167,13 +1263,10 @@ class BrowserState:
             if target is not None and (target.preview_loader is not None or target.wants_dir_preview()):
                 target.clear_cache()
                 self.loader.request_preview(target, refresh=True)
-            self.clamp_cursor()
-            self.preview_scroll = 0
             self.set_status("Refreshing...", kind="busy")
             return
-        self.raw_entries(refresh=True)
-        self.clamp_cursor()
-        self.preview_scroll = 0
+        raw_items = self.raw_entries(refresh=True)
+        self._reconcile_entries_ready(raw_items)
         self.set_status("Refreshed.", kind="light")
 
     def toggle_select(self) -> None:
@@ -1272,6 +1365,68 @@ class BrowserState:
             return (None, "Nothing to copy.")
         return (chosen, None)
 
+    def _apply_filter_change(self, new_query: str) -> None:
+        prev = self.highlighted
+        prev_id = prev.id if prev is not None else self.frame.anchor_id
+        self.frame.filter_query = new_query
+        entries = self.current_entries()
+        if entries:
+            matched_idx: int | None = None
+            if prev_id is not None:
+                for idx, node in enumerate(entries):
+                    if node.id == prev_id:
+                        matched_idx = idx
+                        break
+            if matched_idx is not None:
+                self.frame.cursor = matched_idx
+                self.frame.anchor_id = prev_id
+            else:
+                restored_idx: int | None = None
+                if new_query == "" and self.frame.pre_filter_anchor_id is not None:
+                    for idx, node in enumerate(entries):
+                        if node.id == self.frame.pre_filter_anchor_id:
+                            restored_idx = idx
+                            break
+                if restored_idx is not None:
+                    self.frame.cursor = restored_idx
+                    self.frame.scroll = self.frame.pre_filter_scroll
+                    self.frame.anchor_id = self.frame.pre_filter_anchor_id
+                else:
+                    self.frame.cursor = 0
+                    self.frame.scroll = 0
+                    self.frame.anchor_id = entries[0].id
+                if entries[self.frame.cursor].id != prev_id:
+                    self.preview_scroll = 0
+                    self.pdf_page = 1
+                    self._refresh_anchor_id = None
+                    self._schedule_window_preload(entries)
+        else:
+            self.frame.anchor_id = prev_id
+            self.frame.cursor = 0
+            self.frame.scroll = 0
+            if prev is not None:
+                self.preview_scroll = 0
+                self.pdf_page = 1
+                self._refresh_anchor_id = None
+
+    def _clear_filter(self) -> None:
+        prev = self.highlighted
+        target_id = prev.id if prev is not None else self.frame.pre_filter_anchor_id
+        self.filtering = False
+        self.frame.filter_query = ""
+        if target_id is not None:
+            self.frame.anchor_id = target_id
+            if prev is None:
+                self.frame.cursor = self.frame.pre_filter_cursor
+                self.frame.scroll = self.frame.pre_filter_scroll
+        self.clamp_cursor()
+        new_cur = self.highlighted
+        if (new_cur.id if new_cur is not None else None) != (prev.id if prev is not None else None):
+            self.preview_scroll = 0
+            self.pdf_page = 1
+            self._refresh_anchor_id = None
+        self._schedule_window_preload()
+
     def handle_key(self, key: str) -> str | None:
         """Process one decoded key token; return an action name when external I/O is needed."""
         if self.show_help:
@@ -1294,17 +1449,13 @@ class BrowserState:
                 self.clamp_cursor()
                 return None
             if key == "ESC":
-                self.filtering = False
-                self.frame.filter_query = ""
-                self.clamp_cursor()
+                self._clear_filter()
                 return None
             if key == "BACKSPACE":
-                self.frame.filter_query = self.frame.filter_query[:-1]
-                self.frame.cursor = 0
+                self._apply_filter_change(self.frame.filter_query[:-1])
                 return None
             if len(key) == 1 and key.isprintable():
-                self.frame.filter_query += key
-                self.frame.cursor = 0
+                self._apply_filter_change(self.frame.filter_query + key)
                 return None
             return None
 
@@ -1314,12 +1465,16 @@ class BrowserState:
             self.show_help = True
             return None
         if key == "/":
+            if not self.frame.filter_query:
+                cur = self.highlighted
+                self.frame.pre_filter_anchor_id = cur.id if cur is not None else self.frame.anchor_id
+                self.frame.pre_filter_cursor = self.frame.cursor
+                self.frame.pre_filter_scroll = self.frame.scroll
             self.filtering = True
             return None
         if key == "ESC":
             if self.frame.filter_query:
-                self.frame.filter_query = ""
-                self.clamp_cursor()
+                self._clear_filter()
             elif self.wide_preview:
                 self.wide_preview = False
             elif self.status and self.status_kind != "busy":
@@ -2157,6 +2312,7 @@ def _build_frame_rows(
         preview_content_w = _content_budget(right_w)
         right_x = left_w + 1
         target = state.highlighted or state.current_node
+        loading_entries = state.is_loading_entries()
         loading_preview = state.is_loading_preview(target)
         payload = state.current_preview_payload()
         preview_text = state.current_preview_text()
@@ -2178,6 +2334,8 @@ def _build_frame_rows(
             nonlocal total_lines, max_scroll
             total_lines = len(all_lines)
             max_scroll = max(0, total_lines - inner_h)
+            if loading_preview or loading_entries:
+                return all_lines[:inner_h]
             if state.preview_scroll > max_scroll:
                 state.preview_scroll = max_scroll
             return all_lines[state.preview_scroll : state.preview_scroll + inner_h]
@@ -2407,13 +2565,13 @@ def _build_frame_rows(
             left_inner_w = max(12, left_w - 4)  # borders + left/right padding
             entries = state.current_entries()
             state.clamp_cursor()
-            if state.frame.cursor < state.frame.scroll:
-                state.frame.scroll = state.frame.cursor
-            elif state.frame.cursor >= state.frame.scroll + inner_h:
-                state.frame.scroll = state.frame.cursor - inner_h + 1
+            if entries:
+                if state.frame.cursor < state.frame.scroll:
+                    state.frame.scroll = state.frame.cursor
+                elif state.frame.cursor >= state.frame.scroll + inner_h:
+                    state.frame.scroll = state.frame.cursor - inner_h + 1
             window = entries[state.frame.scroll : state.frame.scroll + inner_h]
 
-            loading_entries = state.is_loading_entries()
             list_title_raw = (
                 f"{state.current_node.label} (loading...)"
                 if loading_entries
