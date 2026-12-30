@@ -4147,3 +4147,95 @@ def test_swr_entries_prepend_keeps_cursor_anchored():
         assert state.frame.cursor == 3
     finally:
         loader.close()
+
+
+def test_format_list_row_conditional_checkbox():
+    from e3_sdk import _cli_browser
+
+    dl_node = VfsNode(
+        id="f_dl",
+        label="Lecture01_Introduction_to_Systems_Programming.pdf",
+        kind="file",
+        downloadable=True,
+    )
+    nondl_node = VfsNode(
+        id="f_nodl",
+        label="ExternalVideoModule",
+        kind="file",
+        downloadable=False,
+    )
+
+    chk_hidden_dl, name_hidden_dl, _ = _cli_browser._format_list_row(
+        dl_node, is_sel=False, inner_width=28, show_checkbox=False
+    )
+    chk_shown_dl, name_shown_dl, _ = _cli_browser._format_list_row(
+        dl_node, is_sel=False, inner_width=28, show_checkbox=True
+    )
+    assert chk_hidden_dl == ""
+    assert chk_shown_dl == "[ ]"
+    # Hiding the 3-cell mark + 1-cell gap reclaims 4 display cells for the label.
+    assert _cli_browser._display_width(name_hidden_dl) == _cli_browser._display_width(name_shown_dl) + 4
+
+    chk_hidden_nodl, _, _ = _cli_browser._format_list_row(
+        nondl_node, is_sel=False, inner_width=28, show_checkbox=False
+    )
+    chk_shown_nodl, _, _ = _cli_browser._format_list_row(
+        nondl_node, is_sel=False, inner_width=28, show_checkbox=True
+    )
+    assert chk_hidden_nodl == ""
+    assert chk_shown_nodl == " · "
+
+    # Defensive invariant: a selected item always shows [x].
+    chk_sel, _, _ = _cli_browser._format_list_row(
+        dl_node, is_sel=True, inner_width=28, show_checkbox=False
+    )
+    assert chk_sel == "[x]"
+
+
+def test_build_frame_rows_hides_checkboxes_when_none_selected():
+    import re
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    console = Console(width=100, height=20, force_terminal=True, color_system=None)
+
+    f1 = VfsNode(id="f1", label="Alpha.pdf", kind="file", downloadable=True)
+    f2 = VfsNode(id="f2", label="Beta.pdf", kind="file", downloadable=True)
+    f3 = VfsNode(id="f3", label="Locked.mp4", kind="file", downloadable=False)
+    other = VfsNode(id="other", label="OtherFolderItem.pdf", kind="file", downloadable=True)
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [f1, f2, f3])
+    state = BrowserState(root=root, loader=None)
+    state.current_entries()
+
+    # When nothing is selected: no [ ] / [x] / · and no stray leading space at col 3.
+    rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    body_rows = rows[4:7]
+    for node, row in zip((f1, f2, f3), body_rows, strict=True):
+        plain = ansi_re.sub("", row)
+        assert "[ ]" not in plain
+        assert "[x]" not in plain
+        assert " · " not in plain
+        icon = _cli_browser._node_icon(node)
+        assert f"\x1b[{rows.index(row) + 1};3H{icon} {node.label}" in ansi_re.sub("", row)
+
+    # Selecting an item in the current folder shows [x] / [ ] / ·.
+    state.selected[f1.id] = f1
+    sel_rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    assert "[x]" in ansi_re.sub("", sel_rows[4])
+    assert "[ ]" in ansi_re.sub("", sel_rows[5])
+    assert " · " in ansi_re.sub("", sel_rows[6])
+
+    # Cross-folder / filtered-out selection keeps checkboxes visible globally.
+    state.selected.clear()
+    state.selected[other.id] = other
+    cross_rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    assert "[ ]" in ansi_re.sub("", cross_rows[4])
+    assert "[ ]" in ansi_re.sub("", cross_rows[5])
+    assert " · " in ansi_re.sub("", cross_rows[6])
+
+    state.frame.filter_query = "Beta"
+    filtered_rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    assert "[ ]" in ansi_re.sub("", filtered_rows[4])
+    assert "Beta.pdf" in ansi_re.sub("", filtered_rows[4])

@@ -2131,17 +2131,28 @@ def _format_row_metadata(
     return " ".join(chosen[f] for f in _CANONICAL_META_ORDER if f in chosen)
 
 
-def _format_list_row(node: VfsNode, *, is_sel: bool, inner_width: int) -> tuple[str, str, str]:
+def _format_list_row(
+    node: VfsNode,
+    *,
+    is_sel: bool,
+    inner_width: int,
+    show_checkbox: bool = True,
+) -> tuple[str, str, str]:
     """Format one left-pane row with grapheme-safe truncation and semantic metadata priority."""
-    chk = "[x]" if is_sel else (" · " if not node.downloadable else "[ ]")
+    effective_show = show_checkbox or is_sel
+    if effective_show:
+        chk = "[x]" if is_sel else (" · " if not node.downloadable else "[ ]")
+        mark_w = 3
+        avail = max(4, inner_width - mark_w - 1)
+    else:
+        chk = ""
+        avail = max(4, inner_width)
     icon = _node_icon(node)
     prefix = _node_prefix(node)
     clean_label = _sanitize_terminal_text(node.label, multiline=False)
     full_name = f"{icon} [{prefix}] {clean_label}" if prefix else f"{icon} {clean_label}"
 
-    # Reserve: mark (3) + gap (1) + optional gap/margin before info + info
-    mark_w = 3
-    avail = max(4, inner_width - mark_w - 1)
+    # Reserve: optional mark (3) + gap (1) + optional gap/margin before info + info
     margin_gap = _RIGHT_MARGIN if avail - _RIGHT_MARGIN >= 8 else 0
     name_need = _display_width(full_name)
     info_str = _format_row_metadata(
@@ -2864,14 +2875,18 @@ def _build_frame_rows(
                     is_cur = idx == state.frame.cursor
                     is_sel = node.id in state.selected
                     chk, name_str, info_str = _format_list_row(
-                        node, is_sel=is_sel, inner_width=left_inner_w
+                        node,
+                        is_sel=is_sel,
+                        inner_width=left_inner_w,
+                        show_checkbox=bool(sel_count),
                     )
                     if is_cur:
                         cur_style = "reverse bold cyan"
                         fill_w = max(0, left_w - 4)
+                        cur_text = f"{chk} {name_str}" if chk else name_str
                         parts.append(f"\x1b[{r};3H{_style_str(' ' * fill_w, cur_style, console)}")
                         parts.append(
-                            f"\x1b[{r};3H{_style_str(f'{chk} {name_str}', cur_style, console)}"
+                            f"\x1b[{r};3H{_style_str(cur_text, cur_style, console)}"
                         )
                         if info_str:
                             info_col = max(3, left_w - 1 - _display_width(info_str))
@@ -2894,11 +2909,16 @@ def _build_frame_rows(
                             if is_sel
                             else ("dim" if not node.downloadable else "")
                         )
-                        parts.append(
-                            f"\x1b[{r};3H{_style_str(chk, chk_style, console)}"
-                            " "
-                            f"{_style_str(name_str, name_style, console)}"
-                        )
+                        if chk:
+                            parts.append(
+                                f"\x1b[{r};3H{_style_str(chk, chk_style, console)}"
+                                " "
+                                f"{_style_str(name_str, name_style, console)}"
+                            )
+                        else:
+                            parts.append(
+                                f"\x1b[{r};3H{_style_str(name_str, name_style, console)}"
+                            )
                         if info_str:
                             info_col = max(3, left_w - 1 - _display_width(info_str))
                             if info_col > 3:
