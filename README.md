@@ -180,11 +180,19 @@ Enable the pre-commit upstream monitor hook with:
 git config core.hooksPath .githooks
 ```
 
-Check upstream EM3 whitelist changes manually anytime:
+Check upstream EM3 whitelist changes manually anytime (uses a local clone when `EM3_REPO` is set, otherwise falls back to the GitHub Compare API):
 
 ```sh
 python3 scripts/sync_upstream.py --check --diff
 ```
+
+To raise the GitHub API rate limit (60 → 5,000 req/hr) or point to a local EM3 clone for offline checks, copy `.env.example` to `.env.local` (gitignored) and set `GITHUB_TOKEN` (or `GH_TOKEN`) and/or `EM3_REPO`:
+
+```sh
+cp .env.example .env.local
+```
+
+Shell environment variables override `.env.local`. Pass `--remote` to force the GitHub API check or `--upstream /path/to/EM3` to override the local clone path.
 
 For a Git archive, a persistent local policy can be placed at `.git/e3-archive-policy.toml`:
 

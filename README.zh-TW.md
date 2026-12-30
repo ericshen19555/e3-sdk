@@ -155,8 +155,16 @@ print(f"下載 {report.files_downloaded} 個檔案，建立 {len(report.commits)
 git config core.hooksPath .githooks
 ```
 
-手動檢查上游白名單檔案異動：
+手動檢查上游白名單檔案異動（若有設定 `EM3_REPO` 會優先使用本機 clone，否則自動改用 GitHub Compare API）：
 
 ```sh
 python3 scripts/sync_upstream.py --check --diff
 ```
+
+若要提高 GitHub API 速率上限（60 → 5,000 req/hr），或指定本機 EM3 clone 進行離線檢查，可將 `.env.example` 複製為 `.env.local`（已列入 `.gitignore`）並填入 `GITHUB_TOKEN`（或 `GH_TOKEN`）及／或 `EM3_REPO`：
+
+```sh
+cp .env.example .env.local
+```
+
+Shell 環境變數會覆蓋 `.env.local` 設定；也可透過 `--remote` 強制走 GitHub API，或以 `--upstream /path/to/EM3` 指定本機路徑。

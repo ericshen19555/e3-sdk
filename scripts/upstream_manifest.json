@@ -1,6 +1,5 @@
 {
   "upstream_url": "https://github.com/elvisdragonmao/EM3",
-  "upstream_repo": "/home/eric/Github/others/EM3",
   "pinned_commit": "bca683c05101d1ab11494aab4adf8e5e6ba99d2d",
   "data_files": [
     {
