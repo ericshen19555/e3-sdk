@@ -2852,22 +2852,38 @@ def _build_frame_rows(
                         show_checkbox=bool(sel_count),
                     )
                     if is_cur:
-                        cur_style = "reverse bold cyan"
-                        fill_w = max(0, left_w - 4)
-                        cur_text = f"{chk} {name_str}" if chk else name_str
-                        parts.append(f"\x1b[{r};3H{_style_str(' ' * fill_w, cur_style, console)}")
-                        parts.append(
-                            f"\x1b[{r};4H{_style_str(cur_text, cur_style, console)}"
+                        cur_name_style = (
+                            "bold green"
+                            if is_sel
+                            else ("bold dim" if not node.downloadable else "bold")
                         )
+                        parts.append(f"\x1b[{r};3H{_style_str('▎', 'bold cyan', console)}")
+                        if chk:
+                            cur_chk_style = (
+                                "bold green"
+                                if is_sel
+                                else ("bold dim" if not node.downloadable else "bold cyan")
+                            )
+                            parts.append(
+                                f"\x1b[{r};4H{_style_str(chk, cur_chk_style, console)}"
+                                " "
+                                f"{_style_str(name_str, cur_name_style, console)}"
+                            )
+                        else:
+                            parts.append(
+                                f"\x1b[{r};4H{_style_str(name_str, cur_name_style, console)}"
+                            )
                         if info_str:
                             info_col = max(4, left_w - 1 - _display_width(info_str))
                             if info_col > 4:
                                 parts.append(
-                                    f"\x1b[{r};{info_col - 1}H{_style_str(' ' + info_str, cur_style, console)}"
+                                    f"\x1b[{r};{info_col - 1}H\x1b[0m\x1b[K "
+                                    + _style_str(info_str, "", console)
                                 )
                             else:
                                 parts.append(
-                                    f"\x1b[{r};{info_col}H{_style_str(info_str, cur_style, console)}"
+                                    f"\x1b[{r};{info_col}H\x1b[0m\x1b[K"
+                                    + _style_str(info_str, "", console)
                                 )
                     else:
                         chk_style = (
@@ -2891,8 +2907,8 @@ def _build_frame_rows(
                                 f"\x1b[{r};4H{_style_str(name_str, name_style, console)}"
                             )
                         if info_str:
-                            info_col = max(3, left_w - 1 - _display_width(info_str))
-                            if info_col > 3:
+                            info_col = max(4, left_w - 1 - _display_width(info_str))
+                            if info_col > 4:
                                 parts.append(
                                     f"\x1b[{r};{info_col - 1}H\x1b[0m\x1b[K "
                                     + _style_str(info_str, "dim", console)

@@ -4210,17 +4210,29 @@ def test_build_frame_rows_hides_checkboxes_when_none_selected():
     state = BrowserState(root=root, loader=None)
     state.current_entries()
 
-    # When nothing is selected: no [ ] / [x] / ·, no prefix icons, 1-cell left padding (col 4),
-    # and trailing '/' on directories.
+    # When nothing is selected: no [ ] / [x] / ·, no prefix icons, '▎' cursor bar at col 3
+    # on active row only, text at col 4, and trailing '/' on directories.
     rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
     body_rows = rows[4:7]
-    for node, row in zip((f1, f2, f3), body_rows, strict=True):
+    for idx, (node, row) in enumerate(zip((f1, f2, f3), body_rows, strict=True)):
         plain = ansi_re.sub("", row)
         assert "[ ]" not in plain
         assert "[x]" not in plain
         assert " · " not in plain
+        row_num = 5 + idx
+        if idx == 0:
+            assert f"\x1b[{row_num};3H▎" in plain
+        else:
+            assert "▎" not in plain
         expected_name = f"{node.label}/" if node.is_dir else node.label
-        assert f"\x1b[{rows.index(row) + 1};4H{expected_name}" in plain
+        assert f"\x1b[{row_num};4H{expected_name}" in plain
+
+    # Active row uses left cursor indicator rather than reverse-video ANSI styling.
+    color_console = Console(width=100, height=20, force_terminal=True, color_system="truecolor")
+    color_rows, _ = _cli_browser._build_frame_rows(state, color_console, size=(100, 20))
+    assert "▎" in ansi_re.sub("", color_rows[4])
+    assert "\x1b[7" not in color_rows[4]
+    assert ";7m" not in color_rows[4]
 
     # Selecting an item in the current folder shows [x] / [ ] / · at col 4.
     state.selected[f1.id] = f1
