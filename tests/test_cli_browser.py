@@ -556,6 +556,198 @@ def test_render_rich_respects_terminal_bounds_and_resize(monkeypatch):
         _assert_frame_borders(grid, cols, lines, dual=(cols >= 56))
 
 
+def test_semantic_metadata_priority_and_abbreviations():
+    from e3_sdk import _cli_browser
+
+    # Assignment: LATE prioritizes status over date; TODO prioritizes date over badge.
+    late_assign = VfsNode(
+        id="a1",
+        label="HW3: Linked List Implementation",
+        kind="assignment",
+        badge="LATE",
+        timestamp=1790697600,
+    )
+    todo_assign = VfsNode(
+        id="a2",
+        label="HW4: Binary Trees Implementation",
+        kind="assignment",
+        badge="TODO",
+        timestamp=1790697600,
+    )
+    _, _, late_info = _cli_browser._format_list_row(late_assign, is_sel=False, inner_width=24)
+    _, _, todo_info = _cli_browser._format_list_row(todo_assign, is_sel=False, inner_width=24)
+    assert "LATE" in late_info
+    assert "09-30" in todo_info
+
+    # Submitted assignment abbreviates to SUB when tight while keeping status priority.
+    sub_assign = VfsNode(
+        id="a3",
+        label="HW2: Pointers and Arrays",
+        kind="assignment",
+        badge="SUBMITTED",
+        timestamp=1790697600,
+    )
+    _, _, sub_info = _cli_browser._format_list_row(sub_assign, is_sel=False, inner_width=24)
+    assert sub_info == "SUB"
+
+    # Event: DEADLINE/DUE prioritizes date over badge; USER drops badge when tight.
+    due_ev = VfsNode(
+        id="e1",
+        label="Midterm Exam Preparation",
+        kind="event",
+        badge="DEADLINE",
+        timestamp=1790697600,
+    )
+    user_ev = VfsNode(
+        id="e2",
+        label="Personal Reminder Note",
+        kind="event",
+        badge="USER",
+        timestamp=1790697600,
+    )
+    _, _, due_info = _cli_browser._format_list_row(due_ev, is_sel=False, inner_width=24)
+    _, _, user_info = _cli_browser._format_list_row(user_ev, is_sel=False, inner_width=24)
+    assert "09-30" in due_info
+    assert "USER" not in user_info
+    assert "09-30" in user_info
+
+    # Mail: UNREAD abbreviates to NEW (status priority); READ drops badge when tight.
+    unread_mail = VfsNode(
+        id="m1",
+        label="Re: Grading question for HW3",
+        kind="mail",
+        badge="UNREAD",
+        timestamp=1790697600,
+    )
+    read_mail = VfsNode(
+        id="m2",
+        label="Re: Grading question for HW2",
+        kind="mail",
+        badge="READ",
+        timestamp=1790697600,
+    )
+    _, _, unread_info = _cli_browser._format_list_row(unread_mail, is_sel=False, inner_width=24)
+    _, _, read_info = _cli_browser._format_list_row(read_mail, is_sel=False, inner_width=24)
+    assert "NEW" in unread_info
+    assert "READ" not in read_info
+
+    # Grade and grade_course always preserve score badge even on very narrow rows.
+    grade_item = VfsNode(
+        id="g1",
+        label="115學年度新生啟航線上評量",
+        kind="grade",
+        badge="95.00",
+    )
+    grade_course = VfsNode(
+        id="g2",
+        label="計算機概論與程式設計",
+        kind="grade_course",
+        badge="92.50",
+    )
+    _, _, gi_info = _cli_browser._format_list_row(grade_item, is_sel=False, inner_width=20)
+    _, _, gc_info = _cli_browser._format_list_row(grade_course, is_sel=False, inner_width=20)
+    assert gi_info == "95.00"
+    assert gc_info == "92.50"
+
+    # Discussion prioritizes date and drops long author rather than truncating it.
+    disc = VfsNode(
+        id="d1",
+        label="Midterm Exam Room Assignment",
+        kind="discussion",
+        badge="數位教學中心 楊宗瑋",
+        timestamp=1790697600,
+    )
+    _, _, disc_info = _cli_browser._format_list_row(disc, is_sel=False, inner_width=32)
+    assert disc_info == "09-30"
+    assert "數位" not in disc_info
+
+    # File prioritizes size -> badge -> date.
+    fnode = VfsNode(
+        id="f1",
+        label="Lecture03_Pointers_and_Arrays.pdf",
+        kind="file",
+        badge="PDF",
+        size=4 * 1024 * 1024,
+        timestamp=1790697600,
+    )
+    _, _, file_info = _cli_browser._format_list_row(fnode, is_sel=False, inner_width=26)
+    assert "4.0M" in file_info
+    assert "09-30" not in file_info
+
+    # Low-priority metadata on dir/section/roster drops completely when tight.
+    for kind, label, badge in (
+        ("dir", "announcements", "FORUM"),
+        ("section", "Week 03 - Pointers", "6 items"),
+        ("roster", "113550001 王小明", "student"),
+    ):
+        node = VfsNode(id=f"lp:{kind}", label=label, kind=kind, badge=badge)
+        _, _, lp_info = _cli_browser._format_list_row(node, is_sel=False, inner_width=24)
+        assert lp_info == "", f"expected {kind} metadata to drop when tight, got {lp_info!r}"
+
+
+def test_semantic_metadata_fail_fast_unknown_kind_and_badge():
+    from e3_sdk import _cli_browser
+
+    unknown_kind = VfsNode(id="uk", label="mystery", kind="totally_unknown", badge="X")
+    with pytest.raises(KeyError, match="totally_unknown"):
+        _cli_browser._format_list_row(unknown_kind, is_sel=False, inner_width=40)
+
+    unknown_badge = VfsNode(
+        id="ub",
+        label="HW1",
+        kind="assignment",
+        badge="BOGUS_STATE",
+        timestamp=1790697600,
+    )
+    with pytest.raises(ValueError, match="BOGUS_STATE"):
+        _cli_browser._format_list_row(unknown_badge, is_sel=False, inner_width=40)
+
+
+def test_prefix_option_a_truncation_and_filter():
+    from e3_sdk import _cli_browser
+
+    node = VfsNode(
+        id="ann1",
+        label="Midterm Exam Room Assignment & Rules",
+        kind="discussion",
+        badge="王小明",
+        timestamp=1790697600,
+        meta={"prefix": "計算機概論與程式設計"},
+    )
+    # Wide: full prefix and label fit.
+    _, wide_name, _ = _cli_browser._format_list_row(node, is_sel=False, inner_width=90)
+    assert "[計算機概論與程式設計] Midterm Exam Room Assignment & Rules" in wide_name
+
+    # Medium: prefix is independently capped so the title remains readable.
+    _, med_name, _ = _cli_browser._format_list_row(node, is_sel=False, inner_width=44)
+    assert "[" in med_name and "]" in med_name
+    assert "Midterm" in med_name
+
+    # Short label bonus: leftover width from short title ("HW2") goes back to prefix.
+    short_title = VfsNode(
+        id="cal1",
+        label="HW2",
+        kind="event",
+        badge="DEADLINE",
+        timestamp=1790697600,
+        meta={"prefix": "計算機概論與程式設計"},
+    )
+    _, short_name, _ = _cli_browser._format_list_row(short_title, is_sel=False, inner_width=36)
+    assert short_name.endswith("HW2")
+    assert "計算機" in short_name
+
+    # Ultra-narrow: prefix is hidden so the title can breathe.
+    _, tiny_name, _ = _cli_browser._format_list_row(node, is_sel=False, inner_width=18)
+    assert "[" not in tiny_name
+    assert "Midterm" in tiny_name
+
+    # Filter still matches against the course prefix.
+    root = VfsNode(id="r", label="ann", kind="dir", is_dir=True, children_loader=lambda: [node])
+    state = BrowserState(root=root)
+    state.frame.filter_query = "計算機"
+    assert [n.id for n in state.current_entries()] == ["ann1"]
+
+
 def test_set_input_raw_keep_opost_preserves_onlcr(monkeypatch):
     import termios
 
@@ -3080,7 +3272,7 @@ def test_format_preview_list_row_truncation_and_right_align():
     row = _cli_browser._format_preview_list_row(node, prefix="", width=52, console=console)
     plain = ansi_re.sub("", row)
     assert "…" in plain
-    assert plain.endswith("Prof. Lin 4.0K 12-25")
+    assert plain.endswith("Prof. Lin 12-25")
     assert _cli_browser._display_width(plain) == 52
     assert "\n" not in plain
 

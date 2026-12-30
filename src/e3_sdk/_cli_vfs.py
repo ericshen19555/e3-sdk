@@ -317,7 +317,9 @@ def format_dir_preview(
     lines.append("")
 
     for child in children[:max_items]:
-        name = f"**{child.label}/**" if child.is_dir else child.label
+        prefix = str(child.meta.get("prefix") or "").strip()
+        full_label = f"[{prefix}] {child.label}" if prefix else child.label
+        name = f"**{full_label}/**" if child.is_dir else full_label
         parts: list[str] = []
         if child.badge:
             parts.append(f"`{child.badge}`")
@@ -1027,7 +1029,8 @@ def _discussion_to_md(
 def _discussion_node(client: MoodleClient, disc: dict[str, Any], *, prefix: str, show_course: bool = False) -> VfsNode:
     disc_id = int(disc.get("discussion") or disc.get("id") or 0)
     subject = str(disc.get("subject") or disc.get("name") or f"discussion_{disc_id}").strip()
-    label = f"[{disc['course_name']}] {subject}" if show_course and disc.get("course_name") else subject
+    course_prefix = str(disc.get("course_name") or "").strip() if show_course else ""
+    label = subject
     ts = int(disc.get("post_time") or disc.get("timestart") or disc.get("created") or 0) or None
     posts_cache = _ClosureCache()
 
@@ -1079,6 +1082,7 @@ def _discussion_node(client: MoodleClient, disc: dict[str, Any], *, prefix: str,
         export_collector=_export,
         preload_request=preload_req,
         on_clear=posts_cache.clear,
+        meta={"prefix": course_prefix} if course_prefix else {},
     )
 
 
@@ -1807,6 +1811,7 @@ def build_grades_overview_root(
                 include_categories=include_categories,
                 label=cname,
             )
+            node.kind = "grade_course"
             node.badge = grade
             node.rel_path = _safe_segment(cname, f"course_{cid_int}")
             nodes.append(node)
@@ -1991,10 +1996,22 @@ def build_calendar_root(
                     ]
                 )
 
+            cal_meta: dict[str, Any] = {
+                "batch_export": _make_batch_export_meta(
+                    kind="calendar",
+                    group_id="calendar",
+                    title=label,
+                    stem="calendar",
+                    record=ev,
+                    to_md=lambda recs: _calendar_to_md(label, recs, base_url=client.base_url),
+                )
+            }
+            if cname != "-":
+                cal_meta["prefix"] = cname
             nodes.append(
                 VfsNode(
                     id=f"cal:{idx}",
-                    label=f"[{cname}] {title}" if cname != "-" else title,
+                    label=title,
                     kind="event",
                     is_dir=False,
                     badge=kind.upper(),
@@ -2002,16 +2019,7 @@ def build_calendar_root(
                     downloadable=True,
                     preview_loader=_preview,
                     export_collector=_cal_export,
-                    meta={
-                        "batch_export": _make_batch_export_meta(
-                            kind="calendar",
-                            group_id="calendar",
-                            title=label,
-                            stem="calendar",
-                            record=ev,
-                            to_md=lambda recs: _calendar_to_md(label, recs, base_url=client.base_url),
-                        )
-                    },
+                    meta=cal_meta,
                 )
             )
         return nodes

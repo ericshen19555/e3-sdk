@@ -123,6 +123,9 @@ _DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads"
 _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _PREVIEW_CACHE_MAX = 32
 _RIGHT_MARGIN = 2
+_PREFIX_MAX_CELLS = 14
+_PREFIX_MIN_BLOCK_W = 6
+_PREFIX_MIN_TOTAL_W = 16
 _STATUS_LIGHT_TTL = 3.0
 _STATUS_STICKY_MAX_TTL = 12.0
 
@@ -1084,7 +1087,7 @@ class BrowserState:
         q = self.frame.filter_query.strip()
         if not q:
             return items
-        return [it for it in items if is_subsequence(q, f"{it.label} {it.badge}")]
+        return [it for it in items if is_subsequence(q, f"{_node_full_label(it)} {it.badge}")]
 
     def current_entries(self) -> list[VfsNode]:
         return self._filter_entries(self.raw_entries())
@@ -1896,34 +1899,252 @@ def _truncate_cells(text: str, width: int) -> str:
     return "".join(parts) + "…"
 
 
+@dataclass(frozen=True)
+class _StatusBadgeRule:
+    short: str
+    priority: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _MetaPolicy:
+    priority: tuple[str, ...]
+    min_name_w: int
+    max_info_ratio: float
+    drop_on_tight: bool = False
+    preserve_badge: bool = False
+    no_truncate_badge: bool = False
+    enum_badges: bool = False
+
+
+_STATUS_BADGE_RULES: dict[str, dict[str, _StatusBadgeRule]] = {
+    "assignment": {
+        "LATE": _StatusBadgeRule("LATE", ("badge", "date")),
+        "GRADED": _StatusBadgeRule("GRD", ("badge", "date")),
+        "SUBMITTED": _StatusBadgeRule("SUB", ("badge", "date")),
+        "CLOSED": _StatusBadgeRule("CLSD", ("badge", "date")),
+        "TODO": _StatusBadgeRule("TODO", ("date", "badge")),
+        "UPCOMING": _StatusBadgeRule("UPCM", ("date", "badge")),
+    },
+    "quiz": {
+        "GRADED": _StatusBadgeRule("GRD", ("badge", "date")),
+        "SUBMITTED": _StatusBadgeRule("SUB", ("badge", "date")),
+        "CLOSED": _StatusBadgeRule("CLSD", ("badge", "date")),
+        "TODO": _StatusBadgeRule("TODO", ("date", "badge")),
+        "UPCOMING": _StatusBadgeRule("UPCM", ("date", "badge")),
+    },
+    "attempt": {
+        "OVERDUE": _StatusBadgeRule("OVRD", ("badge", "date")),
+        "INPROGRESS": _StatusBadgeRule("WIP", ("badge", "date")),
+        "FINISHED": _StatusBadgeRule("FIN", ("badge", "date")),
+        "ABANDONED": _StatusBadgeRule("ABND", ("badge", "date")),
+        "-": _StatusBadgeRule("", ("date",)),
+    },
+    "event": {
+        "GRADING": _StatusBadgeRule("GRD", ("badge", "date")),
+        "GRADINGDUE": _StatusBadgeRule("GRD", ("badge", "date")),
+        "DEADLINE": _StatusBadgeRule("DUE", ("date", "badge")),
+        "DUE": _StatusBadgeRule("DUE", ("date", "badge")),
+        "CLOSE": _StatusBadgeRule("END", ("date", "badge")),
+        "OPEN": _StatusBadgeRule("OPEN", ("date", "badge")),
+        "EXPECTCOMPLETIONON": _StatusBadgeRule("COMP", ("date", "badge")),
+        "USER": _StatusBadgeRule("", ("date", "badge")),
+        "COURSE": _StatusBadgeRule("", ("date", "badge")),
+        "SITE": _StatusBadgeRule("", ("date", "badge")),
+        "CATEGORY": _StatusBadgeRule("", ("date", "badge")),
+        "GROUP": _StatusBadgeRule("", ("date", "badge")),
+        "-": _StatusBadgeRule("", ("date",)),
+    },
+    "mail": {
+        "UNREAD": _StatusBadgeRule("NEW", ("badge", "date")),
+        "READ": _StatusBadgeRule("", ("date", "badge")),
+    },
+    "submission": {
+        "MISSING": _StatusBadgeRule("MISS", ("badge",)),
+        "SUBMITTED": _StatusBadgeRule("SUB", ("badge",)),
+    },
+}
+
+_META_POLICIES: dict[str, _MetaPolicy] = {
+    "grade": _MetaPolicy(("badge",), min_name_w=8, max_info_ratio=0.50, preserve_badge=True),
+    "grade_course": _MetaPolicy(("badge",), min_name_w=8, max_info_ratio=0.50, preserve_badge=True),
+    "assignment": _MetaPolicy(("badge", "date"), min_name_w=12, max_info_ratio=0.45, enum_badges=True),
+    "quiz": _MetaPolicy(("badge", "date"), min_name_w=12, max_info_ratio=0.45, enum_badges=True),
+    "attempt": _MetaPolicy(("badge", "date"), min_name_w=10, max_info_ratio=0.45, enum_badges=True),
+    "event": _MetaPolicy(("date", "badge"), min_name_w=12, max_info_ratio=0.45, enum_badges=True),
+    "mail": _MetaPolicy(("badge", "date"), min_name_w=12, max_info_ratio=0.45, enum_badges=True),
+    "submission": _MetaPolicy(("badge",), min_name_w=12, max_info_ratio=0.45, enum_badges=True),
+    "discussion": _MetaPolicy(("date", "badge"), min_name_w=14, max_info_ratio=0.40, no_truncate_badge=True),
+    "file": _MetaPolicy(("size", "badge", "date"), min_name_w=12, max_info_ratio=0.48),
+    "resource": _MetaPolicy(("size", "badge", "date"), min_name_w=12, max_info_ratio=0.48),
+    "video": _MetaPolicy(("size", "badge", "date"), min_name_w=12, max_info_ratio=0.48),
+    "folder": _MetaPolicy(("badge", "size", "date"), min_name_w=12, max_info_ratio=0.45),
+    "supervideo": _MetaPolicy(("badge", "date"), min_name_w=14, max_info_ratio=0.38),
+    "page": _MetaPolicy(("size", "date", "badge"), min_name_w=12, max_info_ratio=0.50),
+    "url": _MetaPolicy(("date", "badge"), min_name_w=14, max_info_ratio=0.38),
+    "other": _MetaPolicy(("date", "badge"), min_name_w=14, max_info_ratio=0.38),
+    "course": _MetaPolicy(("badge",), min_name_w=14, max_info_ratio=0.35),
+    "section": _MetaPolicy(("badge",), min_name_w=16, max_info_ratio=0.35, drop_on_tight=True),
+    "subdir": _MetaPolicy(("badge",), min_name_w=16, max_info_ratio=0.35, drop_on_tight=True),
+    "forum": _MetaPolicy(("badge",), min_name_w=16, max_info_ratio=0.35, drop_on_tight=True),
+    "roster": _MetaPolicy(("badge",), min_name_w=16, max_info_ratio=0.35, drop_on_tight=True),
+    "dir": _MetaPolicy(("badge",), min_name_w=16, max_info_ratio=0.35, drop_on_tight=True),
+    "root": _MetaPolicy(("badge",), min_name_w=16, max_info_ratio=0.35, drop_on_tight=True),
+    "meta": _MetaPolicy(("badge",), min_name_w=16, max_info_ratio=0.35, drop_on_tight=True),
+}
+
+_CANONICAL_META_ORDER: tuple[str, ...] = ("badge", "size", "date")
+
+
+def _node_prefix(node: VfsNode) -> str:
+    return _sanitize_terminal_text(str(node.meta.get("prefix") or ""), multiline=False).strip()
+
+
+def _node_full_label(node: VfsNode) -> str:
+    prefix = _node_prefix(node)
+    return f"[{prefix}] {node.label}" if prefix else node.label
+
+
+def _format_name_with_prefix(icon: str, label: str, prefix: str, budget: int) -> str:
+    """Format ``[icon ]label`` or ``[icon ][prefix] label`` with independent prefix capping."""
+    clean_label = _sanitize_terminal_text(label, multiline=False)
+    icon_part = f"{icon} " if icon else ""
+    if not prefix:
+        return _truncate_cells(f"{icon_part}{clean_label}", budget)
+
+    icon_w = _display_width(icon_part)
+    text_budget = budget - icon_w
+    if text_budget <= 0:
+        return _truncate_cells(icon_part.rstrip(), budget)
+
+    full = f"[{prefix}] {clean_label}"
+    if _display_width(full) <= text_budget:
+        return f"{icon_part}{full}"
+
+    max_prefix_block = min(_PREFIX_MAX_CELLS, max(_PREFIX_MIN_BLOCK_W, text_budget // 3))
+    label_w = _display_width(clean_label)
+    min_label_w = min(label_w, max(6, text_budget - max_prefix_block - 1))
+    prefix_inner_budget = text_budget - min_label_w - 3  # "[", "]", " "
+    if prefix_inner_budget < 2:
+        return _truncate_cells(f"{icon_part}{clean_label}", budget)
+    if text_budget < _PREFIX_MIN_TOTAL_W and label_w > min_label_w:
+        return _truncate_cells(f"{icon_part}{clean_label}", budget)
+
+    prefix_str = _truncate_cells(prefix, prefix_inner_budget)
+    used_prefix = _display_width(prefix_str) + 3
+    label_budget = max(1, text_budget - used_prefix)
+    label_str = _truncate_cells(clean_label, label_budget)
+    return f"{icon_part}[{prefix_str}] {label_str}"
+
+
+def _format_row_metadata(
+    node: VfsNode,
+    *,
+    avail: int,
+    name_need: int,
+    margin_gap: int,
+) -> str:
+    """Select and abbreviate right-pane metadata according to semantic kind/status rules."""
+    policy = _META_POLICIES.get(node.kind)
+    if policy is None:
+        raise KeyError(f"Unknown VfsNode kind for metadata layout: {node.kind!r}")
+
+    badge = _sanitize_terminal_text(node.badge, multiline=False).strip() if node.badge else ""
+    size = _sanitize_terminal_text(_fmt_size(node.size), multiline=False).strip()
+    date = _sanitize_terminal_text(_fmt_short_date(node.timestamp), multiline=False).strip()
+    fields = {"badge": badge, "size": size, "date": date}
+
+    if policy.enum_badges and badge:
+        rule = _STATUS_BADGE_RULES[node.kind].get(badge.upper())
+        if rule is None:
+            raise ValueError(
+                f"Unknown {node.kind!r} badge for metadata layout: {badge!r}"
+            )
+        priority = rule.priority
+        short_badge = rule.short
+    else:
+        priority = policy.priority
+        if policy.preserve_badge and "(hidden)" in badge:
+            short_badge = badge.replace("(hidden)", "(hid)")
+        else:
+            short_badge = badge
+
+    full_info = " ".join(v for v in (badge, size, date) if v)
+    if not full_info:
+        return ""
+    if name_need + 1 + margin_gap + _display_width(full_info) <= avail:
+        return full_info
+
+    if policy.drop_on_tight and name_need > avail - margin_gap:
+        return ""
+
+    max_info_w = min(
+        int(avail * policy.max_info_ratio),
+        max(0, avail - policy.min_name_w - 1 - margin_gap),
+    )
+    if policy.preserve_badge and badge:
+        max_info_w = max(max_info_w, min(_display_width(short_badge or badge), avail // 2))
+
+    if max_info_w < 3:
+        if policy.preserve_badge and badge and max_info_w >= 1:
+            return _truncate_cells(short_badge or badge, max_info_w)
+        return ""
+
+    chosen: dict[str, str] = {}
+    chosen_w = 0
+    for field_name in priority:
+        val = fields[field_name]
+        if not val:
+            continue
+        if field_name == "badge" and policy.enum_badges:
+            if not short_badge:
+                candidates: list[str] = []
+            elif short_badge != val:
+                candidates = [val, short_badge]
+            else:
+                candidates = [val]
+        elif field_name == "badge" and policy.preserve_badge:
+            candidates = [val, short_badge] if short_badge and short_badge != val else [val]
+        else:
+            candidates = [val]
+
+        sep = 1 if chosen else 0
+        for cand in candidates:
+            cand_w = _display_width(cand)
+            if chosen_w + sep + cand_w <= max_info_w:
+                chosen[field_name] = cand
+                chosen_w += sep + cand_w
+                break
+
+    if not chosen:
+        if policy.preserve_badge and badge:
+            return _truncate_cells(short_badge or badge, max_info_w)
+        return ""
+
+    return " ".join(chosen[f] for f in _CANONICAL_META_ORDER if f in chosen)
+
+
 def _format_list_row(node: VfsNode, *, is_sel: bool, inner_width: int) -> tuple[str, str, str]:
-    """Format one left-pane row with grapheme-safe truncation and right-margin breathing room."""
+    """Format one left-pane row with grapheme-safe truncation and semantic metadata priority."""
     chk = "[x]" if is_sel else (" · " if not node.downloadable else "[ ]")
     icon = _node_icon(node)
-    info_parts = []
-    if node.badge:
-        info_parts.append(node.badge)
-    sz = _fmt_size(node.size)
-    if sz:
-        info_parts.append(sz)
-    dt = _fmt_short_date(node.timestamp)
-    if dt:
-        info_parts.append(dt)
-    info = _sanitize_terminal_text(" ".join(info_parts), multiline=False)
+    prefix = _node_prefix(node)
+    clean_label = _sanitize_terminal_text(node.label, multiline=False)
+    full_name = f"{icon} [{prefix}] {clean_label}" if prefix else f"{icon} {clean_label}"
 
     # Reserve: mark (3) + gap (1) + optional gap/margin before info + info
     mark_w = 3
     avail = max(4, inner_width - mark_w - 1)
     margin_gap = _RIGHT_MARGIN if avail - _RIGHT_MARGIN >= 8 else 0
-    max_info_w = max(0, min(_display_width(info), avail // 2))
-    info_str = _truncate_cells(info, max_info_w) if max_info_w >= 3 else ""
+    name_need = _display_width(full_name)
+    info_str = _format_row_metadata(
+        node, avail=avail, name_need=name_need, margin_gap=margin_gap
+    )
     info_w = _display_width(info_str)
     if info_w:
         name_w = max(2, avail - info_w - 1 - margin_gap)
     else:
         name_w = max(2, avail - margin_gap)
-    label = _sanitize_terminal_text(node.label, multiline=False)
-    name_str = _truncate_cells(f"{icon} {label}", name_w)
+    name_str = _format_name_with_prefix(icon, node.label, prefix, name_w)
     return chk, name_str, info_str
 
 
@@ -1935,28 +2156,22 @@ def _format_preview_list_row(
     console: Console,
 ) -> str:
     """Format one single-line right-pane directory entry matching left-pane layout."""
-    info_parts: list[str] = []
-    if child.badge:
-        info_parts.append(child.badge)
-    sz = _fmt_size(child.size)
-    if sz:
-        info_parts.append(sz)
-    dt = _fmt_short_date(child.timestamp)
-    if dt:
-        info_parts.append(dt)
-    info = _sanitize_terminal_text(" ".join(info_parts), multiline=False)
-
     icon = _node_icon(child)
     icon_part = f"{icon} "
     prefix_w = _display_width(prefix)
     icon_w = _display_width(icon_part)
-    max_info_w = max(0, min(_display_width(info), width // 2, width - prefix_w - icon_w - 4))
-    info_str = _truncate_cells(info, max_info_w) if max_info_w >= 3 else ""
+    course_prefix = _node_prefix(child)
+    clean_label = _sanitize_terminal_text(child.label, multiline=False)
+    avail = max(4, width - prefix_w)
+    full_text = f"[{course_prefix}] {clean_label}" if course_prefix else clean_label
+    name_need = icon_w + _display_width(full_text)
+    info_str = _format_row_metadata(
+        child, avail=avail, name_need=name_need, margin_gap=1
+    )
     info_w = _display_width(info_str)
     gap_min = 2 if info_w else 0
     name_budget = max(2, width - prefix_w - icon_w - info_w - gap_min)
-    label = _sanitize_terminal_text(child.label, multiline=False)
-    name_str = _truncate_cells(label, name_budget)
+    name_str = _format_name_with_prefix("", child.label, course_prefix, name_budget)
 
     left_text = f"{icon_part}{name_str}"
     left_style = "bold cyan" if child.is_dir else ("dim" if not child.downloadable else "")
@@ -2533,7 +2748,7 @@ def _build_frame_rows(
         if rendered_preview is None:
             rendered_preview = _slice_lines(_wrap_visual_lines(preview_text, preview_content_w))
 
-        raw_preview_title = f"Preview: {target.label}"
+        raw_preview_title = f"Preview: {_node_full_label(target)}"
         if state.raw_preview:
             raw_preview_title += " [RAW]"
         elif title_badge:
@@ -3294,7 +3509,7 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
         for idx, node in enumerate(entries, start=1):
             mark = "*" if node.id in state.selected else " "
             tag = f"[{node.badge}]" if node.badge else ""
-            print(f"  {mark} [{idx}] {node.label} {tag}")
+            print(f"  {mark} [{idx}] {_node_full_label(node)} {tag}")
         if state.status:
             print(f"  ({state.status})")
             state.clear_status()
