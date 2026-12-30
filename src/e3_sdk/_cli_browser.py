@@ -123,6 +123,14 @@ _DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads"
 _SPINNER_FRAMES: tuple[str, ...] = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _PREVIEW_CACHE_MAX = 32
 _RIGHT_MARGIN = 2
+# Dual-pane width thresholds (tune here):
+# - Wide: left = int(term_w * _LEFT_RATIO), right = term_w - left
+# - Medium (term_w < _LEFT_MIN_WIDTH / _LEFT_RATIO): left stops shrinking at _LEFT_MIN_WIDTH; only right shrinks
+# - Narrow (term_w < _LEFT_MIN_WIDTH + _RIGHT_MIN_WIDTH): right pane disappears; single full-width list pane
+_LEFT_RATIO = 0.45
+_LEFT_MIN_WIDTH = 32
+_RIGHT_MIN_WIDTH = 24
+_DUAL_PANE_MIN_WIDTH = _LEFT_MIN_WIDTH + _RIGHT_MIN_WIDTH  # 56
 _PREFIX_MAX_CELLS = 14
 _PREFIX_MIN_BLOCK_W = 6
 _PREFIX_MIN_TOTAL_W = 16
@@ -2430,6 +2438,22 @@ def _box_bottom_row(
     )
 
 
+def _compute_pane_widths(
+    term_w: int,
+    *,
+    wide_preview: bool,
+    show_help: bool,
+) -> tuple[int, int]:
+    """Return ``(left_w, right_w)`` using two-stage shrinking before hiding preview."""
+    if wide_preview or show_help:
+        return 0, term_w
+    if term_w < _DUAL_PANE_MIN_WIDTH:
+        return term_w, 0
+    left_w = max(_LEFT_MIN_WIDTH, int(term_w * _LEFT_RATIO))
+    right_w = term_w - left_w
+    return left_w, right_w
+
+
 def _build_frame_rows(
     state: BrowserState,
     console: Console,
@@ -2449,12 +2473,9 @@ def _build_frame_rows(
     body_h = max(6, term_h - header_h - footer_h)
     inner_h = max(4, body_h - 2)  # top + bottom panel border
 
-    if state.wide_preview or state.show_help or term_w < 56:
-        left_w = 0
-        right_w = term_w
-    else:
-        left_w = max(24, int(term_w * 0.45))
-        right_w = term_w - left_w
+    left_w, right_w = _compute_pane_widths(
+        term_w, wide_preview=state.wide_preview, show_help=state.show_help
+    )
 
     state._kitty_overlay = ""
     rows: list[str] = []
@@ -2468,7 +2489,7 @@ def _build_frame_rows(
         header_suffix_parts.append(f"[/{clean_filter}{'_' if state.filtering else ''}]")
     if sel_count:
         header_suffix_parts.append(f"[{sel_count} selected]")
-    if state.update_notice and term_w >= 56:
+    if state.update_notice and term_w >= _DUAL_PANE_MIN_WIDTH:
         header_suffix_parts.append(_sanitize_terminal_text(state.update_notice, multiline=False))
     header_suffix = "  ".join(header_suffix_parts)
     header_inner_w = _content_budget(term_w)
@@ -2524,213 +2545,161 @@ def _build_frame_rows(
             + _box_bottom_row(body_bot_row, 1, term_w, "magenta", console)
         )
     else:
-        preview_content_w = _content_budget(right_w)
-        right_x = left_w + 1
-        target = state.highlighted or state.current_node
         loading_entries = state.is_loading_entries()
-        loading_preview = state.is_loading_preview(target)
-        payload = state.current_preview_payload()
-        preview_text = state.current_preview_text()
         rendered_preview: list[str] | None = None
-        total_lines = 0
-        max_scroll = 0
-        title_badge = ""
+        raw_preview_title = ""
+        if right_w > 0:
+            preview_content_w = _content_budget(right_w)
+            right_x = left_w + 1
+            target = state.highlighted or state.current_node
+            loading_preview = state.is_loading_preview(target)
+            payload = state.current_preview_payload()
+            preview_text = state.current_preview_text()
+            rendered_preview = None
+            total_lines = 0
+            max_scroll = 0
+            title_badge = ""
 
-        def _md_lines(text_val: str) -> list[str]:
-            try:
-                segs = _render_markdown_lines(
-                    text_val, preview_content_w, console, state._preview_render_cache
-                )
-                return [_render_segment_line(seg_line, console) for seg_line in segs]
-            except Exception:
-                return _wrap_visual_lines(text_val, preview_content_w)
-
-        def _slice_lines(all_lines: list[str]) -> list[str]:
-            nonlocal total_lines, max_scroll
-            total_lines = len(all_lines)
-            max_scroll = max(0, total_lines - inner_h)
-            if loading_preview or loading_entries:
-                return all_lines[:inner_h]
-            if state.preview_scroll > max_scroll:
-                state.preview_scroll = max_scroll
-            return all_lines[state.preview_scroll : state.preview_scroll + inner_h]
-
-        if not state.raw_preview:
-            dir_children = state.current_preview_dir_children()
-            if loading_preview:
-                rendered_preview = _slice_lines(_md_lines(preview_text))
-            elif (
-                dir_children is not None
-                and not preview_text.startswith("Preview unavailable:")
-            ):
-                n_items = len(dir_children)
-                title_badge = (
-                    " [empty]"
-                    if n_items == 0
-                    else (" [1 item]" if n_items == 1 else f" [{n_items} items]")
-                )
-                dir_lines = _render_dir_preview_lines(
-                    target,
-                    dir_children,
-                    preview_content_w,
-                    console,
-                    state._preview_render_cache,
-                    max_rows=inner_h,
-                )
-                rendered_preview = _slice_lines(dir_lines)
-            elif payload is not None and payload.mode == "pdf" and payload.pdf_path is not None:
-                caps = (
-                    state.loader._caps
-                    if state.loader is not None and hasattr(state.loader, "_caps")
-                    else detect_terminal_capabilities(console)
-                )
-                level = detect_pdf_preview_level(caps)
-                total_pages = max(1, payload.pdf_pages)
-                state.pdf_page = max(1, min(state.pdf_page, total_pages))
-                title_badge = f" [PDF p.{state.pdf_page}/{total_pages} · {level}]"
-                text_lines = _md_lines(payload.text)
-                combined: list[str] | None = None
-                if level == "halfblock":
-                    img_rows_h = min(max(6, inner_h - 4), 24)
-                    pdf_key = (
-                        str(payload.pdf_path),
-                        state.pdf_page,
-                        "halfblock",
-                        preview_content_w,
-                        img_rows_h,
-                        console.color_system,
-                        console.no_color,
+            def _md_lines(text_val: str) -> list[str]:
+                try:
+                    segs = _render_markdown_lines(
+                        text_val, preview_content_w, console, state._preview_render_cache
                     )
-                    if pdf_key in state._pdf_render_cache:
-                        state._pdf_render_cache.move_to_end(pdf_key)
-                        img_rows: list[str] | None = state._pdf_render_cache[pdf_key]
-                    else:
-                        img_rows = render_pdf_page_halfblock(
-                            payload.pdf_path,
-                            state.pdf_page,
-                            max_cols=preview_content_w,
-                            max_rows=img_rows_h,
-                            caps=caps,
-                        )
-                        if img_rows:
-                            state._pdf_render_cache[pdf_key] = img_rows
-                            while len(state._pdf_render_cache) > _PREVIEW_CACHE_MAX:
-                                state._pdf_render_cache.popitem(last=False)
-                    if img_rows:
-                        hdr = _truncate_cells(
-                            f"PDF p.{state.pdf_page}/{total_pages} · halfblock  ([/] page, m raw)",
-                            preview_content_w,
-                        )
-                        combined = [hdr, *img_rows, "", *text_lines]
-                elif level == "kitty" and state.preview_scroll == 0:
-                    img_rows_h = min(max(6, inner_h - 4), 22)
-                    max_px = max(240, preview_content_w * 12)
-                    png_key = (str(payload.pdf_path), state.pdf_page, max_px)
-                    if png_key in state._pdf_png_cache:
-                        state._pdf_png_cache.move_to_end(png_key)
-                        png_bytes: bytes | None = state._pdf_png_cache[png_key]
-                    else:
-                        png_bytes = render_pdf_page_png(
-                            payload.pdf_path,
-                            state.pdf_page,
-                            max_px=max_px,
-                            caps=caps,
-                        )
-                        if png_bytes:
-                            state._pdf_png_cache[png_key] = png_bytes
-                            while len(state._pdf_png_cache) > 16:
-                                state._pdf_png_cache.popitem(last=False)
-                    if png_bytes:
-                        hdr = _truncate_cells(
-                            f"PDF p.{state.pdf_page}/{total_pages} · kitty  ([/] page, m raw, J text)",
-                            preview_content_w,
-                        )
-                        combined = [hdr, *([""] * img_rows_h), "", *text_lines]
-                        kitty_col = (right_x + 2) if left_w else 3
-                        state._kitty_overlay = encode_kitty_graphics(
-                            png_bytes,
-                            row=body_top_row + 2,
-                            col=kitty_col,
-                            cols=preview_content_w,
-                            rows=img_rows_h,
-                        )
-                if combined is None:
-                    combined = text_lines
-                rendered_preview = _slice_lines(combined)
-            else:
-                fmt_fn = target.meta.get("formatted_preview") if payload is None else None
-                formatted_card: str | None = None
-                if (
-                    callable(fmt_fn)
+                    return [_render_segment_line(seg_line, console) for seg_line in segs]
+                except Exception:
+                    return _wrap_visual_lines(text_val, preview_content_w)
+
+            def _slice_lines(all_lines: list[str]) -> list[str]:
+                nonlocal total_lines, max_scroll
+                total_lines = len(all_lines)
+                max_scroll = max(0, total_lines - inner_h)
+                if loading_preview or loading_entries:
+                    return all_lines[:inner_h]
+                if state.preview_scroll > max_scroll:
+                    state.preview_scroll = max_scroll
+                return all_lines[state.preview_scroll : state.preview_scroll + inner_h]
+
+            if not state.raw_preview:
+                dir_children = state.current_preview_dir_children()
+                if loading_preview:
+                    rendered_preview = _slice_lines(_md_lines(preview_text))
+                elif (
+                    dir_children is not None
                     and not preview_text.startswith("Preview unavailable:")
                 ):
-                    try:
-                        candidate = fmt_fn()
-                        if isinstance(candidate, str) and candidate.strip():
-                            formatted_card = candidate
-                    except Exception:
-                        formatted_card = None
-
-                if formatted_card is not None:
-                    title_badge = " [CARD]"
-                    try:
-                        md_lines = _render_markdown_lines(
-                            formatted_card, preview_content_w, console, state._preview_render_cache
+                    n_items = len(dir_children)
+                    title_badge = (
+                        " [empty]"
+                        if n_items == 0
+                        else (" [1 item]" if n_items == 1 else f" [{n_items} items]")
+                    )
+                    dir_lines = _render_dir_preview_lines(
+                        target,
+                        dir_children,
+                        preview_content_w,
+                        console,
+                        state._preview_render_cache,
+                        max_rows=inner_h,
+                    )
+                    rendered_preview = _slice_lines(dir_lines)
+                elif payload is not None and payload.mode == "pdf" and payload.pdf_path is not None:
+                    caps = (
+                        state.loader._caps
+                        if state.loader is not None and hasattr(state.loader, "_caps")
+                        else detect_terminal_capabilities(console)
+                    )
+                    level = detect_pdf_preview_level(caps)
+                    total_pages = max(1, payload.pdf_pages)
+                    state.pdf_page = max(1, min(state.pdf_page, total_pages))
+                    title_badge = f" [PDF p.{state.pdf_page}/{total_pages} · {level}]"
+                    text_lines = _md_lines(payload.text)
+                    combined: list[str] | None = None
+                    if level == "halfblock":
+                        img_rows_h = min(max(6, inner_h - 4), 24)
+                        pdf_key = (
+                            str(payload.pdf_path),
+                            state.pdf_page,
+                            "halfblock",
+                            preview_content_w,
+                            img_rows_h,
+                            console.color_system,
+                            console.no_color,
                         )
-                        total_lines = len(md_lines)
-                        max_scroll = max(0, total_lines - inner_h)
-                        if state.preview_scroll > max_scroll:
-                            state.preview_scroll = max_scroll
-                        visible_md = md_lines[state.preview_scroll : state.preview_scroll + inner_h]
-                        rendered_preview = [
-                            _render_segment_line(seg_line, console) for seg_line in visible_md
-                        ]
-                    except Exception:
-                        rendered_preview = _slice_lines(_wrap_visual_lines(formatted_card, preview_content_w))
-                else:
-                    syntax_lexer: str | None = None
-                    if payload is not None and payload.mode == "syntax" and payload.lexer:
-                        syntax_lexer = payload.lexer
-                    elif (
-                        payload is None
-                        and preview_text.strip()
-                        and not preview_text.startswith("Preview unavailable:")
-                        and not _should_render_markdown(target, preview_text)
-                    ):
-                        syntax_lexer = detect_syntax_lexer(
-                            target.label, kind=target.kind, code=preview_text
-                        ) or detect_syntax_lexer(
-                            target.rel_path, kind=target.kind, code=preview_text
-                        )
-
-                    if syntax_lexer:
-                        title_badge = f" [{payload.badge}]" if (payload and payload.badge) else f" [{syntax_lexer}]"
-                        try:
-                            syn_lines = _render_syntax_lines(
-                                preview_text,
-                                syntax_lexer,
-                                preview_content_w,
-                                console,
-                                state._syntax_render_cache,
+                        if pdf_key in state._pdf_render_cache:
+                            state._pdf_render_cache.move_to_end(pdf_key)
+                            img_rows: list[str] | None = state._pdf_render_cache[pdf_key]
+                        else:
+                            img_rows = render_pdf_page_halfblock(
+                                payload.pdf_path,
+                                state.pdf_page,
+                                max_cols=preview_content_w,
+                                max_rows=img_rows_h,
+                                caps=caps,
                             )
-                            total_lines = len(syn_lines)
-                            max_scroll = max(0, total_lines - inner_h)
-                            if state.preview_scroll > max_scroll:
-                                state.preview_scroll = max_scroll
-                            visible_syn = syn_lines[state.preview_scroll : state.preview_scroll + inner_h]
-                            rendered_preview = [
-                                _render_segment_line(seg_line, console) for seg_line in visible_syn
-                            ]
-                        except Exception:
-                            rendered_preview = None
-                    elif (payload is not None and payload.mode == "markdown") or (
-                        payload is None and _should_render_markdown(target, preview_text)
+                            if img_rows:
+                                state._pdf_render_cache[pdf_key] = img_rows
+                                while len(state._pdf_render_cache) > _PREVIEW_CACHE_MAX:
+                                    state._pdf_render_cache.popitem(last=False)
+                        if img_rows:
+                            hdr = _truncate_cells(
+                                f"PDF p.{state.pdf_page}/{total_pages} · halfblock  ([/] page, m raw)",
+                                preview_content_w,
+                            )
+                            combined = [hdr, *img_rows, "", *text_lines]
+                    elif level == "kitty" and state.preview_scroll == 0:
+                        img_rows_h = min(max(6, inner_h - 4), 22)
+                        max_px = max(240, preview_content_w * 12)
+                        png_key = (str(payload.pdf_path), state.pdf_page, max_px)
+                        if png_key in state._pdf_png_cache:
+                            state._pdf_png_cache.move_to_end(png_key)
+                            png_bytes: bytes | None = state._pdf_png_cache[png_key]
+                        else:
+                            png_bytes = render_pdf_page_png(
+                                payload.pdf_path,
+                                state.pdf_page,
+                                max_px=max_px,
+                                caps=caps,
+                            )
+                            if png_bytes:
+                                state._pdf_png_cache[png_key] = png_bytes
+                                while len(state._pdf_png_cache) > 16:
+                                    state._pdf_png_cache.popitem(last=False)
+                        if png_bytes:
+                            hdr = _truncate_cells(
+                                f"PDF p.{state.pdf_page}/{total_pages} · kitty  ([/] page, m raw, J text)",
+                                preview_content_w,
+                            )
+                            combined = [hdr, *([""] * img_rows_h), "", *text_lines]
+                            kitty_col = (right_x + 2) if left_w else 3
+                            state._kitty_overlay = encode_kitty_graphics(
+                                png_bytes,
+                                row=body_top_row + 2,
+                                col=kitty_col,
+                                cols=preview_content_w,
+                                rows=img_rows_h,
+                            )
+                    if combined is None:
+                        combined = text_lines
+                    rendered_preview = _slice_lines(combined)
+                else:
+                    fmt_fn = target.meta.get("formatted_preview") if payload is None else None
+                    formatted_card: str | None = None
+                    if (
+                        callable(fmt_fn)
+                        and not preview_text.startswith("Preview unavailable:")
                     ):
-                        if payload and payload.badge:
-                            title_badge = f" [{payload.badge}]"
+                        try:
+                            candidate = fmt_fn()
+                            if isinstance(candidate, str) and candidate.strip():
+                                formatted_card = candidate
+                        except Exception:
+                            formatted_card = None
+
+                    if formatted_card is not None:
+                        title_badge = " [CARD]"
                         try:
                             md_lines = _render_markdown_lines(
-                                preview_text, preview_content_w, console, state._preview_render_cache
+                                formatted_card, preview_content_w, console, state._preview_render_cache
                             )
                             total_lines = len(md_lines)
                             max_scroll = max(0, total_lines - inner_h)
@@ -2741,22 +2710,77 @@ def _build_frame_rows(
                                 _render_segment_line(seg_line, console) for seg_line in visible_md
                             ]
                         except Exception:
-                            rendered_preview = None
-                    elif payload is not None and payload.mode == "plain" and payload.badge:
-                        title_badge = f" [{payload.badge}]"
+                            rendered_preview = _slice_lines(_wrap_visual_lines(formatted_card, preview_content_w))
+                    else:
+                        syntax_lexer: str | None = None
+                        if payload is not None and payload.mode == "syntax" and payload.lexer:
+                            syntax_lexer = payload.lexer
+                        elif (
+                            payload is None
+                            and preview_text.strip()
+                            and not preview_text.startswith("Preview unavailable:")
+                            and not _should_render_markdown(target, preview_text)
+                        ):
+                            syntax_lexer = detect_syntax_lexer(
+                                target.label, kind=target.kind, code=preview_text
+                            ) or detect_syntax_lexer(
+                                target.rel_path, kind=target.kind, code=preview_text
+                            )
 
-        if rendered_preview is None:
-            rendered_preview = _slice_lines(_wrap_visual_lines(preview_text, preview_content_w))
+                        if syntax_lexer:
+                            title_badge = f" [{payload.badge}]" if (payload and payload.badge) else f" [{syntax_lexer}]"
+                            try:
+                                syn_lines = _render_syntax_lines(
+                                    preview_text,
+                                    syntax_lexer,
+                                    preview_content_w,
+                                    console,
+                                    state._syntax_render_cache,
+                                )
+                                total_lines = len(syn_lines)
+                                max_scroll = max(0, total_lines - inner_h)
+                                if state.preview_scroll > max_scroll:
+                                    state.preview_scroll = max_scroll
+                                visible_syn = syn_lines[state.preview_scroll : state.preview_scroll + inner_h]
+                                rendered_preview = [
+                                    _render_segment_line(seg_line, console) for seg_line in visible_syn
+                                ]
+                            except Exception:
+                                rendered_preview = None
+                        elif (payload is not None and payload.mode == "markdown") or (
+                            payload is None and _should_render_markdown(target, preview_text)
+                        ):
+                            if payload and payload.badge:
+                                title_badge = f" [{payload.badge}]"
+                            try:
+                                md_lines = _render_markdown_lines(
+                                    preview_text, preview_content_w, console, state._preview_render_cache
+                                )
+                                total_lines = len(md_lines)
+                                max_scroll = max(0, total_lines - inner_h)
+                                if state.preview_scroll > max_scroll:
+                                    state.preview_scroll = max_scroll
+                                visible_md = md_lines[state.preview_scroll : state.preview_scroll + inner_h]
+                                rendered_preview = [
+                                    _render_segment_line(seg_line, console) for seg_line in visible_md
+                                ]
+                            except Exception:
+                                rendered_preview = None
+                        elif payload is not None and payload.mode == "plain" and payload.badge:
+                            title_badge = f" [{payload.badge}]"
 
-        raw_preview_title = f"Preview: {_node_full_label(target)}"
-        if state.raw_preview:
-            raw_preview_title += " [RAW]"
-        elif title_badge:
-            raw_preview_title += title_badge
-        if loading_preview:
-            raw_preview_title += " (loading...)"
-        elif max_scroll > 0:
-            raw_preview_title += f" ({state.preview_scroll + 1}/{total_lines})"
+            if rendered_preview is None:
+                rendered_preview = _slice_lines(_wrap_visual_lines(preview_text, preview_content_w))
+
+            raw_preview_title = f"Preview: {_node_full_label(target)}"
+            if state.raw_preview:
+                raw_preview_title += " [RAW]"
+            elif title_badge:
+                raw_preview_title += title_badge
+            if loading_preview:
+                raw_preview_title += " (loading...)"
+            elif max_scroll > 0:
+                raw_preview_title += f" ({state.preview_scroll + 1}/{total_lines})"
 
         if left_w == 0:
             rows.append(
@@ -2765,7 +2789,7 @@ def _build_frame_rows(
             )
             for offset in range(inner_h):
                 r = body_top_row + 1 + offset
-                p_line = rendered_preview[offset] if offset < len(rendered_preview) else ""
+                p_line = rendered_preview[offset] if rendered_preview and offset < len(rendered_preview) else ""
                 rows.append(
                     f"\x1b[{r};1H\x1b[0m\x1b[2K"
                     f"\x1b[{r};1H{_style_str('│', 'blue', console)}"
@@ -2793,11 +2817,15 @@ def _build_frame_rows(
                 else f"{state.current_node.label} ({len(entries)})"
             )
             right_x = left_w + 1
-            rows.append(
+            top_row = (
                 f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
                 + _box_top_row(body_top_row, 1, left_w, "cyan", list_title_raw, console)
-                + _box_top_row(body_top_row, right_x, right_w, "blue", raw_preview_title, console)
             )
+            if right_w > 0:
+                top_row += _box_top_row(
+                    body_top_row, right_x, right_w, "blue", raw_preview_title, console
+                )
+            rows.append(top_row)
 
             left_msg_w = _content_budget(left_w)
             left_special: tuple[str, str] | None = None
@@ -2886,19 +2914,24 @@ def _build_frame_rows(
 
                 # Isolation barrier: wipe left spillover before painting left right-border.
                 parts.append(f"\x1b[{r};{left_w}H\x1b[0m\x1b[K{_style_str('│', 'cyan', console)}")
-                parts.append(f"\x1b[{r};{right_x}H{_style_str('│', 'blue', console)}")
-                p_line = rendered_preview[offset] if offset < len(rendered_preview) else ""
-                parts.append(f"\x1b[{r};{right_x + 2}H{p_line}")
-                parts.append(
-                    f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', 'blue', console)}\x1b[0m"
-                )
+                if right_w > 0:
+                    parts.append(f"\x1b[{r};{right_x}H{_style_str('│', 'blue', console)}")
+                    p_line = rendered_preview[offset] if rendered_preview and offset < len(rendered_preview) else ""
+                    parts.append(f"\x1b[{r};{right_x + 2}H{p_line}")
+                    parts.append(
+                        f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', 'blue', console)}\x1b[0m"
+                    )
+                else:
+                    parts.append("\x1b[0m")
                 rows.append("".join(parts))
 
-            rows.append(
+            bot_row = (
                 f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
                 + _box_bottom_row(body_bot_row, 1, left_w, "cyan", console)
-                + _box_bottom_row(body_bot_row, right_x, right_w, "blue", console)
             )
+            if right_w > 0:
+                bot_row += _box_bottom_row(body_bot_row, right_x, right_w, "blue", console)
+            rows.append(bot_row)
 
     # Footer (rows term_h - 2 .. term_h)
     footer_top = term_h - 2

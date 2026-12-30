@@ -505,7 +505,9 @@ def _assert_frame_borders(grid: list[list[str]], cols: int, lines: int, *, dual:
     body_top = 3
     body_bot = lines - 4
     if dual:
-        left_w = max(24, int(cols * 0.45))
+        from e3_sdk import _cli_browser
+
+        left_w = max(_cli_browser._LEFT_MIN_WIDTH, int(cols * _cli_browser._LEFT_RATIO))
         assert grid[body_top][0] == "╭"
         assert grid[body_top][left_w - 1] == "╮"
         assert grid[body_top][left_w] == "╭"
@@ -553,7 +555,69 @@ def test_render_rich_respects_terminal_bounds_and_resize(monkeypatch):
         assert frame.startswith("\x1b[?2026h\x1b[?7l\x1b[?25l")
         assert frame.endswith("\x1b[0m\x1b[?7h\x1b[?2026l")
         grid = _apply_ansi_to_grid(frame, cols, lines)
-        _assert_frame_borders(grid, cols, lines, dual=(cols >= 56))
+        _assert_frame_borders(grid, cols, lines, dual=(cols >= _cli_browser._DUAL_PANE_MIN_WIDTH))
+
+
+def test_narrow_terminal_shows_list_pane_by_default(monkeypatch):
+    pytest.importorskip("rich")
+    import os
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    # Two-stage shrink: medium widths clamp left pane at _LEFT_MIN_WIDTH while shrinking right pane.
+    med_w = _cli_browser._DUAL_PANE_MIN_WIDTH + 8
+    med_left, med_right = _cli_browser._compute_pane_widths(
+        med_w, wide_preview=False, show_help=False
+    )
+    assert med_left == max(_cli_browser._LEFT_MIN_WIDTH, int(med_w * _cli_browser._LEFT_RATIO))
+    assert med_right == med_w - med_left
+    assert med_right > 0
+
+    item = VfsNode(
+        id="item1",
+        label="Lecture01.pdf",
+        kind="file",
+        badge="PDF",
+        preview_loader=lambda: "PREVIEW_BODY_MARKER",
+    )
+    root = VfsNode(
+        id="root",
+        label="CourseFiles",
+        kind="dir",
+        is_dir=True,
+        children_loader=lambda: [item],
+    )
+    state = BrowserState(root=root)
+
+    cols, lines = max(24, _cli_browser._DUAL_PANE_MIN_WIDTH - 8), 16
+    monkeypatch.setattr(
+        _cli_browser.shutil,
+        "get_terminal_size",
+        lambda fallback: os.terminal_size((cols, lines)),
+    )
+    console = Console(width=cols, height=lines, force_terminal=True, color_system=None)
+
+    # Default narrow terminal (< _DUAL_PANE_MIN_WIDTH) renders single full-width list pane.
+    frame = _cli_browser._render_frame(state, console)
+    grid = _apply_ansi_to_grid(frame, cols, lines)
+    _assert_frame_borders(grid, cols, lines, dual=False)
+    rendered_text = "\n".join("".join(row) for row in grid)
+    assert "CourseFiles" in rendered_text
+    assert "Lecture01.pdf" in rendered_text
+    assert "Preview:" not in rendered_text
+    assert "PREVIEW_BODY_MARKER" not in rendered_text
+    assert state._kitty_overlay == ""
+
+    # Pressing 'Tab' toggles full-width preview on narrow terminals.
+    state.handle_key("TAB")
+    assert state.wide_preview is True
+    preview_frame = _cli_browser._render_frame(state, console)
+    preview_grid = _apply_ansi_to_grid(preview_frame, cols, lines)
+    _assert_frame_borders(preview_grid, cols, lines, dual=False)
+    preview_text = "\n".join("".join(row) for row in preview_grid)
+    assert "Preview:" in preview_text
+    assert "PREVIEW_BODY_MARKER" in preview_text
 
 
 def test_semantic_metadata_priority_and_abbreviations():
@@ -1272,7 +1336,7 @@ def test_markdown_preview_styles_hyperlinks_and_bounds(monkeypatch):
         console = Console(width=cols, height=lines, force_terminal=True, color_system=None)
         frame = _cli_browser._render_frame(state, console)
         grid = _apply_ansi_to_grid(frame, cols, lines)
-        _assert_frame_borders(grid, cols, lines, dual=(cols >= 56))
+        _assert_frame_borders(grid, cols, lines, dual=(cols >= _cli_browser._DUAL_PANE_MIN_WIDTH))
 
 
 def test_markdown_preview_cache_reuses_rendered_lines(monkeypatch):
@@ -1426,7 +1490,7 @@ def test_emoji_and_control_chars_never_shift_borders(monkeypatch):
     state.raw_preview = True
 
     cols, lines = 84, 22
-    left_w = max(24, int(cols * 0.45))
+    left_w = max(_cli_browser._LEFT_MIN_WIDTH, int(cols * _cli_browser._LEFT_RATIO))
     monkeypatch.setattr(
         _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((cols, lines))
     )
