@@ -797,6 +797,7 @@ class _AsyncVfsLoader:
                 self._dir_versions[node.id] = self._dir_versions.get(node.id, 0) + 1
                 self._dir_results.pop(node.id, None)
                 self._dir_errors.pop(node.id, None)
+                self._dir_inflight.discard(node.id)
             self._desired_preview = (node, version, refresh, time.monotonic())
             self._prev_cond.notify()
             self._dirty.set()
@@ -1932,9 +1933,7 @@ def _render_dir_preview_lines(
     grandkids_map: dict[int, list[VfsNode]] = {}
     exp_indices: list[int] = []
     for idx, child in enumerate(children):
-        if child.is_dir and (
-            child._children_cache is not None or child.meta.get("in_memory_children")
-        ):
+        if child.is_dir and child.expand_in_tree:
             gk = (
                 child._children_cache
                 if child._children_cache is not None

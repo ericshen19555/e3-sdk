@@ -3126,7 +3126,7 @@ def test_render_dir_preview_lines_header_shallow_tree_and_no_lazy_load():
         is_dir=True,
         badge="7 items",
         children_loader=lambda: sec_kids,
-        meta={"in_memory_children": True},
+        expand_in_tree=True,
     )
     parent = VfsNode(
         id="mat",
@@ -3202,7 +3202,7 @@ def test_allocate_tree_quotas_and_weighted_multi_dir_preview():
             kind="section",
             is_dir=True,
             children_loader=lambda _k=kids: list(_k),
-            meta={"in_memory_children": True},
+            expand_in_tree=True,
         )
 
     parent = VfsNode(id="mat", label="materials", kind="dir", is_dir=True)
@@ -3333,13 +3333,13 @@ def test_materials_section_preview_and_nested_folder_tree_export(tmp_path: Path)
     assert len(sections) == 1
     sec = sections[0]
     assert sec.wants_dir_preview() is True
-    assert sec.meta.get("in_memory_children") is True
+    assert sec.expand_in_tree is True
 
     sec_items = sec.load_children()
     assert len(sec_items) == 1
     folder_node = sec_items[0]
     assert folder_node.wants_dir_preview() is True
-    assert folder_node.meta.get("in_memory_children") is True
+    assert folder_node.expand_in_tree is True
     assert "Read instructions carefully." in str(folder_node.meta.get("dir_preview_header"))
 
     # Nested filepath subdirectories are restored as real subdir VfsNodes.
@@ -3348,7 +3348,7 @@ def test_materials_section_preview_and_nested_folder_tree_export(tmp_path: Path)
     week1 = top_children[0]
     assert week1.is_dir is True
     assert week1.kind == "subdir"
-    assert week1.meta.get("in_memory_children") is True
+    assert week1.expand_in_tree is True
 
     week1_children = week1.load_children()
     assert [c.label for c in week1_children] == ["slides", "hw.pdf"]
@@ -3368,6 +3368,41 @@ def test_materials_section_preview_and_nested_folder_tree_export(tmp_path: Path)
         "201_Lab Pack/week1/hw.pdf",
         "201_Lab Pack/week1/slides/ch1.pdf",
     ]
+
+
+def test_flat_index_cached_children_do_not_expand_in_parent_preview():
+    import re
+    from collections import OrderedDict
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    console = Console(width=100, height=24, force_terminal=True, color_system=None)
+
+    course = VfsNode(
+        id="course:1",
+        label="CS101",
+        kind="course",
+        is_dir=True,
+        badge="1141",
+        expand_in_tree=False,
+        children_loader=lambda: [
+            VfsNode(id="c:1:materials", label="materials", kind="dir", is_dir=True),
+            VfsNode(id="c:1:grades", label="grades", kind="dir", is_dir=True),
+        ],
+    )
+    # Populate _children_cache as if user visited the course earlier.
+    assert [c.label for c in course.load_children()] == ["materials", "grades"]
+
+    courses_root = VfsNode(id="courses", label="courses", kind="dir", is_dir=True, badge="COURSES")
+    lines = _cli_browser._render_dir_preview_lines(
+        courses_root, [course], 60, console, OrderedDict(), max_rows=20
+    )
+    plain = [ansi_re.sub("", ln) for ln in lines]
+    assert len(plain) == 1
+    assert "CS101" in plain[0]
+    assert not any("materials" in ln or "grades" in ln for ln in plain)
 
 
 def test_assignment_node_feedback_dict_files_and_rules():
@@ -3551,3 +3586,61 @@ def test_loading_preview_and_json_fallback_do_not_run_json_syntax_highlighter(mo
     fallback_text = _grid_text(_apply_ansi_to_grid(_cli_browser._render_frame(state, console), 90, 22))
     assert "[json]" not in fallback_text
     assert "Size: 50 MB" in fallback_text
+
+
+def test_request_preview_refresh_clears_dir_inflight():
+    import threading
+    import time
+
+    from e3_sdk._cli_browser import _AsyncVfsLoader
+
+    entered = threading.Event()
+    release = threading.Event()
+    call_count = 0
+    count_lock = threading.Lock()
+
+    def _load_children() -> list[VfsNode]:
+        nonlocal call_count
+        with count_lock:
+            call_count += 1
+            n = call_count
+        if n == 1:
+            entered.set()
+            release.wait(timeout=2.0)
+        return [VfsNode(id=f"child:{n}", label=f"item-{n}", kind="file")]
+
+    dir_node = VfsNode(
+        id="dir:race",
+        label="race-dir",
+        kind="dir",
+        is_dir=True,
+        children_loader=_load_children,
+    )
+    loader = _AsyncVfsLoader(preview_debounce=0.0, preload_debounce=0.0)
+    try:
+        status, _, _ = loader.get_children_state(dir_node)
+        assert status == "loading"
+        assert entered.wait(timeout=2.0)
+        assert dir_node.id in loader._dir_inflight
+
+        # Refreshing directory preview while dir load is inflight must not strand _dir_inflight.
+        loader.request_preview(dir_node, refresh=True)
+        assert dir_node.id not in loader._dir_inflight
+
+        release.set()
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            st, entries, _ = loader.get_children_state(dir_node)
+            if st == "ready" and entries and dir_node.id not in loader._dir_inflight:
+                break
+            time.sleep(0.02)
+
+        st, entries, err = loader.get_children_state(dir_node)
+        assert err is None
+        assert dir_node.id not in loader._dir_inflight
+        assert st == "ready"
+        assert entries
+    finally:
+        release.set()
+        loader.close()

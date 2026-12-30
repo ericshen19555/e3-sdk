@@ -224,6 +224,7 @@ class VfsNode:
     preload_request: tuple[str, dict[str, Any]] | None = None
     preload_requests: tuple[tuple[str, dict[str, Any]], ...] = ()
     auto_preview_children: bool = True
+    expand_in_tree: bool = False
     on_clear: Callable[[], None] | None = None
     meta: dict[str, Any] = field(default_factory=dict)
 
@@ -629,7 +630,7 @@ def _build_folder_tree_nodes(files: Sequence[MaterialFile], *, prefix: str) -> l
                     badge="1 item" if count == 1 else f"{count} items",
                     rel_path=seg,
                     children_loader=lambda _c=sub_children: list(_c),
-                    meta={"in_memory_children": True},
+                    expand_in_tree=True,
                 )
             )
         for mf in bucket["files"]:
@@ -847,7 +848,6 @@ def _material_item_node(
     is_dir = has_children and (item.modname == "folder" or len(item.files) + len(item.intro_files) > 1)
     item_meta: dict[str, Any] = {}
     if is_dir:
-        item_meta["in_memory_children"] = True
         header_parts: list[str] = []
         if item.description:
             desc_md = html_to_markdown(item.description, base_url=client.base_url).strip()
@@ -880,6 +880,7 @@ def _material_item_node(
         children_loader=_children if has_children else None,
         preview_loader=None if is_dir else _preview_item,
         export_collector=_export_item,
+        expand_in_tree=is_dir,
         preload_request=(
             ("mod_page_get_pages_by_courses", {"courseids": [course_id]})
             if item.modname == "page"
@@ -937,7 +938,7 @@ def build_materials_root(
                     badge=f"{len(item_nodes)} items",
                     rel_path=sec_rel,
                     children_loader=_sec_children,
-                    meta={"in_memory_children": True},
+                    expand_in_tree=True,
                 )
             )
         return nodes
@@ -1140,7 +1141,7 @@ def build_announcements_root(
                     badge=f"{len(dnodes)} posts",
                     rel_path=frel,
                     children_loader=_forum_children,
-                    meta={"in_memory_children": True},
+                    expand_in_tree=True,
                 )
             )
         return nodes
