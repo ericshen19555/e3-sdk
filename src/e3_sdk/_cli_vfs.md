@@ -26,7 +26,7 @@ Read-only virtual filesystem (`VfsNode`) and selective batch exporter for the in
 
 Classify every directory node using the 4-question decision tree so visual behavior stays consistent regardless of cache state:
 
-1. **Deferred** (`auto_preview_children=False`): Loading children triggers O(N) heavy network calls (`build_teaching_submissions_root(fetch_statuses=True)`). Only load on `Enter`.
+1. **Deferred** (`auto_preview_children=False`): Loading children triggers O(N) heavy network calls (`build_teaching_submissions_root(fetch_statuses=True)`, `build_global_overview_root`). Only load on `Enter` or explicit `r` refresh (and display cached children automatically once loaded).
 2. **Rich Detail** (custom `preview_loader`): The node's own metadata/details outweigh its child list (`assignment`, `quiz`, `root`).
 3. **Shallow Tree** (`expand_in_tree=True` on children): Pure in-memory grouping shells whose names alone carry little information (`materials/` → `section` → `folder` → `subdir`, and multi-forum `announcements/` → `forum`). Expand 1 level deep with dynamic viewport quota allocation.
 4. **Flat Index** (`expand_in_tree=False`, default): Index, picker, overview, and leaf-only lists (`courses/`, `teaching/`, `domain_courses`, `grades:overview`, `teaching` assignments, `overview/` and `course` via `preview_delegate`, `assignments/`, `quizzes/`, `announcements:all`, `site_news/`, single-course `grades/`, `mail/`, `calendar/`, `roster/`, `submissions(fetch_statuses=False)`). Maximize items per screen and never expand grandchildren even after visiting a child.

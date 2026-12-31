@@ -532,7 +532,7 @@ class _AsyncVfsLoader:
         self._prev_payloads: dict[str, PreviewPayload] = {}
         self._prev_errors: dict[str, str] = {}
         self._prev_inflight: set[str] = set()
-        self._desired_preview: tuple[VfsNode, int, bool, float] | None = None
+        self._desired_preview: tuple[VfsNode, int, bool, float, bool] | None = None
 
         self._preload_cond = threading.Condition(self._lock)
         self._desired_preload: tuple[list[tuple[str, dict[str, Any]]], float] | None = None
@@ -610,7 +610,7 @@ class _AsyncVfsLoader:
                     self._prev_cond.wait()
                 if self._stopped:
                     return
-                node, version, refresh, requested_at = self._desired_preview  # type: ignore[misc]
+                node, version, refresh, requested_at, force_dir = self._desired_preview  # type: ignore[misc]
                 wait = self._preview_debounce - (time.monotonic() - requested_at)
                 if wait > 0:
                     self._prev_cond.wait(timeout=wait)
@@ -620,7 +620,8 @@ class _AsyncVfsLoader:
                     continue
                 dir_version = self._dir_versions.get(node.preview_dir_target().id, 0)
                 self._prev_inflight.add(node.id)
-            is_dir_preview = node.wants_dir_preview()
+            can_dir = self._can_dir_preview(node)
+            is_dir_preview = node.wants_dir_preview() or (force_dir and can_dir)
             dir_target = node.preview_dir_target() if is_dir_preview else node
             loaded_entries: list[VfsNode] | None = None
             payload: PreviewPayload | None = None
@@ -1008,16 +1009,24 @@ class _AsyncVfsLoader:
             self._dir_queue.put((node, version, refresh))
             self._dirty.set()
 
+    @staticmethod
+    def _can_dir_preview(node: VfsNode) -> bool:
+        if node.preview_loader is not None:
+            return False
+        dir_target = node.preview_dir_target()
+        return bool(dir_target.is_dir and dir_target.children_loader is not None)
+
     def get_preview_state(self, node: VfsNode) -> tuple[str, str]:
         wants_dir = node.wants_dir_preview()
-        if node.preview_loader is None and not wants_dir:
+        can_dir = self._can_dir_preview(node)
+        if node.preview_loader is None and not wants_dir and not can_dir:
             return ("ready", node.default_preview())
         with self._prev_cond:
             if node.id in self._prev_results:
                 return ("ready", self._prev_results[node.id])
             if node.id in self._prev_errors:
                 return ("error", self._prev_errors[node.id])
-            if wants_dir:
+            if wants_dir or can_dir:
                 dir_target = node.preview_dir_target()
                 if dir_target.id in self._dir_results and dir_target.id not in self._dir_inflight:
                     text = format_dir_preview(node, self._dir_results[dir_target.id])
@@ -1035,6 +1044,10 @@ class _AsyncVfsLoader:
                     return ("error", f"Preview unavailable: {self._dir_errors[dir_target.id]}")
                 if dir_target.id in self._dir_inflight:
                     return ("loading", "")
+                if not wants_dir:
+                    if node.id in self._prev_inflight:
+                        return ("loading", "")
+                    return ("ready", node.default_preview())
             elif node._preview_cache is not None and node.id not in self._prev_inflight:
                 return ("ready", node._preview_cache)
             if node.id not in self._prev_inflight:
@@ -1042,7 +1055,7 @@ class _AsyncVfsLoader:
                     return ("loading", "")
                 if self._desired_preview is None or self._desired_preview[0].id != node.id:
                     version = self._prev_versions.get(node.id, 0)
-                    self._desired_preview = (node, version, False, time.monotonic())
+                    self._desired_preview = (node, version, False, time.monotonic(), False)
                     self._prev_cond.notify()
             return ("loading", "")
 
@@ -1051,7 +1064,7 @@ class _AsyncVfsLoader:
             return self._prev_payloads.get(node.id)
 
     def get_preview_dir_children(self, node: VfsNode) -> list[VfsNode] | None:
-        if not node.wants_dir_preview():
+        if not self._can_dir_preview(node):
             return None
         dir_target = node.preview_dir_target()
         with self._prev_cond:
@@ -1065,9 +1078,13 @@ class _AsyncVfsLoader:
                 return list(dir_target._children_cache)
             return None
 
-    def request_preview(self, node: VfsNode, *, refresh: bool = True) -> None:
+    def request_preview(
+        self, node: VfsNode, *, refresh: bool = True, force_dir: bool = False
+    ) -> None:
         wants_dir = node.wants_dir_preview()
-        if node.preview_loader is None and not wants_dir:
+        can_dir = self._can_dir_preview(node)
+        is_dir_req = wants_dir or (force_dir and can_dir)
+        if node.preview_loader is None and not is_dir_req:
             return
         with self._prev_cond:
             if self._stopped:
@@ -1078,13 +1095,13 @@ class _AsyncVfsLoader:
             self._prev_payloads.pop(node.id, None)
             self._prev_errors.pop(node.id, None)
             self._prev_inflight.discard(node.id)
-            if wants_dir and refresh:
+            if is_dir_req and refresh:
                 dir_target = node.preview_dir_target()
                 self._dir_versions[dir_target.id] = self._dir_versions.get(dir_target.id, 0) + 1
                 self._dir_results.pop(dir_target.id, None)
                 self._dir_errors.pop(dir_target.id, None)
                 self._dir_inflight.discard(dir_target.id)
-            self._desired_preview = (node, version, refresh, time.monotonic())
+            self._desired_preview = (node, version, refresh, time.monotonic(), force_dir)
             self._prev_cond.notify()
             self._dirty.set()
 
@@ -1484,16 +1501,19 @@ class BrowserState:
         if not isinstance(raw_path, Sequence) or isinstance(raw_path, (str, bytes)) or not raw_path:
             return False
         path_ids = [str(x) for x in raw_path]
-        course_idx: int | None = None
-        for idx in range(len(self.stack) - 1, -1, -1):
-            if self.stack[idx].node.kind == "course":
-                course_idx = idx
-                break
-        if course_idx is None:
+        anchor_idx: int | None = None
+        if path_ids[0] == "courses" and self.stack and self.stack[0].node.id == "root":
+            anchor_idx = 0
+        else:
+            for idx in range(len(self.stack) - 1, -1, -1):
+                if self.stack[idx].node.kind == "course":
+                    anchor_idx = idx
+                    break
+        if anchor_idx is None:
             return False
         try:
-            course_node = self.stack[course_idx].node
-            cur_children = course_node.load_children()
+            anchor_node = self.stack[anchor_idx].node
+            cur_children = anchor_node.load_children()
             chain: list[VfsNode] = []
             for seg_idx, seg_id in enumerate(path_ids):
                 matched = next((n for n in cur_children if n.id == seg_id), None)
@@ -1516,7 +1536,7 @@ class BrowserState:
 
         dest = chain[-1]
         is_dir_dest = dest.is_dir and dest.children_loader is not None
-        new_stack = list(self.stack[: course_idx + 1])
+        new_stack = list(self.stack[: anchor_idx + 1])
         push_nodes = chain if is_dir_dest else chain[:-1]
         for node in push_nodes:
             mem = self._cursor_history.get(node.id)
@@ -1612,13 +1632,28 @@ class BrowserState:
             self._entries_cache.pop(self.current_node.id, None)
             self._errors.pop(self.current_node.id, None)
             self.loader.request_children(self.current_node, refresh=True)
-            if target is not None and (target.preview_loader is not None or target.wants_dir_preview()):
+            if target is not None and (
+                target.preview_loader is not None
+                or target.wants_dir_preview()
+                or (target.is_dir and target.preview_dir_target().children_loader is not None)
+            ):
                 target.clear_cache()
-                self.loader.request_preview(target, refresh=True)
+                self.loader.request_preview(target, refresh=True, force_dir=True)
             self.set_status("Refreshing...", kind="busy")
             return
         raw_items = self.raw_entries(refresh=True)
         self._reconcile_entries_ready(raw_items)
+        if (
+            target is not None
+            and target.preview_loader is None
+            and not target.auto_preview_children
+            and target.preview_dir_target().is_dir
+            and target.preview_dir_target().children_loader is not None
+        ):
+            try:
+                target.preview_dir_target().load_children(refresh=True)
+            except E3Error:
+                pass
         self.set_status("Refreshed.", kind="light")
 
     def toggle_select(self) -> None:
@@ -1782,13 +1817,14 @@ class BrowserState:
 
     def current_preview_dir_children(self) -> list[VfsNode] | None:
         target = self.highlighted or self.current_node
-        if not target.wants_dir_preview():
+        dir_target = target.preview_dir_target()
+        if target.preview_loader is not None or not dir_target.is_dir or dir_target.children_loader is None:
             return None
         if self.loader is not None:
             if hasattr(self.loader, "get_preview_dir_children"):
                 return self.loader.get_preview_dir_children(target)
             return None
-        return list(target._children_cache) if target._children_cache is not None else None
+        return list(dir_target._children_cache) if dir_target._children_cache is not None else None
 
     def current_preview_text(self) -> str:
         target = self.highlighted or self.current_node
@@ -1798,6 +1834,14 @@ class BrowserState:
                 return f"{target.default_preview()}\n\n{self.spinner_char()} Loading preview..."
             self._clear_completed_refresh_status()
             return payload
+        dir_target = target.preview_dir_target()
+        if (
+            target.preview_loader is None
+            and not target.wants_dir_preview()
+            and dir_target.is_dir
+            and dir_target._children_cache is not None
+        ):
+            return format_dir_preview(target, dir_target._children_cache)
         try:
             return target.load_preview()
         except E3Error as exc:
@@ -2501,6 +2545,7 @@ _STATUS_BADGE_RULES: dict[str, dict[str, _StatusBadgeRule]] = {
     "mail": {
         "UNREAD": _StatusBadgeRule("NEW", ("badge", "date")),
         "READ": _StatusBadgeRule("", ("date", "badge")),
+        "MAIL": _StatusBadgeRule("MAIL", ("date", "badge")),
     },
     "submission": {
         "MISSING": _StatusBadgeRule("MISS", ("badge",)),

@@ -130,7 +130,9 @@ def _sample_materials() -> CourseMaterials:
 def test_workspace_root_contains_archive_domains():
     root = build_workspace_root(_FakeClient())
     labels = [n.label for n in root.load_children()]
-    assert labels == ["courses", "announcements", "grades", "site_news", "mail", "calendar"]
+    assert labels == ["overview", "courses", "announcements", "grades", "site_news", "mail", "calendar"]
+    assert root.load_children()[0].auto_preview_children is False
+    assert root.load_children()[0].downloadable is False
 
 
 def test_materials_vfs_and_selective_export(tmp_path: Path):

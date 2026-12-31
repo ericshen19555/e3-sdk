@@ -126,6 +126,7 @@ def _cmd_open(args: argparse.Namespace) -> int:
         format_config_error,
         load_config_lenient,
         resolve_tui_overview_config,
+        resolve_tui_overview_terms,
     )
 
     loaded = getattr(args, "_loaded_config", None) or load_config_lenient()
@@ -138,6 +139,7 @@ def _cmd_open(args: argparse.Namespace) -> int:
 
     copy_config = load_browse_copy_config(toml_values=loaded.sections.get("tui", {}))
     overview_open_mode, overview_include = resolve_tui_overview_config(loaded)
+    overview_terms = resolve_tui_overview_terms(loaded)
     entered_browser = False
 
     def _run(client: MoodleClient) -> int:
@@ -159,6 +161,7 @@ def _cmd_open(args: argparse.Namespace) -> int:
                 client,
                 include_test_zone=args.include_test_zone,
                 overview_include=overview_include,
+                overview_terms=overview_terms,
             )
         update_check = getattr(args, "_update_check", None)
         kwargs: dict[str, Any] = {

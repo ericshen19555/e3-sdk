@@ -49,7 +49,7 @@ class ConfigField:
     key: str
     section: str
     name: str
-    value_type: str  # "str" | "path" | "int" | "bool" | "enum" | "enum_list" | "int_list" | "ext_rules"
+    value_type: str  # "str" | "path" | "int" | "nonneg_int" | "bool" | "enum" | "enum_list" | "int_list" | "ext_rules"
     default: Any
     description: str
     choices: tuple[str, ...] = ()
@@ -124,6 +124,11 @@ CONFIG_SCHEMA: tuple[ConfigField, ...] = (
         "Item categories included in course overview",
         choices=OVERVIEW_INCLUDE_CHOICES, env_var="E3_OVERVIEW_INCLUDE",
         comment_hint='subset of ["announcements", "qa", "materials", "assignments", "quizzes", "grades", "mail", "calendar"]',
+    ),
+    ConfigField(
+        "tui.overview_terms", "tui", "overview_terms", "nonneg_int", 1,
+        "Number of recent active terms included in global overview (0 = all)",
+        env_var="E3_OVERVIEW_TERMS", comment_hint="1 = current term, 0 = all terms",
     ),
     ConfigField(
         "tui.link_auto_expand", "tui", "link_auto_expand", "bool", False,
@@ -264,6 +269,11 @@ def _validate_value(cfg_field: ConfigField, value: Any, issues: list[ConfigIssue
     if vtype == "int":
         if type(value) is not int or value < 1:
             issues.append(ConfigIssue(key, f"{key} must be a positive integer"))
+            return (False, None)
+        return (True, value)
+    if vtype == "nonneg_int":
+        if type(value) is not int or value < 0:
+            issues.append(ConfigIssue(key, f"{key} must be a non-negative integer"))
             return (False, None)
         return (True, value)
     if vtype == "enum":
@@ -533,6 +543,16 @@ def _parse_env_int(raw: str | None) -> int | None:
     return val if val >= 1 else None
 
 
+def _parse_env_nonneg_int(raw: str | None) -> int | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return None
+    return val if val >= 0 else None
+
+
 def _parse_env_ext_rules(raw: str | None) -> dict[str, str]:
     rules: dict[str, str] = {}
     if not raw:
@@ -613,6 +633,33 @@ def resolve_tui_overview_config(
                 include_items = parsed
 
     return (open_mode, tuple(include_items))
+
+
+def resolve_tui_overview_terms(
+    loaded: LoadedConfig | None = None,
+    *,
+    toml_values: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    """Resolve ``tui.overview_terms`` (``0`` = all) respecting ``env > config.toml > default``."""
+    proc = os.environ if environ is None else environ
+    sec: Mapping[str, Any]
+    if toml_values is not None:
+        sec = toml_values
+    elif loaded is not None:
+        sec = loaded.sections.get("tui", {})
+    else:
+        sec = {}
+
+    terms = 1
+    raw_toml = sec.get("overview_terms")
+    if type(raw_toml) is int and raw_toml >= 0:
+        terms = raw_toml
+    if "E3_OVERVIEW_TERMS" in proc and proc["E3_OVERVIEW_TERMS"].strip():
+        parsed = _parse_env_nonneg_int(proc["E3_OVERVIEW_TERMS"])
+        if parsed is not None:
+            terms = parsed
+    return terms
 
 
 def format_config_value(value: Any) -> str:
@@ -705,6 +752,8 @@ def resolve_effective_entries(
                             parsed_env = parsed_bool
                 elif cfg_field.value_type == "int":
                     parsed_env = _parse_env_int(raw_env)
+                elif cfg_field.value_type == "nonneg_int":
+                    parsed_env = _parse_env_nonneg_int(raw_env)
                 elif cfg_field.value_type == "enum":
                     cand = raw_env.strip().lower()
                     if cand in cfg_field.choices:

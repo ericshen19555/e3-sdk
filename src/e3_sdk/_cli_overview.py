@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import html
 import json
 import re
@@ -49,7 +50,7 @@ from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import E3Error
 from e3_sdk.domains.announcements import get_course_announcements
 from e3_sdk.domains.assignments import get_course_assignments
-from e3_sdk.domains.courses import ParsedCourse
+from e3_sdk.domains.courses import ParsedCourse, get_enrolled_courses, parse_course
 from e3_sdk.domains.grades import get_course_grade_items
 from e3_sdk.domains.mail import list_mail
 from e3_sdk.domains.materials import CourseMaterials, MaterialItem, get_course_materials
@@ -59,6 +60,10 @@ from e3_sdk.domains.quizzes import get_course_quizzes
 DEFAULT_COMPACT_WINDOW_SECONDS = 24 * 3600
 DEFAULT_MAX_DEPTH_DIFF = 2
 DEFAULT_DEPTH_PENALTY = 0.2
+_PERENNIAL_SPAN_SECONDS = 400 * 86400
+_UPCOMING_TERM_LEAD_SECONDS = 14 * 86400
+_TAIPEI_TZ = timezone(timedelta(hours=8))
+_GLOBAL_PREWARM_CHUNK_SIZE = 15
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
@@ -340,40 +345,659 @@ def _prewarm_course_overview(
     enabled: frozenset[str],
 ) -> None:
     """Batch-warm independent WS calls for the course overview via ``call_many_safe``."""
-    if not hasattr(client, "call_many_safe"):
+    _prewarm_global_overview(client, [course_id], enabled)
+
+
+def _prewarm_global_overview(
+    client: MoodleClient,
+    course_ids: Sequence[int],
+    enabled: frozenset[str],
+) -> None:
+    """Batch-warm independent WS calls across one or more courses in bounded chunks."""
+    if not hasattr(client, "call_many_safe") or not course_ids:
         return
     requests_list: list[tuple[str, dict[str, Any]]] = []
-    if "materials" in enabled:
-        requests_list.append(("core_course_get_contents", {"courseid": int(course_id)}))
-        requests_list.append(("mod_folder_get_folders_by_courses", {"courseids": [int(course_id)]}))
-    if "announcements" in enabled or "qa" in enabled:
-        requests_list.append(("mod_forum_get_forums_by_courses", {"courseids": [int(course_id)]}))
-    if "assignments" in enabled:
-        requests_list.append(("mod_assign_get_assignments", {"courseids": [int(course_id)]}))
-    if "quizzes" in enabled:
-        requests_list.append(("mod_quiz_get_quizzes_by_courses", {"courseids": [int(course_id)]}))
+    uid = 0
     if "grades" in enabled:
         try:
             uid = int(client.get_site_info()["userid"])
         except Exception:
             uid = 0
-        if uid > 0:
+    for cid in course_ids:
+        if "materials" in enabled:
+            requests_list.append(("core_course_get_contents", {"courseid": int(cid)}))
+            requests_list.append(("mod_folder_get_folders_by_courses", {"courseids": [int(cid)]}))
+        if "announcements" in enabled or "qa" in enabled:
+            requests_list.append(("mod_forum_get_forums_by_courses", {"courseids": [int(cid)]}))
+        if "assignments" in enabled:
+            requests_list.append(("mod_assign_get_assignments", {"courseids": [int(cid)]}))
+        if "quizzes" in enabled:
+            requests_list.append(("mod_quiz_get_quizzes_by_courses", {"courseids": [int(cid)]}))
+        if "grades" in enabled and uid > 0:
             requests_list.append(
-                ("gradereport_user_get_grade_items", {"courseid": int(course_id), "userid": uid})
+                ("gradereport_user_get_grade_items", {"courseid": int(cid), "userid": uid})
             )
     if "mail" in enabled:
         requests_list.append(
-            ("local_dcpcmail_get_index", {"folder": "inbox", "limit": 50})
+            ("local_dcpcmail_get_index", {"type": "inbox", "itemid": 0, "offset": 0, "limit": 50})
         )
     if "calendar" in enabled:
-        requests_list.append(
-            ("core_calendar_get_action_events_by_timesort", {"limitnum": 50})
-        )
-    if requests_list:
+        requests_list.append(("core_calendar_get_action_events_by_timesort", {"limitnum": 50}))
+
+    for i in range(0, len(requests_list), _GLOBAL_PREWARM_CHUNK_SIZE):
         try:
-            client.call_many_safe(requests_list)
+            client.call_many_safe(requests_list[i : i + _GLOBAL_PREWARM_CHUNK_SIZE])
         except E3Error:
             pass
+
+
+def _course_term_key(parsed: ParsedCourse, startdate: int) -> tuple[Any, ...]:
+    if parsed.term:
+        return ("term", parsed.term)
+    if startdate > 0:
+        dt = datetime.fromtimestamp(startdate, tz=_TAIPEI_TZ)
+        return ("span", dt.year, (dt.month - 1) // 4)
+    return ("other", parsed.id)
+
+
+def select_overview_courses(
+    raw_courses: Sequence[Mapping[str, Any]],
+    *,
+    max_terms: int = 1,
+    now: float | None = None,
+) -> list[ParsedCourse]:
+    """Select enrolled courses for the global overview using ``startdate``/``enddate`` terms.
+
+    - ``max_terms <= 0`` returns all enrolled courses.
+    - Multi-year perennial courses (no ``term`` and ``enddate - startdate > 400d``)
+      do not consume term quota and are excluded when ``max_terms > 0``.
+    - Active started terms (``startdate <= now <= enddate`` or ``enddate == 0``)
+      are prioritized ahead of ended terms; future terms starting within 14 days
+      are also included without displacing the current term.
+    """
+    parsed_all = [parse_course(dict(c)) for c in raw_courses]
+    if max_terms <= 0 or not raw_courses:
+        return parsed_all
+
+    current_ts = time.time() if now is None else now
+    started_terms: dict[tuple[Any, ...], list[tuple[int, int]]] = {}
+    future_terms: dict[tuple[Any, ...], list[int]] = {}
+    item_term_keys: list[tuple[Any, ...] | None] = []
+
+    for raw, parsed in zip(raw_courses, parsed_all):
+        startdate = int(raw.get("startdate") or 0)
+        enddate = int(raw.get("enddate") or 0)
+        is_perennial = (
+            not parsed.term
+            and startdate > 0
+            and enddate > 0
+            and (enddate - startdate) > _PERENNIAL_SPAN_SECONDS
+        )
+        if is_perennial:
+            item_term_keys.append(None)
+            continue
+        tkey = _course_term_key(parsed, startdate)
+        item_term_keys.append(tkey)
+        if startdate > current_ts:
+            future_terms.setdefault(tkey, []).append(startdate)
+        else:
+            started_terms.setdefault(tkey, []).append((startdate, enddate))
+
+    chosen_keys: set[tuple[Any, ...]] = set()
+    if started_terms:
+        ranked_started = sorted(
+            started_terms.items(),
+            key=lambda kv: (
+                any(end == 0 or end >= current_ts for _, end in kv[1]),
+                max(start for start, _ in kv[1]),
+            ),
+            reverse=True,
+        )
+        for tkey, _ in ranked_started[:max_terms]:
+            chosen_keys.add(tkey)
+        for tkey, starts in future_terms.items():
+            if min(starts) - current_ts <= _UPCOMING_TERM_LEAD_SECONDS:
+                chosen_keys.add(tkey)
+    else:
+        ranked_future = sorted(future_terms.items(), key=lambda kv: min(kv[1]))
+        for tkey, _ in ranked_future[:max_terms]:
+            chosen_keys.add(tkey)
+
+    return [
+        parsed
+        for parsed, tkey in zip(parsed_all, item_term_keys)
+        if tkey is not None and tkey in chosen_keys
+    ]
+
+
+def _collect_course_overview_nodes(
+    client: MoodleClient,
+    course: ParsedCourse,
+    *,
+    enabled: frozenset[str],
+    current_ts: float,
+    page_cache: _ClosureCache,
+    window_seconds: int = DEFAULT_COMPACT_WINDOW_SECONDS,
+    global_mode: bool = False,
+    prefetched_mail: Sequence[Any] | None = None,
+    prefetched_calendar: Sequence[dict[str, Any]] | None = None,
+) -> tuple[list[VfsNode], list[VfsNode]]:
+    """Collect ``(upcoming, recent)`` overview nodes for a single course."""
+    if not enabled:
+        return [], []
+
+    course_id = course.id
+    title = course.display_title
+    jump_root_prefix: list[str] = ["courses", f"course:{course_id}"] if global_mode else []
+
+    raw_timeline: list[tuple[int, str, Any]] = []
+    folder_items_by_cmid: dict[int, MaterialItem] = {}
+
+    # 1. Materials
+    if "materials" in enabled:
+        try:
+            mat: CourseMaterials = get_course_materials(client, course_id)
+        except E3Error:
+            mat = CourseMaterials(
+                course_id=course_id,
+                sections=[],
+                items=[],
+                folders=[],
+                resources=[],
+                urls=[],
+                pages=[],
+                labels=[],
+                supervideo_items=[],
+            )
+        for item in mat.items:
+            if item.modname == "supervideo" or item.modname == "label":
+                continue
+            if item.modname == "folder":
+                folder_items_by_cmid[item.cmid] = item
+                for fev in cluster_folder_item_events(item, window_seconds=window_seconds):
+                    raw_timeline.append((fev.timestamp, "folder_event", fev))
+            elif item.timemodified > 0:
+                raw_timeline.append((int(item.timemodified), "material_item", item))
+
+    # 2. Announcements & Q&A
+    if "announcements" in enabled or "qa" in enabled:
+        try:
+            ann_data = get_course_announcements(
+                client,
+                course_id,
+                include_posts=False,
+                include_qa=True,
+                filter_expired=False,
+                all_pages=True,
+            )
+            discussions = list(ann_data.get("discussions") or [])
+        except E3Error:
+            discussions = []
+        forum_names = {str(d.get("forum_name") or "announcements") for d in discussions}
+        multi_forum = len(forum_names) > 1
+        for disc in discussions:
+            ftype = str(disc.get("forum_type") or "").strip().lower()
+            is_news = ftype == "news"
+            if is_news and "announcements" not in enabled:
+                continue
+            if not is_news and "qa" not in enabled:
+                continue
+            ts = int(disc.get("post_time") or disc.get("timestart") or disc.get("created") or 0)
+            if ts <= 0:
+                continue
+            raw_timeline.append((ts, "discussion", (disc, is_news, multi_forum)))
+
+    # 3. Assignments (no per-assignment status calls)
+    if "assignments" in enabled:
+        try:
+            assignments = get_course_assignments(client, course_id, include_status=False)
+        except E3Error:
+            assignments = []
+        for assign in assignments:
+            due_ts = int(assign.get("duedate") or 0)
+            allow_ts = int(assign.get("allowsubmissionsfromdate") or 0)
+            mod_ts = int(assign.get("timemodified") or 0)
+            ts = due_ts or allow_ts or mod_ts
+            if ts <= 0:
+                continue
+            raw_timeline.append((ts, "assignment", assign))
+
+    # 4. Quizzes (strict: real E3 quizzes with questions AND timeclose > 0)
+    if "quizzes" in enabled:
+        try:
+            quizzes = get_course_quizzes(client, course_id, include_reviews=False)
+        except E3Error:
+            quizzes = []
+        for quiz in quizzes:
+            if not _is_real_e3_quiz(quiz):
+                continue
+            tclose = int(quiz.get("timeclose") or 0)
+            if tclose <= 0:
+                continue
+            raw_timeline.append((tclose, "quiz", quiz))
+
+    # 5. Grades (released items with gradedategraded > 0)
+    if "grades" in enabled:
+        try:
+            grade_items = get_course_grade_items(
+                client,
+                course_id,
+                include_hidden=True,
+                include_categories=False,
+            )
+        except E3Error:
+            grade_items = []
+        for idx, gitem in enumerate(grade_items):
+            if gitem.get("itemtype") in ("course", "category"):
+                continue
+            if not gitem.get("is_released"):
+                continue
+            graded_ts = int(gitem.get("gradedategraded") or 0)
+            if graded_ts <= 0:
+                continue
+            raw_timeline.append((graded_ts, "grade", (idx, gitem)))
+
+    # 6. Mail (filtered to course_id)
+    if "mail" in enabled:
+        messages: Sequence[Any]
+        if prefetched_mail is not None:
+            messages = prefetched_mail
+        else:
+            try:
+                mail_data = list_mail(client, folder="inbox", limit=50)
+                messages = list(mail_data.get("messages") or [])
+            except (E3Error, ValueError):
+                messages = []
+        for idx, msg in enumerate(messages):
+            msg_dict: dict[str, Any] = msg.to_dict() if hasattr(msg, "to_dict") else dict(msg)
+            c_obj = msg_dict.get("course")
+            msg_cid = int(c_obj.get("id") or 0) if isinstance(c_obj, Mapping) else 0
+            if msg_cid != course_id:
+                continue
+            ts = int(msg_dict.get("time") or 0)
+            if ts <= 0:
+                continue
+            raw_timeline.append((ts, "mail", (idx, msg_dict)))
+
+    # 7. Calendar (deduplicated: exclude assign/quiz events)
+    if "calendar" in enabled:
+        events: Sequence[dict[str, Any]]
+        if prefetched_calendar is not None:
+            events = prefetched_calendar
+        else:
+            try:
+                events = get_action_events(client, limit=50)
+            except E3Error:
+                events = []
+        for idx, ev in enumerate(events):
+            c_obj = ev.get("course") or {}
+            ev_cid = int(c_obj.get("id") or 0) if isinstance(c_obj, Mapping) else 0
+            if ev_cid != course_id:
+                continue
+            modname = str(ev.get("modulename") or "").strip().lower()
+            if modname in ("assign", "quiz"):
+                continue
+            ts = int(ev.get("timesort") or ev.get("timestart") or 0)
+            if ts <= 0:
+                continue
+            raw_timeline.append((ts, "calendar", (idx, ev)))
+
+    # Run Stage 2 DP compaction across contiguous folder_event runs
+    compacted = compact_timeline_folder_events(raw_timeline, window_seconds=window_seconds)
+
+    upcoming: list[VfsNode] = []
+    recent: list[VfsNode] = []
+    id_prefix = "gov" if global_mode else "ov"
+
+    def _append_node(node: VfsNode, ts: int) -> None:
+        if ts > current_ts:
+            node.meta["overview_bucket"] = "upcoming"
+            upcoming.append(node)
+        else:
+            node.meta["overview_bucket"] = "recent"
+            recent.append(node)
+
+    for ts, kind, payload in compacted:
+        if kind == "folder_event":
+            folder_ev: FolderEvent = payload
+            item = folder_items_by_cmid[folder_ev.cmid]
+            base_node = _material_item_node(client, course_id, item, page_cache=page_cache)
+            sub_str = "/".join(folder_ev.subdir_parts)
+            jump_path = [
+                *jump_root_prefix,
+                f"c:{course_id}:materials",
+                f"c:{course_id}:sec:{folder_ev.section_rel}",
+                f"c:{course_id}:m:{folder_ev.cmid}",
+            ]
+            for k in range(1, len(folder_ev.subdir_parts) + 1):
+                jump_path.append(
+                    f"c:{course_id}:m:{folder_ev.cmid}:subdir:{'/'.join(folder_ev.subdir_parts[:k])}"
+                )
+            jump_meta = {
+                "domain": "materials",
+                "target_id": jump_path[-1],
+                "path_ids": jump_path,
+            }
+            badge = f"{folder_ev.file_count}f" if folder_ev.file_count > 0 else "DIR"
+            prefix = title if global_mode else "FILE"
+            if folder_ev.subdir_parts:
+                tree_nodes = _build_folder_tree_nodes(
+                    item.files, prefix=f"c:{course_id}:m:{folder_ev.cmid}"
+                )
+                sub_node = _find_subdir_node(tree_nodes, folder_ev.subdir_parts)
+                target = sub_node if sub_node is not None else base_node
+                ov_node = _clone_node_for_overview(
+                    target,
+                    overview_id=f"{id_prefix}:{course_id}:mat:{folder_ev.cmid}:{sub_str}:{ts}",
+                    prefix=prefix,
+                    label=f"{folder_ev.folder_title}/{sub_str}",
+                    timestamp=ts,
+                    badge=badge,
+                    jump_meta=jump_meta,
+                )
+            else:
+                ov_node = _clone_node_for_overview(
+                    base_node,
+                    overview_id=f"{id_prefix}:{course_id}:mat:{folder_ev.cmid}::{ts}",
+                    prefix=prefix,
+                    timestamp=ts,
+                    badge=badge,
+                    jump_meta=jump_meta,
+                )
+            _append_node(ov_node, ts)
+
+        elif kind == "material_item":
+            item = payload
+            base_node = _material_item_node(client, course_id, item, page_cache=page_cache)
+            sec_name = item.section_name or f"section_{item.section_id}"
+            sec_rel = _safe_segment(sec_name, "general")
+            cat_prefix = "PAGE" if item.modname in ("page", "book") else ("URL" if item.modname == "url" else "FILE")
+            jump_meta = {
+                "domain": "materials",
+                "target_id": base_node.id,
+                "path_ids": [
+                    *jump_root_prefix,
+                    f"c:{course_id}:materials",
+                    f"c:{course_id}:sec:{sec_rel}",
+                    base_node.id,
+                ],
+            }
+            ov_node = _clone_node_for_overview(
+                base_node,
+                overview_id=f"{id_prefix}:{course_id}:mat:{item.cmid}:{ts}",
+                prefix=title if global_mode else cat_prefix,
+                timestamp=ts,
+                jump_meta=jump_meta,
+            )
+            _append_node(ov_node, ts)
+
+        elif kind == "discussion":
+            disc, is_news, multi_forum = payload
+            disc_id = int(disc.get("discussion") or disc.get("id") or 0)
+            fname = str(disc.get("forum_name") or "announcements")
+            frel = _safe_segment(fname, "forum")
+            if multi_forum:
+                canon_prefix = f"c:{course_id}:f:{frel}"
+                jump_path = [
+                    *jump_root_prefix,
+                    f"c:{course_id}:announcements",
+                    f"c:{course_id}:forum:{frel}",
+                    f"{canon_prefix}:disc:{disc_id}",
+                ]
+            else:
+                canon_prefix = f"c:{course_id}:ann"
+                jump_path = [
+                    *jump_root_prefix,
+                    f"c:{course_id}:announcements",
+                    f"{canon_prefix}:disc:{disc_id}",
+                ]
+            base_node = _discussion_node(client, disc, prefix=canon_prefix)
+            replies = int(disc.get("numreplies") or 0)
+            pinned = bool(disc.get("pinned"))
+            cat_label = "ANNO" if is_news else "Q&A"
+            badge_parts: list[str] = []
+            if global_mode:
+                badge_parts.append(cat_label)
+            if pinned:
+                badge_parts.append("PIN")
+            if replies > 0:
+                badge_parts.append(f"{replies}r")
+            badge_str = " ".join(badge_parts) if badge_parts else base_node.badge
+            ov_node = _clone_node_for_overview(
+                base_node,
+                overview_id=f"{id_prefix}:{course_id}:disc:{disc_id}",
+                prefix=title if global_mode else cat_label,
+                timestamp=ts,
+                badge=badge_str,
+                jump_meta={
+                    "domain": "announcements",
+                    "target_id": base_node.id,
+                    "path_ids": jump_path,
+                },
+            )
+            _append_node(ov_node, ts)
+
+        elif kind == "assignment":
+            assign = payload
+            base_node = _assignment_node(client, course_id, assign, is_staff=False)
+            aid = int(assign.get("id") or 0)
+            ov_node = _clone_node_for_overview(
+                base_node,
+                overview_id=f"{id_prefix}:{course_id}:assign:{aid}",
+                prefix=title if global_mode else "ASSIGN",
+                timestamp=ts,
+                jump_meta={
+                    "domain": "assignments",
+                    "target_id": base_node.id,
+                    "path_ids": [*jump_root_prefix, f"c:{course_id}:assignments", base_node.id],
+                },
+            )
+            _append_node(ov_node, ts)
+
+        elif kind == "quiz":
+            quiz = payload
+            base_node = _quiz_node(client, course_id, quiz)
+            qid = int(quiz.get("id") or 0)
+            ov_node = _clone_node_for_overview(
+                base_node,
+                overview_id=f"{id_prefix}:{course_id}:quiz:{qid}",
+                prefix=title if global_mode else "QUIZ",
+                timestamp=ts,
+                jump_meta={
+                    "domain": "quizzes",
+                    "target_id": base_node.id,
+                    "path_ids": [*jump_root_prefix, f"c:{course_id}:quizzes", base_node.id],
+                },
+            )
+            _append_node(ov_node, ts)
+
+        elif kind == "grade":
+            g_idx, gitem = payload
+            name = str(gitem.get("itemname") or gitem.get("itemtype") or f"item_{g_idx}")
+            clean_grade = _strip_grade_html(gitem.get("gradeformatted"))
+            hidden = " (hidden)" if gitem.get("gradeishidden") else ""
+
+            def _grade_preview(it: dict[str, Any] = gitem, _n: str = name, _cg: str = clean_grade) -> str:
+                lines = [
+                    f"# {_n}",
+                    "",
+                    f"- Grade: {_cg}",
+                    f"- Range: {it.get('rangeformatted') or '-'}",
+                    f"- Percentage: {it.get('percentageformatted') or '-'}",
+                    f"- Weight: {it.get('weightformatted') or '-'}",
+                    f"- Graded: {_fmt_ts(int(it.get('gradedategraded') or 0) or None)}",
+                    f"- Hidden: {'yes' if it.get('gradeishidden') else 'no'}",
+                ]
+                if it.get("feedback"):
+                    lines.extend(
+                        ["", "## Feedback", "", html_to_markdown(str(it["feedback"]), base_url=client.base_url)]
+                    )
+                return "\n".join(lines)
+
+            def _grade_export(dest_root: Path, _item: dict[str, Any] = gitem) -> ExportPlan:
+                single = [_item]
+                return ExportPlan(
+                    generated=[
+                        GeneratedFile(
+                            dest_root / "grades.json",
+                            json.dumps(single, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                        ),
+                        GeneratedFile(
+                            dest_root / "grades.md",
+                            _grades_to_md(title, single, base_url=client.base_url),
+                        ),
+                    ]
+                )
+
+            canon_id = f"c:{course_id}:grade:{g_idx}"
+            ov_node = VfsNode(
+                id=f"{id_prefix}:{course_id}:grade:{g_idx}",
+                label=name,
+                kind="grade",
+                is_dir=False,
+                badge=f"{clean_grade}{hidden}",
+                timestamp=ts,
+                preview_loader=_grade_preview,
+                export_collector=_grade_export,
+                meta={
+                    "prefix": title if global_mode else "GRADE",
+                    "overview_jump": {
+                        "domain": "grades",
+                        "target_id": canon_id,
+                        "path_ids": [*jump_root_prefix, f"c:{course_id}:grades", canon_id],
+                    },
+                    "batch_export": _make_batch_export_meta(
+                        kind="grades",
+                        group_id=f"c:{course_id}:grades",
+                        title=title,
+                        stem="grades",
+                        record=gitem,
+                        to_md=lambda recs: _grades_to_md(title, recs, base_url=client.base_url),
+                    ),
+                },
+            )
+            _append_node(ov_node, ts)
+
+        elif kind == "mail":
+            m_idx, msg_dict = payload
+            subject = str(msg_dict.get("subject") or "-")
+            sender_obj = msg_dict.get("sender")
+            sender = str(
+                sender_obj.get("fullname") if isinstance(sender_obj, Mapping) else (sender_obj or "-")
+            ) or "-"
+            unread = bool(msg_dict.get("unread"))
+            att_count = int(msg_dict.get("attachments") or 0)
+
+            def _mail_preview(
+                _sub: str = subject,
+                _snd: str = sender,
+                _u: bool = unread,
+                _t: int = ts,
+                _a: int = att_count,
+            ) -> str:
+                return "\n".join(
+                    [
+                        f"# {_sub}",
+                        "",
+                        f"- From: {_snd}",
+                        f"- Course: {title}",
+                        f"- Time: {_fmt_ts(_t)}",
+                        f"- Status: {'unread' if _u else 'read'}",
+                        f"- Attachments: {_a}",
+                        "",
+                        "_Note: Message bodies are not opened to preserve read state._",
+                    ]
+                )
+
+            def _mail_export(dest_root: Path, _rec: dict[str, Any] = msg_dict) -> ExportPlan:
+                single = [_rec]
+                return ExportPlan(
+                    generated=[
+                        GeneratedFile(
+                            dest_root / "inbox.json",
+                            json.dumps(single, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                        ),
+                        GeneratedFile(dest_root / "inbox.md", _mail_to_md("inbox", single)),
+                    ]
+                )
+
+            mail_badge = "UNREAD" if unread else ("MAIL" if global_mode else "READ")
+            ov_node = VfsNode(
+                id=f"{id_prefix}:{course_id}:mail:{msg_dict.get('id') or m_idx}",
+                label=subject,
+                kind="mail",
+                is_dir=False,
+                badge=mail_badge,
+                timestamp=ts,
+                preview_loader=_mail_preview,
+                export_collector=_mail_export,
+                meta={
+                    "prefix": title if global_mode else "MAIL",
+                    "batch_export": _make_batch_export_meta(
+                        kind="mail",
+                        group_id="mail:inbox",
+                        title="inbox",
+                        stem="inbox",
+                        record=msg_dict,
+                        to_md=lambda recs: _mail_to_md("inbox", recs),
+                    ),
+                },
+            )
+            _append_node(ov_node, ts)
+
+        elif kind == "calendar":
+            ev_idx, ev = payload
+            ev_title = str(ev.get("normalized_name") or ev.get("name") or f"event_{ev_idx}")
+            ev_kind = str(ev.get("reminder_kind") or ev.get("eventtype") or "-").upper()
+
+            def _cal_preview(_ev: dict[str, Any] = ev, _t: str = ev_title, _ts: int = ts, _k: str = ev_kind) -> str:
+                lines = [
+                    f"# {_t}",
+                    "",
+                    f"- Kind: `{_k}`",
+                    f"- Course: {title}",
+                    f"- Due / Start: {_fmt_ts(_ts)}",
+                ]
+                if _ev.get("description"):
+                    lines.extend(["", html_to_markdown(str(_ev["description"]), base_url=client.base_url)])
+                return "\n".join(lines)
+
+            def _cal_export(dest_root: Path, _ev: dict[str, Any] = ev) -> ExportPlan:
+                single = [_ev]
+                return ExportPlan(
+                    generated=[
+                        GeneratedFile(
+                            dest_root / "calendar.json",
+                            json.dumps(single, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                        ),
+                        GeneratedFile(dest_root / "calendar.md", _calendar_to_md("calendar", single)),
+                    ]
+                )
+
+            ov_node = VfsNode(
+                id=f"{id_prefix}:{course_id}:cal:{ev.get('id') or ev_idx}",
+                label=ev_title,
+                kind="event",
+                is_dir=False,
+                badge=ev_kind,
+                timestamp=ts,
+                preview_loader=_cal_preview,
+                export_collector=_cal_export,
+                meta={
+                    "prefix": title if global_mode else "EVENT",
+                    "batch_export": _make_batch_export_meta(
+                        kind="calendar",
+                        group_id="calendar:action",
+                        title="calendar",
+                        stem="calendar",
+                        record=ev,
+                        to_md=lambda recs: _calendar_to_md("calendar", recs),
+                    ),
+                },
+            )
+            _append_node(ov_node, ts)
+
+    return upcoming, recent
 
 
 def build_course_overview_root(
@@ -395,7 +1019,6 @@ def build_course_overview_root(
         OVERVIEW_INCLUDE_CHOICES if include_types is None else (t.lower() for t in include_types)
     )
     course_id = course.id
-    title = course.display_title
     cache = _ClosureCache()
     page_cache = _ClosureCache()
 
@@ -406,501 +1029,17 @@ def build_course_overview_root(
     def _load_entries() -> list[VfsNode]:
         if not enabled:
             return []
-
         current_ts = time.time() if now is None else now
         _prewarm_course_overview(client, course_id, enabled)
-
-        raw_timeline: list[tuple[int, str, Any]] = []
-        folder_items_by_cmid: dict[int, MaterialItem] = {}
-
-        # 1. Materials
-        if "materials" in enabled:
-            try:
-                mat: CourseMaterials = get_course_materials(client, course_id)
-            except E3Error:
-                mat = CourseMaterials(
-                    course_id=course_id,
-                    sections=[],
-                    items=[],
-                    folders=[],
-                    resources=[],
-                    urls=[],
-                    pages=[],
-                    labels=[],
-                    supervideo_items=[],
-                )
-            for item in mat.items:
-                if item.modname == "supervideo" or item.modname == "label":
-                    continue
-                if item.modname == "folder":
-                    folder_items_by_cmid[item.cmid] = item
-                    for fev in cluster_folder_item_events(item, window_seconds=window_seconds):
-                        raw_timeline.append((fev.timestamp, "folder_event", fev))
-                elif item.timemodified > 0:
-                    raw_timeline.append((int(item.timemodified), "material_item", item))
-
-        # 2. Announcements & Q&A
-        if "announcements" in enabled or "qa" in enabled:
-            try:
-                ann_data = get_course_announcements(
-                    client,
-                    course_id,
-                    include_posts=False,
-                    include_qa=True,
-                    filter_expired=False,
-                    all_pages=True,
-                )
-                discussions = list(ann_data.get("discussions") or [])
-            except E3Error:
-                discussions = []
-            # Match canonical announcements/ single-vs-multi forum ID layout
-            forum_names = {str(d.get("forum_name") or "announcements") for d in discussions}
-            multi_forum = len(forum_names) > 1
-            for disc in discussions:
-                ftype = str(disc.get("forum_type") or "").strip().lower()
-                is_news = ftype == "news"
-                if is_news and "announcements" not in enabled:
-                    continue
-                if not is_news and "qa" not in enabled:
-                    continue
-                ts = int(disc.get("post_time") or disc.get("timestart") or disc.get("created") or 0)
-                if ts <= 0:
-                    continue
-                raw_timeline.append((ts, "discussion", (disc, is_news, multi_forum)))
-
-        # 3. Assignments (no per-assignment status calls)
-        if "assignments" in enabled:
-            try:
-                assignments = get_course_assignments(client, course_id, include_status=False)
-            except E3Error:
-                assignments = []
-            for assign in assignments:
-                due_ts = int(assign.get("duedate") or 0)
-                allow_ts = int(assign.get("allowsubmissionsfromdate") or 0)
-                mod_ts = int(assign.get("timemodified") or 0)
-                ts = due_ts or allow_ts or mod_ts
-                if ts <= 0:
-                    continue
-                raw_timeline.append((ts, "assignment", assign))
-
-        # 4. Quizzes (strict: real E3 quizzes with questions AND timeclose > 0)
-        if "quizzes" in enabled:
-            try:
-                quizzes = get_course_quizzes(client, course_id, include_reviews=False)
-            except E3Error:
-                quizzes = []
-            for quiz in quizzes:
-                if not _is_real_e3_quiz(quiz):
-                    continue
-                tclose = int(quiz.get("timeclose") or 0)
-                if tclose <= 0:
-                    continue
-                raw_timeline.append((tclose, "quiz", quiz))
-
-        # 5. Grades (released items with gradedategraded > 0)
-        if "grades" in enabled:
-            try:
-                grade_items = get_course_grade_items(
-                    client,
-                    course_id,
-                    include_hidden=True,
-                    include_categories=False,
-                )
-            except E3Error:
-                grade_items = []
-            for idx, gitem in enumerate(grade_items):
-                if gitem.get("itemtype") in ("course", "category"):
-                    continue
-                if not gitem.get("is_released"):
-                    continue
-                graded_ts = int(gitem.get("gradedategraded") or 0)
-                if graded_ts <= 0:
-                    continue
-                raw_timeline.append((graded_ts, "grade", (idx, gitem)))
-
-        # 6. Mail (filtered to course_id)
-        if "mail" in enabled:
-            try:
-                mail_data = list_mail(client, folder="inbox", limit=50)
-                messages = list(mail_data.get("messages") or [])
-            except (E3Error, ValueError):
-                messages = []
-            for idx, msg in enumerate(messages):
-                msg_dict: dict[str, Any] = msg.to_dict() if hasattr(msg, "to_dict") else dict(msg)
-                c_obj = msg_dict.get("course")
-                msg_cid = int(c_obj.get("id") or 0) if isinstance(c_obj, Mapping) else 0
-                if msg_cid != course_id:
-                    continue
-                ts = int(msg_dict.get("time") or 0)
-                if ts <= 0:
-                    continue
-                raw_timeline.append((ts, "mail", (idx, msg_dict)))
-
-        # 7. Calendar (deduplicated: exclude assign/quiz events)
-        if "calendar" in enabled:
-            try:
-                events = get_action_events(client, limit=50)
-            except E3Error:
-                events = []
-            for idx, ev in enumerate(events):
-                c_obj = ev.get("course") or {}
-                ev_cid = int(c_obj.get("id") or 0) if isinstance(c_obj, Mapping) else 0
-                if ev_cid != course_id:
-                    continue
-                modname = str(ev.get("modulename") or "").strip().lower()
-                if modname in ("assign", "quiz"):
-                    continue
-                ts = int(ev.get("timesort") or ev.get("timestart") or 0)
-                if ts <= 0:
-                    continue
-                raw_timeline.append((ts, "calendar", (idx, ev)))
-
-        # Run Stage 2 DP compaction across contiguous folder_event runs
-        compacted = compact_timeline_folder_events(raw_timeline, window_seconds=window_seconds)
-
-        # Materialize VfsNodes and partition into Upcoming (asc) vs Recent (desc)
-        upcoming: list[VfsNode] = []
-        recent: list[VfsNode] = []
-
-        def _append_node(node: VfsNode, ts: int) -> None:
-            if ts > current_ts:
-                node.meta["overview_bucket"] = "upcoming"
-                upcoming.append(node)
-            else:
-                node.meta["overview_bucket"] = "recent"
-                recent.append(node)
-
-        for ts, kind, payload in compacted:
-            if kind == "folder_event":
-                folder_ev: FolderEvent = payload
-                item = folder_items_by_cmid[folder_ev.cmid]
-                base_node = _material_item_node(client, course_id, item, page_cache=page_cache)
-                sub_str = "/".join(folder_ev.subdir_parts)
-                jump_path = [
-                    f"c:{course_id}:materials",
-                    f"c:{course_id}:sec:{folder_ev.section_rel}",
-                    f"c:{course_id}:m:{folder_ev.cmid}",
-                ]
-                for k in range(1, len(folder_ev.subdir_parts) + 1):
-                    jump_path.append(
-                        f"c:{course_id}:m:{folder_ev.cmid}:subdir:{'/'.join(folder_ev.subdir_parts[:k])}"
-                    )
-                jump_meta = {
-                    "domain": "materials",
-                    "target_id": jump_path[-1],
-                    "path_ids": jump_path,
-                }
-                badge = f"{folder_ev.file_count}f" if folder_ev.file_count > 0 else "DIR"
-                if folder_ev.subdir_parts:
-                    tree_nodes = _build_folder_tree_nodes(
-                        item.files, prefix=f"c:{course_id}:m:{folder_ev.cmid}"
-                    )
-                    sub_node = _find_subdir_node(tree_nodes, folder_ev.subdir_parts)
-                    target = sub_node if sub_node is not None else base_node
-                    ov_node = _clone_node_for_overview(
-                        target,
-                        overview_id=f"ov:{course_id}:mat:{folder_ev.cmid}:{sub_str}:{ts}",
-                        prefix="FILE",
-                        label=f"{folder_ev.folder_title}/{sub_str}",
-                        timestamp=ts,
-                        badge=badge,
-                        jump_meta=jump_meta,
-                    )
-                else:
-                    ov_node = _clone_node_for_overview(
-                        base_node,
-                        overview_id=f"ov:{course_id}:mat:{folder_ev.cmid}::{ts}",
-                        prefix="FILE",
-                        timestamp=ts,
-                        badge=badge,
-                        jump_meta=jump_meta,
-                    )
-                _append_node(ov_node, ts)
-
-            elif kind == "material_item":
-                item = payload
-                base_node = _material_item_node(client, course_id, item, page_cache=page_cache)
-                sec_name = item.section_name or f"section_{item.section_id}"
-                sec_rel = _safe_segment(sec_name, "general")
-                prefix = "PAGE" if item.modname in ("page", "book") else ("URL" if item.modname == "url" else "FILE")
-                jump_meta = {
-                    "domain": "materials",
-                    "target_id": base_node.id,
-                    "path_ids": [
-                        f"c:{course_id}:materials",
-                        f"c:{course_id}:sec:{sec_rel}",
-                        base_node.id,
-                    ],
-                }
-                ov_node = _clone_node_for_overview(
-                    base_node,
-                    overview_id=f"ov:{course_id}:mat:{item.cmid}:{ts}",
-                    prefix=prefix,
-                    timestamp=ts,
-                    jump_meta=jump_meta,
-                )
-                _append_node(ov_node, ts)
-
-            elif kind == "discussion":
-                disc, is_news, multi_forum = payload
-                disc_id = int(disc.get("discussion") or disc.get("id") or 0)
-                fname = str(disc.get("forum_name") or "announcements")
-                frel = _safe_segment(fname, "forum")
-                if multi_forum:
-                    canon_prefix = f"c:{course_id}:f:{frel}"
-                    jump_path = [
-                        f"c:{course_id}:announcements",
-                        f"c:{course_id}:forum:{frel}",
-                        f"{canon_prefix}:disc:{disc_id}",
-                    ]
-                else:
-                    canon_prefix = f"c:{course_id}:ann"
-                    jump_path = [
-                        f"c:{course_id}:announcements",
-                        f"{canon_prefix}:disc:{disc_id}",
-                    ]
-                base_node = _discussion_node(client, disc, prefix=canon_prefix)
-                replies = int(disc.get("numreplies") or 0)
-                pinned = bool(disc.get("pinned"))
-                badge_parts: list[str] = []
-                if pinned:
-                    badge_parts.append("PIN")
-                if replies > 0:
-                    badge_parts.append(f"{replies}r")
-                badge_str = " ".join(badge_parts) if badge_parts else base_node.badge
-                ov_node = _clone_node_for_overview(
-                    base_node,
-                    overview_id=f"ov:{course_id}:disc:{disc_id}",
-                    prefix="ANNO" if is_news else "Q&A",
-                    timestamp=ts,
-                    badge=badge_str,
-                    jump_meta={
-                        "domain": "announcements",
-                        "target_id": base_node.id,
-                        "path_ids": jump_path,
-                    },
-                )
-                _append_node(ov_node, ts)
-
-            elif kind == "assignment":
-                assign = payload
-                base_node = _assignment_node(client, course_id, assign, is_staff=False)
-                aid = int(assign.get("id") or 0)
-                ov_node = _clone_node_for_overview(
-                    base_node,
-                    overview_id=f"ov:{course_id}:assign:{aid}",
-                    prefix="ASSIGN",
-                    timestamp=ts,
-                    jump_meta={
-                        "domain": "assignments",
-                        "target_id": base_node.id,
-                        "path_ids": [f"c:{course_id}:assignments", base_node.id],
-                    },
-                )
-                _append_node(ov_node, ts)
-
-            elif kind == "quiz":
-                quiz = payload
-                base_node = _quiz_node(client, course_id, quiz)
-                qid = int(quiz.get("id") or 0)
-                ov_node = _clone_node_for_overview(
-                    base_node,
-                    overview_id=f"ov:{course_id}:quiz:{qid}",
-                    prefix="QUIZ",
-                    timestamp=ts,
-                    jump_meta={
-                        "domain": "quizzes",
-                        "target_id": base_node.id,
-                        "path_ids": [f"c:{course_id}:quizzes", base_node.id],
-                    },
-                )
-                _append_node(ov_node, ts)
-
-            elif kind == "grade":
-                g_idx, gitem = payload
-                name = str(gitem.get("itemname") or gitem.get("itemtype") or f"item_{g_idx}")
-                clean_grade = _strip_grade_html(gitem.get("gradeformatted"))
-                hidden = " (hidden)" if gitem.get("gradeishidden") else ""
-
-                def _grade_preview(it: dict[str, Any] = gitem, _n: str = name, _cg: str = clean_grade) -> str:
-                    lines = [
-                        f"# {_n}",
-                        "",
-                        f"- Grade: {_cg}",
-                        f"- Range: {it.get('rangeformatted') or '-'}",
-                        f"- Percentage: {it.get('percentageformatted') or '-'}",
-                        f"- Weight: {it.get('weightformatted') or '-'}",
-                        f"- Graded: {_fmt_ts(int(it.get('gradedategraded') or 0) or None)}",
-                        f"- Hidden: {'yes' if it.get('gradeishidden') else 'no'}",
-                    ]
-                    if it.get("feedback"):
-                        lines.extend(
-                            ["", "## Feedback", "", html_to_markdown(str(it["feedback"]), base_url=client.base_url)]
-                        )
-                    return "\n".join(lines)
-
-                def _grade_export(dest_root: Path, _item: dict[str, Any] = gitem) -> ExportPlan:
-                    single = [_item]
-                    return ExportPlan(
-                        generated=[
-                            GeneratedFile(
-                                dest_root / "grades.json",
-                                json.dumps(single, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                            ),
-                            GeneratedFile(
-                                dest_root / "grades.md",
-                                _grades_to_md(title, single, base_url=client.base_url),
-                            ),
-                        ]
-                    )
-
-                canon_id = f"c:{course_id}:grade:{g_idx}"
-                ov_node = VfsNode(
-                    id=f"ov:{course_id}:grade:{g_idx}",
-                    label=name,
-                    kind="grade",
-                    is_dir=False,
-                    badge=f"{clean_grade}{hidden}",
-                    timestamp=ts,
-                    preview_loader=_grade_preview,
-                    export_collector=_grade_export,
-                    meta={
-                        "prefix": "GRADE",
-                        "overview_jump": {
-                            "domain": "grades",
-                            "target_id": canon_id,
-                            "path_ids": [f"c:{course_id}:grades", canon_id],
-                        },
-                        "batch_export": _make_batch_export_meta(
-                            kind="grades",
-                            group_id=f"c:{course_id}:grades",
-                            title=title,
-                            stem="grades",
-                            record=gitem,
-                            to_md=lambda recs: _grades_to_md(title, recs, base_url=client.base_url),
-                        ),
-                    },
-                )
-                _append_node(ov_node, ts)
-
-            elif kind == "mail":
-                m_idx, msg_dict = payload
-                subject = str(msg_dict.get("subject") or "-")
-                sender_obj = msg_dict.get("sender")
-                sender = str(
-                    sender_obj.get("fullname") if isinstance(sender_obj, Mapping) else (sender_obj or "-")
-                ) or "-"
-                unread = bool(msg_dict.get("unread"))
-                att_count = int(msg_dict.get("attachments") or 0)
-
-                def _mail_preview(
-                    _sub: str = subject,
-                    _snd: str = sender,
-                    _u: bool = unread,
-                    _t: int = ts,
-                    _a: int = att_count,
-                ) -> str:
-                    return "\n".join(
-                        [
-                            f"# {_sub}",
-                            "",
-                            f"- From: {_snd}",
-                            f"- Course: {title}",
-                            f"- Time: {_fmt_ts(_t)}",
-                            f"- Status: {'unread' if _u else 'read'}",
-                            f"- Attachments: {_a}",
-                            "",
-                            "_Note: Message bodies are not opened to preserve read state._",
-                        ]
-                    )
-
-                def _mail_export(dest_root: Path, _rec: dict[str, Any] = msg_dict) -> ExportPlan:
-                    single = [_rec]
-                    return ExportPlan(
-                        generated=[
-                            GeneratedFile(
-                                dest_root / "inbox.json",
-                                json.dumps(single, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                            ),
-                            GeneratedFile(dest_root / "inbox.md", _mail_to_md("inbox", single)),
-                        ]
-                    )
-
-                ov_node = VfsNode(
-                    id=f"ov:{course_id}:mail:{msg_dict.get('id') or m_idx}",
-                    label=subject,
-                    kind="mail",
-                    is_dir=False,
-                    badge="UNREAD" if unread else "READ",
-                    timestamp=ts,
-                    preview_loader=_mail_preview,
-                    export_collector=_mail_export,
-                    meta={
-                        "prefix": "MAIL",
-                        "batch_export": _make_batch_export_meta(
-                            kind="mail",
-                            group_id="mail:inbox",
-                            title="inbox",
-                            stem="inbox",
-                            record=msg_dict,
-                            to_md=lambda recs: _mail_to_md("inbox", recs),
-                        ),
-                    },
-                )
-                _append_node(ov_node, ts)
-
-            elif kind == "calendar":
-                ev_idx, ev = payload
-                ev_title = str(ev.get("normalized_name") or ev.get("name") or f"event_{ev_idx}")
-                ev_kind = str(ev.get("reminder_kind") or ev.get("eventtype") or "-").upper()
-
-                def _cal_preview(_ev: dict[str, Any] = ev, _t: str = ev_title, _ts: int = ts, _k: str = ev_kind) -> str:
-                    lines = [
-                        f"# {_t}",
-                        "",
-                        f"- Kind: `{_k}`",
-                        f"- Course: {title}",
-                        f"- Due / Start: {_fmt_ts(_ts)}",
-                    ]
-                    if _ev.get("description"):
-                        lines.extend(["", html_to_markdown(str(_ev["description"]), base_url=client.base_url)])
-                    return "\n".join(lines)
-
-                def _cal_export(dest_root: Path, _ev: dict[str, Any] = ev) -> ExportPlan:
-                    single = [_ev]
-                    return ExportPlan(
-                        generated=[
-                            GeneratedFile(
-                                dest_root / "calendar.json",
-                                json.dumps(single, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                            ),
-                            GeneratedFile(dest_root / "calendar.md", _calendar_to_md("calendar", single)),
-                        ]
-                    )
-
-                ov_node = VfsNode(
-                    id=f"ov:{course_id}:cal:{ev.get('id') or ev_idx}",
-                    label=ev_title,
-                    kind="event",
-                    is_dir=False,
-                    badge=ev_kind,
-                    timestamp=ts,
-                    preview_loader=_cal_preview,
-                    export_collector=_cal_export,
-                    meta={
-                        "prefix": "EVENT",
-                        "batch_export": _make_batch_export_meta(
-                            kind="calendar",
-                            group_id="calendar:action",
-                            title="calendar",
-                            stem="calendar",
-                            record=ev,
-                            to_md=lambda recs: _calendar_to_md("calendar", recs),
-                        ),
-                    },
-                )
-                _append_node(ov_node, ts)
-
+        upcoming, recent = _collect_course_overview_nodes(
+            client,
+            course,
+            enabled=enabled,
+            current_ts=current_ts,
+            page_cache=page_cache,
+            window_seconds=window_seconds,
+            global_mode=False,
+        )
         upcoming.sort(key=lambda n: (n.timestamp or 0, n.label.lower()))
         recent.sort(key=lambda n: (-(n.timestamp or 0), n.label.lower()))
         return upcoming + recent
@@ -915,5 +1054,92 @@ def build_course_overview_root(
         downloadable=False,
         children_loader=_load_entries,
         on_clear=_clear,
+        meta={"overview_sections": True},
+    )
+
+
+def build_global_overview_root(
+    client: MoodleClient,
+    *,
+    include_test_zone: bool = False,
+    include_types: Sequence[str] | None = None,
+    max_terms: int = 1,
+    now: float | None = None,
+    label: str = "overview",
+    window_seconds: int = DEFAULT_COMPACT_WINDOW_SECONDS,
+) -> VfsNode:
+    """Build the workspace-level chronological ``overview/`` directory across recent active terms.
+
+    Sets ``auto_preview_children=False`` so startup and cursor hover emit zero
+    extra network calls; pressing ``Enter`` or ``r`` loads and caches the timeline.
+    """
+    enabled = frozenset(
+        OVERVIEW_INCLUDE_CHOICES if include_types is None else (t.lower() for t in include_types)
+    )
+    page_cache = _ClosureCache()
+
+    def _load_entries() -> list[VfsNode]:
+        if not enabled:
+            return []
+        current_ts = time.time() if now is None else now
+        try:
+            raw_courses = get_enrolled_courses(
+                client, include_test_zone=include_test_zone, strip_images=True
+            )
+        except E3Error:
+            return []
+        selected = select_overview_courses(raw_courses, max_terms=max_terms, now=current_ts)
+        if not selected:
+            return []
+
+        _prewarm_global_overview(client, [c.id for c in selected], enabled)
+
+        prefetched_mail: list[Any] | None = None
+        if "mail" in enabled:
+            try:
+                mail_data = list_mail(client, folder="inbox", limit=50)
+                prefetched_mail = list(mail_data.get("messages") or [])
+            except (E3Error, ValueError):
+                prefetched_mail = []
+
+        prefetched_calendar: list[dict[str, Any]] | None = None
+        if "calendar" in enabled:
+            try:
+                prefetched_calendar = list(get_action_events(client, limit=50))
+            except E3Error:
+                prefetched_calendar = []
+
+        upcoming: list[VfsNode] = []
+        recent: list[VfsNode] = []
+        for course in selected:
+            c_up, c_rec = _collect_course_overview_nodes(
+                client,
+                course,
+                enabled=enabled,
+                current_ts=current_ts,
+                page_cache=page_cache,
+                window_seconds=window_seconds,
+                global_mode=True,
+                prefetched_mail=prefetched_mail,
+                prefetched_calendar=prefetched_calendar,
+            )
+            upcoming.extend(c_up)
+            recent.extend(c_rec)
+
+        upcoming.sort(key=lambda n: (n.timestamp or 0, n.label.lower()))
+        recent.sort(key=lambda n: (-(n.timestamp or 0), n.label.lower()))
+        return upcoming + recent
+
+    return VfsNode(
+        id="overview:global",
+        label=label,
+        kind="overview",
+        is_dir=True,
+        badge="OVERVIEW",
+        rel_path="overview",
+        downloadable=False,
+        auto_preview_children=False,
+        children_loader=_load_entries,
+        on_clear=page_cache.clear,
         meta={"overview_sections": True},
     )

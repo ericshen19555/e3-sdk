@@ -669,3 +669,300 @@ def test_overview_left_pane_highlights_upcoming_metadata_yellow():
     up_row_inactive = next(r for r in rows_after if "Due Soon" in r and "Preview:" not in r)
     assert "\x1b[33m" in up_row_inactive
 
+
+def test_overview_terms_config_validation_and_env(tmp_path: Path):
+    from e3_sdk._cli_config import resolve_tui_overview_terms
+
+    cfg_zero = tmp_path / "c0.toml"
+    cfg_zero.write_text("[tui]\noverview_terms = 0\n", encoding="utf-8")
+    loaded0 = load_config_lenient(cfg_zero)
+    assert not loaded0.issues
+    assert resolve_tui_overview_terms(loaded0, environ={}) == 0
+
+    cfg_neg = tmp_path / "cn.toml"
+    cfg_neg.write_text("[tui]\noverview_terms = -1\n", encoding="utf-8")
+    loadedn = load_config_lenient(cfg_neg)
+    assert any("overview_terms" in i.message for i in loadedn.issues)
+    assert resolve_tui_overview_terms(loadedn, environ={}) == 1
+
+    assert resolve_tui_overview_terms(loaded0, environ={"E3_OVERVIEW_TERMS": "3"}) == 3
+    assert resolve_tui_overview_terms(loaded0, environ={"E3_OVERVIEW_TERMS": "0"}) == 0
+    assert resolve_tui_overview_terms(loadedn, environ={"E3_OVERVIEW_TERMS": "bad"}) == 1
+
+    tmpl = render_default_config_template()
+    assert "# overview_terms = 1" in tmpl
+
+
+def test_select_overview_courses_term_selection():
+    from datetime import datetime, timedelta, timezone
+    from e3_sdk._cli_overview import select_overview_courses
+
+    tw = timezone(timedelta(hours=8))
+
+    def _ts(y: int, m: int, d: int) -> int:
+        return int(datetime(y, m, d, tzinfo=tw).timestamp())
+
+    now = _ts(2026, 12, 31)
+    raw = [
+        # Perennial 18-year course (excluded when max_terms > 0)
+        {
+            "id": 1,
+            "shortname": "GEEOC2022",
+            "fullname": "Gender Equity",
+            "startdate": _ts(2022, 8, 1),
+            "enddate": _ts(2040, 8, 1),
+        },
+        # Ended previous term 1142
+        {
+            "id": 2,
+            "shortname": "1142.CS100",
+            "fullname": "1142.CS100.Old",
+            "startdate": _ts(2026, 2, 16),
+            "enddate": _ts(2026, 6, 30),
+        },
+        # Currently active term 1151
+        {
+            "id": 3,
+            "shortname": "1151.CS101",
+            "fullname": "1151.CS101.Networks",
+            "startdate": _ts(2026, 9, 7),
+            "enddate": _ts(2027, 2, 28),
+        },
+        # Future term 1152 (> 14 days away)
+        {
+            "id": 4,
+            "shortname": "1152.CS102",
+            "fullname": "1152.CS102.DS",
+            "startdate": _ts(2027, 2, 15),
+            "enddate": _ts(2027, 9, 12),
+        },
+    ]
+
+    assert [c.id for c in select_overview_courses(raw, max_terms=1, now=now)] == [3]
+    assert [c.id for c in select_overview_courses(raw, max_terms=2, now=now)] == [2, 3]
+    assert [c.id for c in select_overview_courses(raw, max_terms=0, now=now)] == [1, 2, 3, 4]
+
+    # Future term starting within 14 days is also included alongside active term
+    soon_future = list(raw) + [
+        {
+            "id": 5,
+            "shortname": "115W.CS199",
+            "fullname": "115W.CS199.Winter",
+            "startdate": _ts(2027, 1, 10),
+            "enddate": _ts(2027, 2, 10),
+        }
+    ]
+    assert [c.id for c in select_overview_courses(soon_future, max_terms=1, now=now)] == [3, 5]
+
+    # Fallback when NO courses have started yet
+    only_future = [raw[3]]
+    assert [c.id for c in select_overview_courses(only_future, max_terms=1, now=now)] == [4]
+
+
+def test_global_overview_prefixes_badges_and_ordering():
+    import time
+    from e3_sdk._cli_browser import _format_row_metadata
+    from e3_sdk._cli_overview import build_global_overview_root
+
+    now = int(time.time())
+    term_start = now - 30 * 86400
+    term_end = now + 30 * 86400
+
+    class _GlobalStub(_StubOverviewClient):
+        base_url = "https://e3p.nycu.edu.tw"
+
+        def call(self, wsfn: str, params: dict[str, Any] | None = None) -> Any:
+            if wsfn == "core_enrol_get_users_courses":
+                return [
+                    {
+                        "id": 101,
+                        "shortname": "1151.CS101",
+                        "fullname": "1151.CS101.Networks",
+                        "startdate": term_start,
+                        "enddate": term_end,
+                    }
+                ]
+            if wsfn == "local_dcpcmail_get_index":
+                return {
+                    "messages": [
+                        {
+                            "id": 91,
+                            "subject": "Quiz Moved",
+                            "sender": {"id": 2, "fullname": "Prof"},
+                            "course": {"id": 101, "shortname": "1151.CS101"},
+                            "time": now - 500,
+                            "unread": False,
+                            "attachments": 0,
+                        },
+                        {
+                            "id": 92,
+                            "subject": "Unread Alert",
+                            "sender": {"id": 2, "fullname": "Prof"},
+                            "course": {"id": 101, "shortname": "1151.CS101"},
+                            "time": now - 100,
+                            "unread": True,
+                            "attachments": 0,
+                        },
+                    ]
+                }
+            return super().call(wsfn, params)
+
+    client = _GlobalStub(
+        {
+            "core_course_get_contents": [],
+            "mod_folder_get_folders_by_courses": {"folders": []},
+            "mod_forum_get_forums_by_courses": [
+                {"id": 31, "course": 101, "name": "News", "type": "news"},
+                {"id": 32, "course": 101, "name": "Q&A", "type": "general"},
+            ],
+            "disc:31": {
+                "discussions": [
+                    {
+                        "discussion": 1,
+                        "subject": "Exam Note",
+                        "pinned": True,
+                        "created": now - 200,
+                        "timemodified": now - 200,
+                        "numreplies": 0,
+                        "message": "<p>hi</p>",
+                        "userfullname": "Prof",
+                    }
+                ]
+            },
+            "disc:32": {
+                "discussions": [
+                    {
+                        "discussion": 2,
+                        "subject": "Question",
+                        "pinned": False,
+                        "created": now - 300,
+                        "timemodified": now - 300,
+                        "numreplies": 3,
+                        "userfullname": "Alice",
+                    }
+                ]
+            },
+            "mod_assign_get_assignments": {
+                "courses": [
+                    {
+                        "id": 101,
+                        "assignments": [
+                            {
+                                "id": 401,
+                                "cmid": 401,
+                                "name": "Lab 5",
+                                "duedate": now + 3600,
+                                "allowsubmissionsfromdate": now - 3600,
+                                "timemodified": now - 3600,
+                            }
+                        ],
+                    }
+                ]
+            },
+            "mod_quiz_get_quizzes_by_courses": {"quizzes": []},
+            "gradereport_user_get_grade_items": {"usergrades": []},
+            "core_calendar_get_action_events_by_timesort": {"events": []},
+        }
+    )
+
+    gov = build_global_overview_root(client, max_terms=1, now=now)  # type: ignore[arg-type]
+    assert gov.auto_preview_children is False
+    assert gov.downloadable is False
+
+    items = gov.load_children()
+    assert [(n.label, n.meta.get("prefix"), n.badge) for n in items] == [
+        ("Lab 5", "Networks", "TODO"),
+        ("Unread Alert", "Networks", "UNREAD"),
+        ("Exam Note", "Networks", "ANNO PIN"),
+        ("Question", "Networks", "Q&A 3r"),
+        ("Quiz Moved", "Networks", "MAIL"),
+    ]
+    # Verify _format_row_metadata accepts all badges including MAIL without raising
+    for node in items:
+        _format_row_metadata(node, avail=40, name_need=15, margin_gap=1)
+    # Jump path starts with ["courses", "course:101", ...]
+    exam = next(n for n in items if n.label == "Exam Note")
+    assert exam.meta["overview_jump"]["path_ids"][:2] == ["courses", "course:101"]
+
+
+def test_deferred_dir_preview_and_r_force_preview_and_global_jump():
+    import time
+    from e3_sdk._cli_browser import BrowserState, _AsyncVfsLoader
+
+    load_count = 0
+
+    def _load_gov():
+        nonlocal load_count
+        load_count += 1
+        return [
+            VfsNode(
+                id="gov:101:disc:9",
+                label="Global Notice",
+                kind="discussion",
+                meta={
+                    "prefix": "CS101",
+                    "overview_bucket": "recent",
+                    "overview_jump": {
+                        "domain": "announcements",
+                        "target_id": "c:101:ann:disc:9",
+                        "path_ids": ["courses", "course:101", "c:101:announcements", "c:101:ann:disc:9"],
+                    },
+                },
+            )
+        ]
+
+    leaf_canon = VfsNode(id="c:101:ann:disc:9", label="Global Notice", kind="discussion", preview_loader=lambda: "body")
+    ann_dir = VfsNode(id="c:101:announcements", label="announcements", kind="dir", is_dir=True, children_loader=lambda: [leaf_canon])
+    course_node = VfsNode(id="course:101", label="CS101", kind="course", is_dir=True, children_loader=lambda: [ann_dir])
+    courses_dir = VfsNode(id="courses", label="courses", kind="dir", is_dir=True, children_loader=lambda: [course_node])
+    gov = VfsNode(
+        id="overview:global",
+        label="overview",
+        kind="overview",
+        is_dir=True,
+        auto_preview_children=False,
+        children_loader=_load_gov,
+        meta={"overview_sections": True},
+    )
+    root = VfsNode(id="root", label="e3", kind="dir", is_dir=True, children_loader=lambda: [gov, courses_dir])
+
+    # Async hover triggers ZERO loads on deferred dir
+    loader = _AsyncVfsLoader(client=None, preview_debounce=0.01)  # type: ignore[arg-type]
+    try:
+        state = BrowserState(root=root, loader=loader, overview_open_mode="jump")
+        # Wait for root's async children list so cursor lands on `overview`
+        init_deadline = time.monotonic() + 2.0
+        while time.monotonic() < init_deadline:
+            if state.highlighted is not None:
+                break
+            time.sleep(0.01)
+        assert state.highlighted is not None and state.highlighted.id == "overview:global"
+        # Hovering on deferred dir triggers ZERO loads
+        txt = state.current_preview_text()
+        assert "Press Enter to load contents." in txt
+        time.sleep(0.05)
+        assert load_count == 0
+        assert state.current_preview_dir_children() is None
+
+        # Pressing `r` force-loads the deferred directory preview
+        state.refresh()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if state.current_preview_dir_children() is not None:
+                break
+            time.sleep(0.02)
+        assert load_count == 1
+        kids = state.current_preview_dir_children()
+        assert kids is not None and [k.label for k in kids] == ["Global Notice"]
+    finally:
+        loader.close()
+
+    # Global jump navigation from e3 > overview/ into courses > course:101 > announcements
+    sync_state = BrowserState(root=root, overview_open_mode="jump")
+    sync_state.enter()  # into global overview
+    sync_state.enter()  # jump on Global Notice
+    assert [f.node.id for f in sync_state.stack] == ["root", "courses", "course:101", "c:101:announcements"]
+    assert sync_state.highlighted is not None and sync_state.highlighted.id == "c:101:ann:disc:9"
+    assert sync_state.wide_preview is True
+
+

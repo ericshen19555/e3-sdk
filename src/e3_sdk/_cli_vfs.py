@@ -2618,9 +2618,19 @@ def build_workspace_root(
     *,
     include_test_zone: bool = False,
     overview_include: Sequence[str] | None = None,
+    overview_terms: int = 1,
 ) -> VfsNode:
     """Build the top-level virtual filesystem root spanning everything `archive` crawls."""
+    from e3_sdk._cli_overview import build_global_overview_root
+
     children = [
+        build_global_overview_root(
+            client,
+            include_test_zone=include_test_zone,
+            include_types=overview_include,
+            max_terms=overview_terms,
+            label="overview",
+        ),
         build_courses_root(
             client,
             include_test_zone=include_test_zone,
@@ -2644,6 +2654,7 @@ def build_workspace_root(
         preview_loader=lambda: (
             "# E3 Interactive Browser\n\n"
             "Navigate the full read-only E3 virtual filesystem:\n\n"
+            "- `overview/`: chronological timeline across recent active terms (Enter or `r` to load)\n"
             "- `courses/`: materials, announcements, assignments, quizzes, grades, roster\n"
             "- `announcements/`: recent announcements across all courses\n"
             "- `grades/`: grade overview across all courses\n"
