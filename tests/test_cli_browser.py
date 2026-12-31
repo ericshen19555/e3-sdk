@@ -4309,3 +4309,338 @@ def test_list_and_preview_rows_omit_icons_and_suffix_dirs():
     assert preview_url.startswith("Course Syllabus")
     assert "↗" not in preview_url
     assert preview_url.endswith("URL")
+
+
+def test_classify_url_and_unique_links_dedup():
+    from e3_sdk import _cli_browser
+
+    assert _cli_browser._classify_url("https://e3.nycu.edu.tw/course/1", "https://e3.nycu.edu.tw") == (
+        "[E3]",
+        "bold green",
+        True,
+    )
+    assert _cli_browser._classify_url("https://github.com/org/repo", "https://e3.nycu.edu.tw") == (
+        "[EXT]",
+        "bold yellow",
+        True,
+    )
+    assert _cli_browser._classify_url("http://insecure.example.com", "https://e3.nycu.edu.tw") == (
+        "[HTTP]",
+        "bold red",
+        True,
+    )
+    assert _cli_browser._classify_url("https://140.113.1.1/login", "https://e3.nycu.edu.tw") == (
+        "[WARN]",
+        "bold red",
+        True,
+    )
+    assert _cli_browser._classify_url("mailto:ta@nycu.edu.tw", "https://e3.nycu.edu.tw") == (
+        "[MAIL]",
+        "dim",
+        True,
+    )
+    assert _cli_browser._classify_url("javascript:alert(1)", "https://e3.nycu.edu.tw") == (
+        "[BLOCKED]",
+        "bold red",
+        False,
+    )
+
+    links = [
+        _cli_browser._PreviewLink(url="https://a.example", label="https://a.example", line=0, col_start=0, col_end=17),
+        _cli_browser._PreviewLink(url="https://b.example", label="Docs", line=1, col_start=0, col_end=4),
+        _cli_browser._PreviewLink(url="https://a.example", label="Site A", line=2, col_start=0, col_end=6),
+    ]
+    unique = _cli_browser._build_unique_links(links)
+    assert len(unique) == 2
+    assert unique[0].url == "https://a.example"
+    assert unique[0].label == "Site A"
+    assert unique[0].count == 2
+    assert unique[0].first_index == 0
+    assert unique[1].url == "https://b.example"
+    assert unique[1].label == "Docs"
+    assert unique[1].count == 1
+
+
+def test_extract_links_from_segments_merged_wrap_and_bare_urls():
+    from rich.segment import Segment
+    from rich.style import Style
+
+    from e3_sdk import _cli_browser
+
+    st_link = Style(link="https://example.com/long-path")
+    seg_lines = [
+        [Segment("See "), Segment("Long Link", st_link)],
+        [Segment("Continuation", st_link), Segment(" and https://bare.example/page.")],
+        # Separate bullet list item with same URL must stay a separate link.
+        [Segment("• "), Segment("Again", st_link)],
+    ]
+    found = _cli_browser._extract_links_from_segment_lines(seg_lines)
+    assert len(found) == 3
+    assert found[0].url == "https://example.com/long-path"
+    assert found[0].label == "Long Link Continuation"
+    assert found[0].spans == ((0, 4, 13), (1, 0, 12))
+    assert found[1].url == "https://bare.example/page"
+    assert found[2].url == "https://example.com/long-path"
+    assert found[2].line == 2
+
+
+def test_inline_hint_overlay_preserves_cjk_width():
+    import re
+    from rich.console import Console
+    from rich.segment import Segment
+    from rich.style import Style
+
+    from e3_sdk import _cli_browser
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    console = Console(width=80, height=20, force_terminal=True, color_system="truecolor")
+    segs = [Segment("看 "), Segment("課程講義", Style(link="https://e3.nycu.edu.tw/a")), Segment(" 內容")]
+    baseline = ansi_re.sub(
+        "",
+        _cli_browser._ANSI_OSC_RE.sub("", _cli_browser._render_segment_line(segs, console)),
+    )
+    lnk = _cli_browser._PreviewLink(
+        url="https://e3.nycu.edu.tw/a", label="課程講義", line=0, col_start=3, col_end=11
+    )
+    rendered = _cli_browser._render_segment_line_with_links(
+        segs, console, line_idx=0, focused_link=lnk, hint_overlays={3: ("1", True)}
+    )
+    plain = ansi_re.sub("", rendered)
+    assert _cli_browser._display_width(plain) == _cli_browser._display_width(baseline)
+    assert "1 " in plain
+    assert "\x1b[" in rendered
+
+
+def test_link_mode_navigation_view_toggle_auto_expand_and_exit_on_open():
+    import re
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_clipboard import BrowseCopyConfig
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    console = Console(width=100, height=18, force_terminal=True, color_system="truecolor")
+
+    body_lines = [f"Filler line {i}" for i in range(25)]
+    md_doc = (
+        "# Notice\n\n"
+        "- [Course Portal](https://e3.nycu.edu.tw/course/42)\n"
+        "- [Survey](https://forms.gle/xyz)\n"
+        "- [Portal Again](https://e3.nycu.edu.tw/course/42)\n\n"
+        + "\n\n".join(body_lines)
+        + "\n\n- [Bottom Link](http://legacy.example.edu/info)\n"
+    )
+    leaf_links = VfsNode(id="leaf:links", label="notice.md", kind="discussion", preview_loader=lambda: md_doc)
+    leaf_empty = VfsNode(id="leaf:empty", label="plain.md", kind="discussion", preview_loader=lambda: "No URLs here.")
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [leaf_links, leaf_empty])
+
+    # 1. Default config: no auto-expand, stays in link mode after open.
+    state = BrowserState(root=root, base_url="https://e3.nycu.edu.tw", loader=None)
+    state.current_entries()
+    rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 18))
+    assert len(state._preview_links) == 4
+    assert len(state._unique_links) == 3
+
+    assert state.handle_key("f") is None
+    assert state.link_mode == "focus"
+    assert state.wide_preview is False
+    assert state.link_cursor == 0
+
+    rows_foc, _ = _cli_browser._build_frame_rows(state, console, size=(100, 18))
+    plain_foc = ansi_re.sub("", "\n".join(rows_foc))
+    assert "[LINKS]" in plain_foc
+    assert "[1/4] [E3]" in plain_foc
+    assert "e3.nycu.edu.tw" in plain_foc
+
+    # 1-9 jumps focus without opening.
+    assert state.handle_key("2") is None
+    assert state.link_cursor == 1
+    assert state.focused_link() is not None and state.focused_link().url == "https://forms.gle/xyz"
+
+    # Toggle to Unique Links View preserves matching URL.
+    assert state.handle_key("u") is None
+    assert state.link_mode == "list"
+    assert state.link_list_cursor == 1
+    rows_list, _ = _cli_browser._build_frame_rows(state, console, size=(100, 18))
+    plain_list = ansi_re.sub("", "\n".join(rows_list))
+    assert "[LINKS:LIST]" in plain_list
+    assert "3 unique" in plain_list
+    assert "×2" in plain_list
+    assert "[EXT]" in plain_list
+
+    # Toggle back to focus mode preserves URL, then G scrolls to bottom HTTP link.
+    assert state.handle_key("u") is None
+    assert state.link_mode == "focus"
+    assert state.focused_link() is not None and state.focused_link().url == "https://forms.gle/xyz"
+
+    assert state.handle_key("G") is None
+    assert state.link_cursor == 3
+    _cli_browser._build_frame_rows(state, console, size=(100, 18))
+    assert state.preview_scroll > 0
+
+    # Open link stays in link mode when link_exit_on_open is False.
+    assert state.handle_key("ENTER") == "open_focused_link"
+    opened_urls: list[str] = []
+    _cli_browser._run_open_link_action(
+        state,
+        opener=lambda u: (opened_urls.append(u) or True, "Opened legacy.example.edu."),
+    )
+    assert opened_urls == ["http://legacy.example.edu/info"]
+    assert state.link_mode == "focus"
+
+    # Tab manually toggles wide_preview inside link mode and exit does not revert it.
+    state.handle_key("TAB")
+    assert state.wide_preview is True
+    state.handle_key("ESC")
+    assert state.link_mode is None
+    assert state.wide_preview is True
+
+    # Moving to a linkless node shows status on f.
+    state.wide_preview = False
+    state.handle_key("DOWN")
+    _cli_browser._build_frame_rows(state, console, size=(100, 18))
+    state.handle_key("f")
+    assert state.link_mode is None
+    assert "No links" in state.status
+
+    # 2. link_auto_expand=True & link_exit_on_open=True
+    cfg_auto = BrowseCopyConfig(link_auto_expand=True, link_exit_on_open=True)
+    state2 = BrowserState(root=root, base_url="https://e3.nycu.edu.tw", copy_config=cfg_auto, loader=None)
+    state2.current_entries()
+    _cli_browser._build_frame_rows(state2, console, size=(100, 18))
+    state2.handle_key("f")
+    assert state2.link_mode == "focus"
+    assert state2.wide_preview is True
+    assert state2._link_auto_expanded is True
+    _cli_browser._run_open_link_action(state2, opener=lambda _u: (True, "Opened."))
+    assert state2.link_mode is None
+    assert state2.wide_preview is False
+
+    # Already-wide preview is NOT collapsed when exiting auto-expand mode.
+    state2.wide_preview = True
+    state2.handle_key("f")
+    assert state2._link_auto_expanded is False
+    state2.handle_key("q")
+    assert state2.link_mode is None
+    assert state2.wide_preview is True
+
+    # 3. Narrow terminal forces temporary wide_preview even when link_auto_expand=False.
+    state3 = BrowserState(root=root, base_url="https://e3.nycu.edu.tw", loader=None)
+    state3.current_entries()
+    state3._last_term_w = 40
+    state3.handle_key("f")
+    assert state3.link_mode == "focus"
+    assert state3.wide_preview is True
+    state3.handle_key("f")
+    assert state3.link_mode is None
+    assert state3.wide_preview is False
+
+    # 4. Blocked URL scheme sets error status and does not invoke opener.
+    blocked_leaf = VfsNode(
+        id="leaf:blocked",
+        label="bad.md",
+        kind="discussion",
+        preview_loader=lambda: "[Click](javascript:alert(1))",
+    )
+    state4 = BrowserState(
+        root=VfsNode(id="rb", label="rb", kind="dir", is_dir=True, children_loader=lambda: [blocked_leaf]),
+        copy_config=BrowseCopyConfig(link_exit_on_open=True),
+        loader=None,
+    )
+    state4.current_entries()
+    state4.handle_key("f")
+    called = False
+
+    def _never_call(_u: str) -> tuple[bool, str]:
+        nonlocal called
+        called = True
+        return (True, "bad")
+
+    _cli_browser._run_open_link_action(state4, opener=_never_call)
+    assert not called
+    assert state4.status_level == "error"
+    assert "[BLOCKED]" in state4.status
+    assert state4.link_mode == "focus"
+
+
+def test_vfs_metadata_urls_wrapped_as_markdown_autolinks():
+    from e3_sdk._cli_vfs import _material_item_node, _ClosureCache
+    from e3_sdk.domains.materials import MaterialItem
+
+    url_item = MaterialItem(
+        cmid=1,
+        instance=1,
+        modname="url",
+        kind="url",
+        title="Syllabus",
+        section_id=1,
+        section_name="General",
+        visible=True,
+        description="",
+        afterlink="",
+        url="https://example.edu/syllabus",
+        href="https://e3.nycu.edu.tw/mod/url/view.php?id=1",
+        files=[],
+        intro_files=[],
+        dates={},
+        raw_dates=[],
+        timemodified=0,
+    )
+    url_node = _material_item_node(_FakeClient(), 10, url_item, page_cache=_ClosureCache())
+    assert "- URL: <https://example.edu/syllabus>" in url_node.load_preview()
+
+    sv_item = MaterialItem(
+        cmid=2,
+        instance=2,
+        modname="supervideo",
+        kind="supervideo",
+        title="Lecture 1",
+        section_id=1,
+        section_name="General",
+        visible=True,
+        description="",
+        afterlink="",
+        url="",
+        href="https://e3.nycu.edu.tw/mod/supervideo/view.php?id=2",
+        files=[],
+        intro_files=[],
+        dates={},
+        raw_dates=[],
+        timemodified=0,
+        skipped_reason="no source url",
+    )
+    sv_node = _material_item_node(_FakeClient(), 10, sv_item, page_cache=_ClosureCache())
+    assert "- Browser URL: <https://e3.nycu.edu.tw/mod/supervideo/view.php?id=2>" in sv_node.load_preview()
+
+
+def test_dir_preview_header_links_extracted_and_focusable():
+    import re
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+    console = Console(width=90, height=18, force_terminal=True, color_system="truecolor")
+    folder = VfsNode(
+        id="folder:1",
+        label="Readings",
+        kind="folder",
+        is_dir=True,
+        children_loader=lambda: [VfsNode(id="f1", label="paper.pdf", kind="file", badge="PDF")],
+        meta={"dir_preview_header": "See [Course Notes](https://e3.nycu.edu.tw/notes)"},
+    )
+    root = VfsNode(id="rf", label="rf", kind="dir", is_dir=True, children_loader=lambda: [folder])
+    state = BrowserState(root=root, base_url="https://e3.nycu.edu.tw", loader=None)
+    state.current_entries()
+    folder.load_children()
+
+    _cli_browser._build_frame_rows(state, console, size=(90, 18))
+    assert len(state._preview_links) == 1
+    assert state._preview_links[0].url == "https://e3.nycu.edu.tw/notes"
+    assert state._preview_links[0].label == "Course Notes"
+
+    state.handle_key("f")
+    rows, _ = _cli_browser._build_frame_rows(state, console, size=(90, 18))
+    plain = ansi_re.sub("", "\n".join(rows))
+    assert "[1/1] [E3]" in plain
+    assert "e3.nycu.edu.tw" in plain

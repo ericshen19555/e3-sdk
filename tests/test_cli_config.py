@@ -63,6 +63,8 @@ def test_config_show_default_and_active_table_and_json(tmp_path, monkeypatch, ca
         "E3_COPY_EXT_RULES",
         "E3_COPY_ON_DOWNLOAD",
         "E3_OPEN_ON_DOWNLOAD",
+        "E3_LINK_AUTO_EXPAND",
+        "E3_LINK_EXIT_ON_OPEN",
         "E3_NO_UPDATE_CHECK",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -74,7 +76,7 @@ def test_config_show_default_and_active_table_and_json(tmp_path, monkeypatch, ca
 
     assert cli.main(["config", "show", "--default", "--json"]) == 0
     schema_json = json.loads(capsys.readouterr().out)
-    assert len(schema_json) == len(CONFIG_SCHEMA) == 21
+    assert len(schema_json) == len(CONFIG_SCHEMA) == 23
     by_default_key = {item["key"]: item for item in schema_json}
     assert by_default_key["archive.output_dir"]["default"] is None
 
@@ -451,3 +453,36 @@ def test_tui_status_error_level_renders_red_sticky_and_open_passes_startup_error
     assert cli.main(["open"]) == 0
     assert "Config error in config.toml" in captured_kwargs["startup_error"]
     assert capsys.readouterr().err == ""
+
+
+def test_tui_link_config_defaults_toml_and_env_overrides(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("E3_LINK_AUTO_EXPAND", raising=False)
+    monkeypatch.delenv("E3_LINK_EXIT_ON_OPEN", raising=False)
+
+    assert cli.main(["config", "show", "--json"]) == 0
+    by_key = {item["key"]: item for item in json.loads(capsys.readouterr().out)["entries"]}
+    assert by_key["tui.link_auto_expand"]["value"] is False
+    assert by_key["tui.link_exit_on_open"]["value"] is False
+
+    cfg_path = default_config_path()
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(
+        "[tui]\nlink_auto_expand = true\nlink_exit_on_open = true\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["config", "show", "--json"]) == 0
+    by_key_toml = {item["key"]: item for item in json.loads(capsys.readouterr().out)["entries"]}
+    assert by_key_toml["tui.link_auto_expand"]["value"] is True
+    assert by_key_toml["tui.link_auto_expand"]["source"] == "config.toml"
+    assert by_key_toml["tui.link_exit_on_open"]["value"] is True
+    assert by_key_toml["tui.link_exit_on_open"]["source"] == "config.toml"
+
+    monkeypatch.setenv("E3_LINK_AUTO_EXPAND", "0")
+    monkeypatch.setenv("E3_LINK_EXIT_ON_OPEN", "false")
+    assert cli.main(["config", "show", "--json"]) == 0
+    by_key_env = {item["key"]: item for item in json.loads(capsys.readouterr().out)["entries"]}
+    assert by_key_env["tui.link_auto_expand"]["value"] is False
+    assert by_key_env["tui.link_auto_expand"]["source"] == "env (E3_LINK_AUTO_EXPAND)"
+    assert by_key_env["tui.link_exit_on_open"]["value"] is False
+    assert by_key_env["tui.link_exit_on_open"]["source"] == "env (E3_LINK_EXIT_ON_OPEN)"

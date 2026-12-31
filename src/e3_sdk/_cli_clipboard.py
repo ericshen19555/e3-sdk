@@ -27,8 +27,8 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-
 from typing import Any
+from urllib.parse import urlsplit
 
 from e3_sdk.archive.paths import sanitize_filename
 
@@ -75,6 +75,8 @@ class BrowseCopyConfig:
     ext_rules: Mapping[str, str] = field(default_factory=dict)
     copy_on_download: bool = True
     open_on_download: bool = False
+    link_auto_expand: bool = False
+    link_exit_on_open: bool = False
 
     @property
     def max_file_bytes(self) -> int:
@@ -182,6 +184,8 @@ def load_browse_copy_config(
         ext_rules=merged_rules,
         copy_on_download=_parse_bool(_get("copy_on_download", "E3_COPY_ON_DOWNLOAD"), True),
         open_on_download=_parse_bool(_get("open_on_download", "E3_OPEN_ON_DOWNLOAD"), False),
+        link_auto_expand=_parse_bool(_get("link_auto_expand", "E3_LINK_AUTO_EXPAND"), False),
+        link_exit_on_open=_parse_bool(_get("link_exit_on_open", "E3_LINK_EXIT_ON_OPEN"), False),
     )
 
 
@@ -454,6 +458,54 @@ def open_path(
     except OSError as exc:
         return (False, f"Open failed: {exc}")
     return (True, f"Opened {target.name}.")
+
+
+_ALLOWED_URL_SCHEMES: frozenset[str] = frozenset({"http", "https", "mailto"})
+
+
+def open_url(
+    url: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+) -> tuple[bool, str]:
+    """Open an ``http(s)`` or ``mailto`` URL detached via ``open`` (macOS) or ``xdg-open`` (Linux)."""
+    clean_url = (url or "").strip()
+    parsed = urlsplit(clean_url)
+    scheme = parsed.scheme.casefold()
+    if scheme not in _ALLOWED_URL_SCHEMES:
+        return (False, f"Blocked unsupported URL scheme: {scheme or '(none)'}.")
+    if scheme in ("http", "https") and not parsed.hostname:
+        return (False, f"Blocked invalid {scheme} URL (missing host).")
+
+    env_map = os.environ if env is None else env
+    if is_ssh_session(env_map):
+        return (False, "Skipped open (SSH session). Press y to copy URL.")
+
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        cmd = ["open", clean_url] if which("open") else None
+    else:
+        if not (env_map.get("WAYLAND_DISPLAY") or env_map.get("DISPLAY")):
+            return (False, "Skipped open (no display). Press y to copy URL.")
+        cmd = ["xdg-open", clean_url] if which("xdg-open") else None
+
+    if cmd is None:
+        return (False, "Skipped open (no open/xdg-open command found).")
+
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return (False, f"Open failed: {exc}")
+    display_target = parsed.hostname or clean_url
+    return (True, f"Opened {display_target}.")
 
 
 @dataclass(frozen=True)

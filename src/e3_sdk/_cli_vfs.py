@@ -104,6 +104,18 @@ def _url_basename(url: str, fallback: str = "asset") -> str:
     return sanitize_filename(base) if base else fallback
 
 
+def _md_autolink(url: str) -> str:
+    """Wrap bare HTTP(S) URLs in angle brackets so Rich Markdown emits OSC-8 hyperlinks."""
+    cleaned = (url or "").strip()
+    if (
+        cleaned.startswith(("http://", "https://"))
+        and ">" not in cleaned
+        and not any(ch.isspace() for ch in cleaned)
+    ):
+        return f"<{cleaned}>"
+    return cleaned
+
+
 def _author_name(item: dict[str, Any]) -> str:
     raw = item.get("author")
     if isinstance(raw, dict):
@@ -667,7 +679,7 @@ def _material_item_node(
                 "and its Web Service functions mutate watch progress.",
             ]
             if item.href:
-                lines.extend(["", f"- Browser URL: {item.href}"])
+                lines.extend(["", f"- Browser URL: {_md_autolink(item.href)}"])
             return "\n".join(lines)
 
         return VfsNode(
@@ -794,7 +806,7 @@ def _material_item_node(
         if item.timemodified:
             lines.append(f"- Modified: {_fmt_ts(item.timemodified)}")
         if item.url or item.href:
-            lines.append(f"- URL: {item.url or item.href}")
+            lines.append(f"- URL: {_md_autolink(item.url or item.href or '')}")
         if item.files:
             total = sum(f.size or 0 for f in item.files)
             lines.append(f"- Files: {len(item.files)} ({_fmt_size(total)})")
@@ -861,7 +873,7 @@ def _material_item_node(
                 header_parts.append(desc_md)
         item_url = item.url or item.href
         if item_url and all(item_url not in p for p in header_parts):
-            header_parts.append(f"URL: {item_url}")
+            header_parts.append(f"URL: {_md_autolink(item_url)}")
         if header_parts:
             item_meta["dir_preview_header"] = "\n".join(header_parts)
     elif item.modname == "resource" and len(item.files) == 1 and not item.intro_files:
@@ -1986,7 +1998,7 @@ def build_calendar_root(
                     f"- Due / Start: {_fmt_ts(_ts)}",
                 ]
                 if _ev.get("url"):
-                    lines.append(f"- URL: {_ev['url']}")
+                    lines.append(f"- URL: {_md_autolink(str(_ev['url']))}")
                 if _ev.get("description"):
                     lines.extend(["", html_to_markdown(str(_ev["description"]), base_url=client.base_url)])
                 return "\n".join(lines)

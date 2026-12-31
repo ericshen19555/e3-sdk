@@ -35,6 +35,7 @@ from e3_sdk._cli_clipboard import (
     is_ssh_session,
     load_browse_copy_config,
     open_path,
+    open_url,
     parse_ext_rules,
 )
 
@@ -252,6 +253,8 @@ def test_parse_ext_rules_and_load_browse_copy_config() -> None:
     assert defaults.ext_rules == {}
     assert defaults.copy_on_download is True
     assert defaults.open_on_download is False
+    assert defaults.link_auto_expand is False
+    assert defaults.link_exit_on_open is False
 
     # Precedence: environ > config.toml [tui] > default
     toml_cfg = load_browse_copy_config(
@@ -262,10 +265,13 @@ def test_parse_ext_rules_and_load_browse_copy_config() -> None:
             "copy_ext_rules": {".md": "file", ".txt": "file"},
             "copy_on_download": False,
             "open_on_download": True,
+            "link_auto_expand": True,
+            "link_exit_on_open": True,
         },
         environ={
             "E3_COPY_MAX_MB": "99",
             "E3_COPY_EXT_RULES": ".pdf=content",
+            "E3_LINK_EXIT_ON_OPEN": "0",
         },
     )
     assert toml_cfg.max_file_mb == 99
@@ -274,6 +280,8 @@ def test_parse_ext_rules_and_load_browse_copy_config() -> None:
     assert toml_cfg.ext_rules == {".md": "file", ".pdf": "content", ".txt": "file"}
     assert toml_cfg.copy_on_download is False
     assert toml_cfg.open_on_download is True
+    assert toml_cfg.link_auto_expand is True
+    assert toml_cfg.link_exit_on_open is False
 
 
 def test_detect_and_copy_files_posix(tmp_path: Path) -> None:
@@ -384,6 +392,75 @@ def test_open_path_detached_and_skips(tmp_path: Path) -> None:
         )
     assert ok_mac
     assert captured["cmd"] == ["open", str(target.resolve())]
+
+
+def test_open_url_allowlist_detached_and_skips() -> None:
+    ok_js, msg_js = open_url("javascript:alert(1)", env={"DISPLAY": ":0"}, platform="linux")
+    assert not ok_js
+    assert "Blocked" in msg_js
+
+    ok_file, msg_file = open_url("file:///etc/passwd", env={"DISPLAY": ":0"}, platform="linux")
+    assert not ok_file
+    assert "Blocked" in msg_file
+
+    ok_nohost, msg_nohost = open_url("https:///only-path", env={"DISPLAY": ":0"}, platform="linux")
+    assert not ok_nohost
+    assert "Blocked" in msg_nohost
+
+    ok_ssh, msg_ssh = open_url("https://e3.nycu.edu.tw/", env={"SSH_TTY": "/dev/pts/0"}, platform="linux")
+    assert not ok_ssh
+    assert "SSH" in msg_ssh and "copy" in msg_ssh.lower()
+
+    ok_nodisp, msg_nodisp = open_url(
+        "https://e3.nycu.edu.tw/",
+        env={},
+        platform="linux",
+        which=lambda _n: "/usr/bin/xdg-open",
+    )
+    assert not ok_nodisp
+    assert "display" in msg_nodisp.lower()
+
+    captured: dict[str, Any] = {}
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> object:
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return object()
+
+    with patch("subprocess.Popen", side_effect=_fake_popen):
+        ok_https, msg_https = open_url(
+            "https://e3.nycu.edu.tw/mod/page/view.php?id=1",
+            env={"WAYLAND_DISPLAY": "wayland-0"},
+            platform="linux",
+            which=lambda n: "/usr/bin/xdg-open" if n == "xdg-open" else None,
+        )
+    assert ok_https
+    assert "e3.nycu.edu.tw" in msg_https
+    assert captured["cmd"] == ["xdg-open", "https://e3.nycu.edu.tw/mod/page/view.php?id=1"]
+    assert captured["kwargs"]["stdin"] is subprocess.DEVNULL
+    assert captured["kwargs"]["stdout"] is subprocess.DEVNULL
+    assert captured["kwargs"]["stderr"] is subprocess.DEVNULL
+    assert captured["kwargs"]["start_new_session"] is True
+
+    with patch("subprocess.Popen", side_effect=_fake_popen):
+        ok_http, _ = open_url(
+            "http://example.com/test",
+            env={},
+            platform="darwin",
+            which=lambda n: "/usr/bin/open" if n == "open" else None,
+        )
+    assert ok_http
+    assert captured["cmd"] == ["open", "http://example.com/test"]
+
+    with patch("subprocess.Popen", side_effect=_fake_popen):
+        ok_mail, _ = open_url(
+            "mailto:ta@example.edu",
+            env={"DISPLAY": ":0"},
+            platform="linux",
+            which=lambda n: "/usr/bin/xdg-open" if n == "xdg-open" else None,
+        )
+    assert ok_mail
+    assert captured["cmd"] == ["xdg-open", "mailto:ta@example.edu"]
 
 
 def test_clipboard_staging_cache_lifecycle_and_protection(tmp_path: Path) -> None:

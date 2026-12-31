@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import queue
 import re
@@ -36,6 +37,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from e3_sdk._cli_cache import CachingMoodleClient
 from e3_sdk._cli_clipboard import (
@@ -46,6 +48,7 @@ from e3_sdk._cli_clipboard import (
     copy_text,
     is_ssh_session,
     open_path,
+    open_url,
 )
 from e3_sdk._cli_preview import (
     KITTY_DELETE_ALL,
@@ -156,6 +159,274 @@ class _PendingCopyConfirm:
     staged_bytes: bytes | None = None
     nodes: tuple[VfsNode, ...] = ()
     staged_bytes_map: tuple[tuple[str, bytes], ...] = ()
+
+
+@dataclass(frozen=True)
+class _PreviewLink:
+    """Single link occurrence mapped to rendered preview coordinates."""
+
+    url: str
+    label: str
+    line: int
+    col_start: int
+    col_end: int
+    spans: tuple[tuple[int, int, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.spans:
+            object.__setattr__(self, "spans", ((self.line, self.col_start, self.col_end),))
+
+
+@dataclass(frozen=True)
+class _UniqueLink:
+    """Deduplicated link entry shown in Unique Links View."""
+
+    url: str
+    label: str
+    count: int
+    first_index: int
+
+
+_BARE_URL_RE = re.compile(r"https?://[^\s<>\"'）)】\]]+")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+_MD_AUTOLINK_RE = re.compile(r"<((?:https?://|mailto:)[^>\s]+)>")
+_ALLOWED_LINK_SCHEMES: frozenset[str] = frozenset({"http", "https", "mailto"})
+
+
+def _trim_bare_url(raw: str) -> str:
+    """Trim trailing sentence punctuation from a bare URL while keeping balanced parens."""
+    url = raw
+    while url and url[-1] in ".,;:!?":
+        url = url[:-1]
+    while url.endswith(")") and url.count(")") > url.count("("):
+        url = url[:-1]
+        while url and url[-1] in ".,;:!?":
+            url = url[:-1]
+    return url
+
+
+def _classify_url(url: str, base_url: str = "") -> tuple[str, str, bool]:
+    """Return ``(badge, rich_style, allowed)`` describing link origin and safety."""
+    clean = (url or "").strip()
+    parsed = urlsplit(clean)
+    scheme = parsed.scheme.casefold()
+    if scheme not in _ALLOWED_LINK_SCHEMES:
+        return ("[BLOCKED]", "bold red", False)
+    if scheme == "mailto":
+        return ("[MAIL]", "dim", True)
+    host = parsed.hostname
+    if not host:
+        return ("[BLOCKED]", "bold red", False)
+    if scheme == "http":
+        return ("[HTTP]", "bold red", True)
+    base_host = (urlsplit(base_url.strip()).hostname or "").casefold() if base_url else ""
+    host_cf = host.casefold()
+    if base_host and host_cf == base_host:
+        return ("[E3]", "bold green", True)
+    try:
+        ipaddress.ip_address(host)
+        return ("[WARN]", "bold red", True)
+    except ValueError:
+        pass
+    return ("[EXT]", "bold yellow", True)
+
+
+def _extract_links_from_segment_lines(
+    seg_lines: Sequence[Sequence[Any]],
+    *,
+    line_offset: int = 0,
+) -> list[_PreviewLink]:
+    """Extract OSC-8 link spans and bare HTTP(S) URLs from Rich segment lines."""
+    links: list[_PreviewLink] = []
+    prev_line_end_link: tuple[str, int] | None = None
+
+    for rel_idx, line in enumerate(seg_lines):
+        abs_idx = line_offset + rel_idx
+        col = 0
+        i = 0
+        n = len(line)
+        line_first_non_ws = True
+        last_non_ws_link: tuple[str, int] | None = None
+
+        while i < n:
+            seg = line[i]
+            if getattr(seg, "control", None) is not None:
+                i += 1
+                continue
+            seg_text = _sanitize_terminal_text(getattr(seg, "text", ""), multiline=False)
+            seg_style = getattr(seg, "style", None)
+            seg_link = getattr(seg_style, "link", None) if seg_style is not None else None
+            if not seg_text:
+                i += 1
+                continue
+
+            if seg_link:
+                url = str(seg_link).strip()
+                run_start = col
+                run_parts = [seg_text]
+                col += _display_width(seg_text)
+                j = i + 1
+                while j < n:
+                    nxt = line[j]
+                    if getattr(nxt, "control", None) is not None:
+                        j += 1
+                        continue
+                    nxt_style = getattr(nxt, "style", None)
+                    nxt_link = getattr(nxt_style, "link", None) if nxt_style is not None else None
+                    if not nxt_link or str(nxt_link).strip() != url:
+                        break
+                    nxt_text = _sanitize_terminal_text(getattr(nxt, "text", ""), multiline=False)
+                    if nxt_text:
+                        run_parts.append(nxt_text)
+                        col += _display_width(nxt_text)
+                    j += 1
+                run_label = "".join(run_parts).strip() or url
+                run_end = col
+                if (
+                    line_first_non_ws
+                    and prev_line_end_link is not None
+                    and prev_line_end_link[0] == url
+                ):
+                    idx_prev = prev_line_end_link[1]
+                    old = links[idx_prev]
+                    merged_label = old.label
+                    if run_label and run_label != url and old.label != url:
+                        merged_label = f"{old.label} {run_label}".strip()
+                    links[idx_prev] = _PreviewLink(
+                        url=old.url,
+                        label=merged_label,
+                        line=old.line,
+                        col_start=old.col_start,
+                        col_end=old.col_end,
+                        spans=old.spans + ((abs_idx, run_start, run_end),),
+                    )
+                    last_non_ws_link = (url, idx_prev)
+                else:
+                    new_idx = len(links)
+                    links.append(
+                        _PreviewLink(
+                            url=url,
+                            label=run_label,
+                            line=abs_idx,
+                            col_start=run_start,
+                            col_end=run_end,
+                        )
+                    )
+                    last_non_ws_link = (url, new_idx)
+                line_first_non_ws = False
+                i = j
+                continue
+
+            seg_w = _display_width(seg_text)
+            if "http://" in seg_text or "https://" in seg_text:
+                for m in _BARE_URL_RE.finditer(seg_text):
+                    raw_url = _trim_bare_url(m.group(0))
+                    if not raw_url:
+                        continue
+                    s_col = col + _display_width(seg_text[: m.start()])
+                    e_col = s_col + _display_width(raw_url)
+                    links.append(
+                        _PreviewLink(
+                            url=raw_url,
+                            label=raw_url,
+                            line=abs_idx,
+                            col_start=s_col,
+                            col_end=e_col,
+                        )
+                    )
+            if seg_text.strip():
+                line_first_non_ws = False
+                last_non_ws_link = None
+            col += seg_w
+            i += 1
+
+        prev_line_end_link = last_non_ws_link
+
+    return links
+
+
+def _extract_links_from_text_lines(
+    lines: Sequence[str],
+    *,
+    line_offset: int = 0,
+) -> list[_PreviewLink]:
+    """Extract bare HTTP(S) URLs from plain/wrapped text lines."""
+    links: list[_PreviewLink] = []
+    for rel_idx, raw_line in enumerate(lines):
+        if "http://" not in raw_line and "https://" not in raw_line:
+            continue
+        abs_idx = line_offset + rel_idx
+        for m in _BARE_URL_RE.finditer(raw_line):
+            url = _trim_bare_url(m.group(0))
+            if not url:
+                continue
+            s_col = _display_width(raw_line[: m.start()])
+            e_col = s_col + _display_width(url)
+            links.append(
+                _PreviewLink(url=url, label=url, line=abs_idx, col_start=s_col, col_end=e_col)
+            )
+    return links
+
+
+def _extract_links_from_markdown_text(text: str) -> list[_PreviewLink]:
+    """Fallback link extraction directly from raw Markdown text (used without a rendered frame)."""
+    links: list[_PreviewLink] = []
+    for line_idx, line in enumerate(text.splitlines()):
+        spans: list[tuple[int, int, str, str]] = []
+        occupied: list[tuple[int, int]] = []
+        for m in _MD_LINK_RE.finditer(line):
+            lbl = m.group(1).strip() or m.group(2).strip()
+            url = m.group(2).strip()
+            if url:
+                spans.append((m.start(), m.end(), url, lbl))
+                occupied.append((m.start(), m.end()))
+        for m in _MD_AUTOLINK_RE.finditer(line):
+            if any(not (m.end() <= s or m.start() >= e) for s, e in occupied):
+                continue
+            url = m.group(1).strip()
+            if url:
+                spans.append((m.start(), m.end(), url, url))
+                occupied.append((m.start(), m.end()))
+        for m in _BARE_URL_RE.finditer(line):
+            if any(not (m.end() <= s or m.start() >= e) for s, e in occupied):
+                continue
+            url = _trim_bare_url(m.group(0))
+            if url:
+                end_pos = m.start() + len(url)
+                spans.append((m.start(), end_pos, url, url))
+                occupied.append((m.start(), end_pos))
+        spans.sort(key=lambda item: item[0])
+        for s_pos, e_pos, url, lbl in spans:
+            s_col = _display_width(line[:s_pos])
+            e_col = _display_width(line[:e_pos])
+            links.append(
+                _PreviewLink(url=url, label=lbl, line=line_idx, col_start=s_col, col_end=e_col)
+            )
+    return links
+
+
+def _build_unique_links(links: Sequence[_PreviewLink]) -> list[_UniqueLink]:
+    """Deduplicate *links* in first-seen order, preferring descriptive labels and counting hits."""
+    order: list[str] = []
+    info: dict[str, list[Any]] = {}
+    for idx, lnk in enumerate(links):
+        if lnk.url not in info:
+            order.append(lnk.url)
+            info[lnk.url] = [lnk.label, 1, idx]
+        else:
+            entry = info[lnk.url]
+            entry[1] += 1
+            if (not entry[0] or entry[0] == lnk.url) and lnk.label and lnk.label != lnk.url:
+                entry[0] = lnk.label
+    return [
+        _UniqueLink(
+            url=url,
+            label=str(info[url][0] or url),
+            count=int(info[url][1]),
+            first_index=int(info[url][2]),
+        )
+        for url in order
+    ]
 
 
 def decide_copy_mode(
@@ -916,6 +1187,18 @@ class BrowserState:
     pending_action: str | None = None
     copy_config: BrowseCopyConfig = field(default_factory=BrowseCopyConfig)
     pending_copy_confirm: _PendingCopyConfirm | None = None
+    base_url: str = ""
+    link_mode: str | None = None  # None | "focus" | "list"
+    link_cursor: int = 0
+    link_list_cursor: int = 0
+    link_list_scroll: int = 0
+    _link_auto_expanded: bool = False
+    _link_scroll_needed: bool = False
+    _preview_links: list[_PreviewLink] = field(default_factory=list, repr=False)
+    _unique_links: list[_UniqueLink] = field(default_factory=list, repr=False)
+    _visible_link_hints: dict[str, int] = field(default_factory=dict, repr=False)
+    _last_term_w: int = 120
+    _last_preview_node_id: str | None = None
     loader: _AsyncVfsLoader | None = field(default=None, repr=False)
     spinner_tick: int = 0
     _clock: Callable[[], float] = field(default=time.monotonic, repr=False)
@@ -1153,6 +1436,7 @@ class BrowserState:
         self.clamp_cursor()
         new_cursor = max(0, min(len(entries) - 1, self.frame.cursor + delta))
         if new_cursor != self.frame.cursor:
+            self.exit_link_mode()
             self.frame.cursor = new_cursor
             self.frame.anchor_id = entries[new_cursor].id
             self._refresh_anchor_id = None
@@ -1165,6 +1449,7 @@ class BrowserState:
         if not entries:
             return
         if self.frame.cursor != 0 or self.frame.scroll != 0:
+            self.exit_link_mode()
             self.frame.cursor = 0
             self.frame.scroll = 0
             self.frame.anchor_id = entries[0].id
@@ -1178,6 +1463,7 @@ class BrowserState:
         if entries:
             last = len(entries) - 1
             if self.frame.cursor != last:
+                self.exit_link_mode()
                 self.frame.cursor = last
                 self.frame.anchor_id = entries[last].id
                 self._refresh_anchor_id = None
@@ -1190,6 +1476,7 @@ class BrowserState:
         if target is None:
             return
         if target.is_dir and target.children_loader is not None:
+            self.exit_link_mode()
             self.frame.anchor_id = target.id
             self.filtering = False
             self.frame.filter_query = ""
@@ -1222,6 +1509,7 @@ class BrowserState:
             self.wide_preview = False
             return
         if len(self.stack) > 1:
+            self.exit_link_mode()
             self._save_cursor_memory(self.frame)
             self.stack.pop()
             self.filtering = False
@@ -1293,6 +1581,117 @@ class BrowserState:
 
     def scroll_preview(self, delta: int) -> None:
         self.preview_scroll = max(0, self.preview_scroll + delta)
+
+    def focused_link(self) -> _PreviewLink | None:
+        """Return the currently focused preview or unique link while in link mode."""
+        if self.link_mode == "focus":
+            if not self._preview_links:
+                return None
+            idx = max(0, min(self.link_cursor, len(self._preview_links) - 1))
+            self.link_cursor = idx
+            return self._preview_links[idx]
+        if self.link_mode == "list":
+            if not self._unique_links:
+                return None
+            idx = max(0, min(self.link_list_cursor, len(self._unique_links) - 1))
+            self.link_list_cursor = idx
+            u = self._unique_links[idx]
+            return _PreviewLink(url=u.url, label=u.label, line=0, col_start=0, col_end=0)
+        return None
+
+    def _ensure_preview_links_fallback(self) -> None:
+        """Populate links from preview text when no rendered frame has extracted them yet."""
+        if self._preview_links:
+            return
+        target = self.highlighted or self.current_node
+        chunks: list[str] = []
+        header_md = str(target.meta.get("dir_preview_header") or "").strip()
+        if header_md:
+            chunks.append(header_md)
+        if self.current_preview_dir_children() is None:
+            payload = self.current_preview_payload()
+            if payload is not None and payload.mode == "pdf":
+                chunks.append(payload.text)
+            else:
+                chunks.append(self.current_preview_text())
+        combined = "\n".join(c for c in chunks if c)
+        if combined:
+            self._preview_links = _extract_links_from_markdown_text(combined)
+            self._unique_links = _build_unique_links(self._preview_links)
+
+    def enter_link_mode(self, mode: str = "focus") -> bool:
+        """Enter link navigation mode (``'focus'`` or ``'list'``); return False if no links."""
+        target = self.highlighted or self.current_node
+        if target.id != self._last_preview_node_id:
+            self._preview_links = []
+            self._unique_links = []
+            self._last_preview_node_id = target.id
+        self._ensure_preview_links_fallback()
+        if not self._preview_links:
+            self.set_status("No links in preview.", kind="light")
+            return False
+        self._unique_links = _build_unique_links(self._preview_links)
+        _, right_w = _compute_pane_widths(
+            self._last_term_w, wide_preview=self.wide_preview, show_help=self.show_help
+        )
+        should_expand = (right_w == 0) or bool(self.copy_config.link_auto_expand)
+        if should_expand and not self.wide_preview:
+            self.wide_preview = True
+            self._link_auto_expanded = True
+        self.link_mode = "list" if mode == "list" else "focus"
+        if self.link_mode == "focus":
+            first_vis = next(
+                (idx for idx, lnk in enumerate(self._preview_links) if lnk.line >= self.preview_scroll),
+                0,
+            )
+            self.link_cursor = first_vis
+            self._link_scroll_needed = True
+        else:
+            self.link_list_cursor = 0
+            self.link_list_scroll = 0
+        self.clear_status()
+        return True
+
+    def exit_link_mode(self) -> None:
+        """Leave link navigation mode and restore ``wide_preview`` if auto-expanded."""
+        if self.link_mode is None and not self._link_auto_expanded:
+            return
+        self.link_mode = None
+        self._link_scroll_needed = False
+        self._visible_link_hints = {}
+        if self._link_auto_expanded:
+            self.wide_preview = False
+            self._link_auto_expanded = False
+
+    def toggle_link_view(self) -> None:
+        """Switch between inline focus mode and Unique Links View, preserving the active URL."""
+        if self.link_mode == "focus":
+            cur_url = (
+                self._preview_links[self.link_cursor].url
+                if 0 <= self.link_cursor < len(self._preview_links)
+                else ""
+            )
+            self._unique_links = _build_unique_links(self._preview_links)
+            self.link_mode = "list"
+            matched = next(
+                (idx for idx, u in enumerate(self._unique_links) if u.url == cur_url),
+                0,
+            )
+            self.link_list_cursor = matched
+            self.link_list_scroll = 0
+        elif self.link_mode == "list":
+            cur_url = (
+                self._unique_links[self.link_list_cursor].url
+                if 0 <= self.link_list_cursor < len(self._unique_links)
+                else ""
+            )
+            self.link_mode = "focus"
+            matched = next(
+                (idx for idx, lnk in enumerate(self._preview_links) if lnk.url == cur_url),
+                0,
+            )
+            self.link_cursor = matched
+            self._link_scroll_needed = True
 
     def current_preview_payload(self) -> PreviewPayload | None:
         if self.loader is None or not hasattr(self.loader, "get_preview_payload"):
@@ -1442,10 +1841,92 @@ class BrowserState:
                 return None
             return None
 
+        if self.link_mode is not None:
+            if key == "CTRL_C":
+                return "quit"
+            if key == "?":
+                self.show_help = True
+                return None
+            if key in ("ESC", "f", "q"):
+                self.exit_link_mode()
+                return None
+            if key == "TAB":
+                self.wide_preview = not self.wide_preview
+                self._link_auto_expanded = False
+                return None
+            if key == "u":
+                self.toggle_link_view()
+                return None
+            if key in ("ENTER", "o"):
+                return "open_focused_link"
+            if key == "y":
+                return "copy_focused_link"
+            if self.link_mode == "focus":
+                total = len(self._preview_links)
+                if key in ("DOWN", "j", "n") and total:
+                    self.link_cursor = (self.link_cursor + 1) % total
+                    self._link_scroll_needed = True
+                    return None
+                if key in ("UP", "k", "N") and total:
+                    self.link_cursor = (self.link_cursor - 1) % total
+                    self._link_scroll_needed = True
+                    return None
+                if key == "g" and total:
+                    self.link_cursor = 0
+                    self._link_scroll_needed = True
+                    return None
+                if key == "G" and total:
+                    self.link_cursor = total - 1
+                    self._link_scroll_needed = True
+                    return None
+                if key in ("PGDN", "J"):
+                    self.scroll_preview(8)
+                    return None
+                if key in ("PGUP", "K"):
+                    self.scroll_preview(-8)
+                    return None
+                if len(key) == 1 and "1" <= key <= "9" and total:
+                    if key in self._visible_link_hints:
+                        self.link_cursor = self._visible_link_hints[key]
+                        self._link_scroll_needed = True
+                    else:
+                        idx = int(key) - 1
+                        if idx < total:
+                            self.link_cursor = idx
+                            self._link_scroll_needed = True
+                    return None
+                return None
+            else:
+                total_u = len(self._unique_links)
+                if key in ("DOWN", "j", "n") and total_u:
+                    self.link_list_cursor = (self.link_list_cursor + 1) % total_u
+                    return None
+                if key in ("UP", "k", "N") and total_u:
+                    self.link_list_cursor = (self.link_list_cursor - 1) % total_u
+                    return None
+                if key == "g" and total_u:
+                    self.link_list_cursor = 0
+                    return None
+                if key == "G" and total_u:
+                    self.link_list_cursor = total_u - 1
+                    return None
+                if len(key) == 1 and "1" <= key <= "9" and total_u:
+                    idx = int(key) - 1
+                    if idx < total_u:
+                        self.link_list_cursor = idx
+                    return None
+                return None
+
         if key in ("q", "CTRL_C"):
             return "quit"
         if key == "?":
             self.show_help = True
+            return None
+        if key == "f":
+            self.enter_link_mode("focus")
+            return None
+        if key == "u":
+            self.enter_link_mode("list")
             return None
         if key == "/":
             if not self.frame.filter_query:
@@ -1604,6 +2085,8 @@ def _help_text() -> str:
         "  J/K or PgDn/PgUp  Scroll preview pane\n"
         "  Tab               Toggle wide preview\n"
         "  m                 Toggle raw / formatted preview\n"
+        "  f                 Focus preview links (1-9 jump, Enter/o open, y copy)\n"
+        "  u                 Unique links list view\n"
         "  [ / ]             Previous / next PDF page\n"
         "\n"
         "Search & Selection\n"
@@ -2253,7 +2736,7 @@ def _allocate_tree_quotas(
     return alloc
 
 
-def _render_dir_preview_lines(
+def _build_dir_preview_content(
     node: VfsNode,
     children: Sequence[VfsNode],
     width: int,
@@ -2263,31 +2746,45 @@ def _render_dir_preview_lines(
     max_rows: int | None = None,
     min_tree_children: int = 3,
     max_header_lines: int = 4,
-) -> list[str]:
-    """Render directory preview as compact optional header + list / shallow 2-level tree."""
+) -> tuple[list[list[Segment]] | None, list[str]]:
+    """Return ``(header_seg_lines, body_lines)`` for directory preview rendering."""
+    header_segs: list[list[Segment]] | None = None
+    header_rows = 0
     lines: list[str] = []
     header_md = str(node.meta.get("dir_preview_header") or "").strip()
     if header_md:
         try:
             segs = _render_markdown_lines(header_md, width, console, md_cache)
-            hdr_lines = [_render_segment_line(seg_line, console) for seg_line in segs]
+            trimmed_segs = list(segs)
+            while trimmed_segs and not "".join(
+                getattr(s, "text", "") for s in trimmed_segs[-1] if getattr(s, "control", None) is None
+            ).strip():
+                trimmed_segs.pop()
+            if trimmed_segs:
+                if len(trimmed_segs) > max_header_lines:
+                    trimmed_segs = trimmed_segs[: max(1, max_header_lines - 1)] + [
+                        [Segment("…", Style.parse("dim"))]
+                    ]
+                header_segs = trimmed_segs
+                header_rows = len(header_segs) + 1
+                lines.append(_style_str("─" * max(4, width), "dim", console))
         except Exception:
             hdr_lines = _wrap_visual_lines(header_md, width)
-        while hdr_lines and not hdr_lines[-1].strip():
-            hdr_lines.pop()
-        if hdr_lines:
-            if len(hdr_lines) > max_header_lines:
-                hdr_lines = hdr_lines[: max(1, max_header_lines - 1)] + [
-                    _style_str("…", "dim", console)
-                ]
-            lines.extend(hdr_lines)
-            lines.append(_style_str("─" * max(4, width), "dim", console))
+            while hdr_lines and not hdr_lines[-1].strip():
+                hdr_lines.pop()
+            if hdr_lines:
+                if len(hdr_lines) > max_header_lines:
+                    hdr_lines = hdr_lines[: max(1, max_header_lines - 1)] + [
+                        _style_str("…", "dim", console)
+                    ]
+                lines.extend(hdr_lines)
+                lines.append(_style_str("─" * max(4, width), "dim", console))
+                header_rows = len(lines)
 
     if not children:
         lines.append(_style_str("(empty)", "dim", console))
-        return lines
+        return header_segs, lines
 
-    header_rows = len(lines)
     grandkids_map: dict[int, list[VfsNode]] = {}
     exp_indices: list[int] = []
     for idx, child in enumerate(children):
@@ -2332,7 +2829,34 @@ def _render_dir_preview_lines(
                 f"└─ … +{len(grandkids) - quota} more", width
             )
             lines.append(_style_str(more_txt, "dim", console))
-    return lines
+    return header_segs, lines
+
+
+def _render_dir_preview_lines(
+    node: VfsNode,
+    children: Sequence[VfsNode],
+    width: int,
+    console: Console,
+    md_cache: OrderedDict[Any, Any],
+    *,
+    max_rows: int | None = None,
+    min_tree_children: int = 3,
+    max_header_lines: int = 4,
+) -> list[str]:
+    """Render directory preview as compact optional header + list / shallow 2-level tree."""
+    header_segs, body_lines = _build_dir_preview_content(
+        node,
+        children,
+        width,
+        console,
+        md_cache,
+        max_rows=max_rows,
+        min_tree_children=min_tree_children,
+        max_header_lines=max_header_lines,
+    )
+    if header_segs:
+        return [_render_segment_line(seg_line, console) for seg_line in header_segs] + body_lines
+    return body_lines
 
 
 _COLOR_SYSTEM_MAP: dict[str, ColorSystem] | None = None
@@ -2379,6 +2903,209 @@ def _render_segment_line(segments: Sequence[Segment], console: Console) -> str:
     if emitted_style:
         out.append("\x1b[0m")
     return "".join(out)
+
+
+def _render_segment_line_with_links(
+    segments: Sequence[Any],
+    console: Console,
+    *,
+    line_idx: int,
+    focused_link: _PreviewLink | None = None,
+    hint_overlays: Mapping[int, tuple[str, bool]] | None = None,
+) -> str:
+    """Render a Rich segment line with optional link focus highlight and width-safe hint digits."""
+    focus_ranges: list[tuple[int, int]] = []
+    if focused_link is not None:
+        focus_ranges = [(s, e) for ln, s, e in focused_link.spans if ln == line_idx and e > s]
+    if not focus_ranges and not hint_overlays:
+        return _render_segment_line(segments, console)
+
+    color_sys = _console_color_system(console)
+    focus_style = Style.parse("bold black on cyan") if color_sys is not None else None
+    hint_focus_style = Style.parse("bold black on yellow") if color_sys is not None else None
+    hint_style = Style.parse("bold black on white") if color_sys is not None else None
+
+    out: list[str] = []
+    col = 0
+    emitted_style = False
+    for seg in segments:
+        if getattr(seg, "control", None) is not None:
+            continue
+        clean = _sanitize_terminal_text(getattr(seg, "text", ""), multiline=False)
+        if not clean:
+            continue
+        seg_style = getattr(seg, "style", None)
+        for g in _iter_graphemes(clean):
+            gw = _grapheme_width(g)
+            hint = hint_overlays.get(col) if hint_overlays else None
+            if hint is not None:
+                digit, is_foc = hint
+                # Preserve exact column width when replacing a 2-cell CJK grapheme.
+                overlay_txt = digit + (" " * max(0, gw - _display_width(digit)))
+                use_st = hint_focus_style if is_foc else hint_style
+                if use_st is not None and color_sys is not None:
+                    out.append(use_st.render(overlay_txt, color_system=color_sys))
+                    emitted_style = True
+                else:
+                    out.append(overlay_txt)
+                col += gw
+                continue
+
+            in_focus = any(s <= col < e for s, e in focus_ranges)
+            if in_focus and focus_style is not None and color_sys is not None:
+                out.append(focus_style.render(g, color_system=color_sys))
+                emitted_style = True
+            elif seg_style is not None and color_sys is not None:
+                out.append(seg_style.render(g, color_system=color_sys))
+                emitted_style = True
+            else:
+                out.append(g)
+            col += gw
+    if emitted_style:
+        out.append("\x1b[0m")
+    return "".join(out)
+
+
+def _format_url_for_footer(url: str, max_w: int, console: Console) -> str:
+    """Format a URL for the footer bar, bolding host and truncating middle/path if needed."""
+    clean = _sanitize_terminal_text(url, multiline=False).strip()
+    if max_w <= 0 or not clean:
+        return ""
+    parsed = urlsplit(clean)
+    scheme = parsed.scheme
+    netloc = parsed.netloc
+    if scheme.casefold() in ("http", "https") and netloc:
+        prefix = f"{scheme}://"
+        rest = clean[len(prefix) + len(netloc) :]
+        base_w = _display_width(prefix) + _display_width(netloc)
+        if base_w + _display_width(rest) <= max_w:
+            return (
+                _style_str(prefix, "dim", console)
+                + _style_str(netloc, "bold white", console)
+                + rest
+            )
+        if base_w >= max_w:
+            clipped = _truncate_cells(prefix + netloc, max_w)
+            return _style_str(clipped, "bold white", console)
+        rem_w = max_w - base_w
+        if rem_w <= 1:
+            return (
+                _style_str(prefix, "dim", console)
+                + _style_str(netloc, "bold white", console)
+                + ("…" if rem_w == 1 else "")
+            )
+        tail_budget = rem_w - 1
+        # Keep trailing characters of path/query so distinct links remain distinguishable.
+        rev_parts: list[str] = []
+        used = 0
+        for g in reversed(list(_iter_graphemes(rest))):
+            gw = _grapheme_width(g)
+            if used + gw > tail_budget:
+                break
+            rev_parts.append(g)
+            used += gw
+        tail = "".join(reversed(rev_parts))
+        return (
+            _style_str(prefix, "dim", console)
+            + _style_str(netloc, "bold white", console)
+            + _style_str("…", "dim", console)
+            + tail
+        )
+    return _truncate_cells(clean, max_w)
+
+
+def _format_link_footer_bar(state: BrowserState, max_w: int, console: Console) -> str:
+    """Render the inline Link URL Bar inside the footer without modal confirmation dialogs."""
+    lnk = state.focused_link()
+    if lnk is None:
+        return _style_str(_truncate_cells("No links in preview.", max_w), "dim", console)
+    if state.link_mode == "list":
+        idx = state.link_list_cursor + 1
+        total = len(state._unique_links)
+        full_controls = "  ·  Enter open · y copy · u focus · Esc"
+        short_controls = "  ·  Enter/y/u/Esc"
+    else:
+        idx = state.link_cursor + 1
+        total = len(state._preview_links)
+        full_controls = "  ·  Enter open · y copy · u list · Esc"
+        short_controls = "  ·  Enter/y/u/Esc"
+
+    counter = f"[{idx}/{total}] "
+    badge, badge_style, _allowed = _classify_url(lnk.url, state.base_url)
+    lead = (
+        _style_str(counter, "bold cyan", console)
+        + _style_str(badge, badge_style, console)
+        + " "
+    )
+    lead_w = _display_width(counter) + _display_width(badge) + 1
+    url_w = _display_width(lnk.url)
+
+    controls = ""
+    if lead_w + url_w + _display_width(full_controls) <= max_w:
+        controls = full_controls
+    elif lead_w + min(url_w, 28) + _display_width(short_controls) <= max_w:
+        controls = short_controls
+    url_budget = max(0, max_w - lead_w - _display_width(controls))
+    url_part = _format_url_for_footer(lnk.url, url_budget, console)
+    if controls:
+        return lead + url_part + _style_str(controls, "dim", console)
+    return lead + url_part
+
+
+def _render_unique_links_lines(
+    state: BrowserState,
+    width: int,
+    inner_h: int,
+    console: Console,
+) -> tuple[list[str], int, int]:
+    """Render Unique Links View rows and return ``(visible_lines, total, max_scroll)``."""
+    items = state._unique_links
+    total = len(items)
+    if total == 0:
+        return ([_style_str("(no links)", "dim", console)], 0, 0)
+    state.link_list_cursor = max(0, min(state.link_list_cursor, total - 1))
+    max_scroll = max(0, total - inner_h)
+    if state.link_list_cursor < state.link_list_scroll:
+        state.link_list_scroll = state.link_list_cursor
+    elif state.link_list_cursor >= state.link_list_scroll + inner_h:
+        state.link_list_scroll = state.link_list_cursor - inner_h + 1
+    state.link_list_scroll = max(0, min(state.link_list_scroll, max_scroll))
+
+    visible: list[str] = []
+    window = items[state.link_list_scroll : state.link_list_scroll + inner_h]
+    for offset, u in enumerate(window):
+        idx = state.link_list_scroll + offset
+        is_cur = idx == state.link_list_cursor
+        marker = _style_str("▎ ", "bold yellow", console) if is_cur else "  "
+        num = f"{idx + 1}. "
+        badge, badge_style, _allowed = _classify_url(u.url, state.base_url)
+        count_txt = f" ×{u.count}" if u.count > 1 else ""
+        prefix_w = 2 + _display_width(num)
+        badge_w = _display_width(badge) + 1
+        count_w = _display_width(count_txt)
+        avail = max(4, width - prefix_w - badge_w - count_w)
+
+        has_label = bool(u.label and u.label.strip() and u.label.strip() != u.url.strip())
+        if has_label and avail >= 28:
+            lbl_budget = min(max(8, avail // 3), max(8, _display_width(u.label)))
+            sep = "  "
+            url_budget = max(8, avail - lbl_budget - len(sep))
+            lbl_str = _truncate_cells(u.label, lbl_budget)
+            url_str = _format_url_for_footer(u.url, url_budget, console) if is_cur else _truncate_cells(u.url, url_budget)
+            body = (
+                _style_str(lbl_str, "bold" if is_cur else "", console)
+                + sep
+                + _style_str(badge, badge_style, console)
+                + " "
+                + url_str
+            )
+        else:
+            url_str = _format_url_for_footer(u.url, avail, console) if is_cur else _truncate_cells(u.url, avail)
+            body = _style_str(badge, badge_style, console) + " " + url_str
+        num_str = _style_str(num, "bold yellow" if is_cur else "dim", console)
+        tail = _style_str(count_txt, "dim", console) if count_txt else ""
+        visible.append(marker + num_str + body + tail)
+    return visible, total, max_scroll
 
 
 def _box_top_row(
@@ -2450,6 +3177,7 @@ def _build_frame_rows(
         cols, lines = size
     term_w = max(24, cols)
     term_h = max(12, lines)
+    state._last_term_w = term_w
     header_h = 3
     footer_h = 3
     body_h = max(6, term_h - header_h - footer_h)
@@ -2462,10 +3190,25 @@ def _build_frame_rows(
     state._kitty_overlay = ""
     rows: list[str] = []
 
+    # Reset link mode if highlighted target changed since last rendered frame.
+    current_target_id = (state.highlighted or state.current_node).id
+    if state._last_preview_node_id is not None and current_target_id != state._last_preview_node_id:
+        state.exit_link_mode()
+        state.link_cursor = 0
+        state.link_list_cursor = 0
+        state.link_list_scroll = 0
+        state._preview_links = []
+        state._unique_links = []
+    state._last_preview_node_id = current_target_id
+
     # Header (rows 1..3)
     sel_count = len(state.selected)
     header_prefix = "e3:// "
     header_suffix_parts = []
+    if state.link_mode == "list":
+        header_suffix_parts.append("[LINKS:LIST]")
+    elif state.link_mode == "focus":
+        header_suffix_parts.append("[LINKS]")
     if state.frame.filter_query or state.filtering:
         clean_filter = _sanitize_terminal_text(state.frame.filter_query, multiline=False)
         header_suffix_parts.append(f"[/{clean_filter}{'_' if state.filtering else ''}]")
@@ -2541,30 +3284,113 @@ def _build_frame_rows(
             total_lines = 0
             max_scroll = 0
             title_badge = ""
+            preview_border = "yellow" if state.link_mode is not None else "blue"
+            extracted_links: list[_PreviewLink] = []
+            seg_lines_for_render: list[list[Any]] | None = None
+            text_lines_for_render: list[str] | None = None
+            prefix_lines_for_render: list[str] | None = None
+            suffix_lines_for_render: list[str] | None = None
 
-            def _md_lines(text_val: str) -> list[str]:
-                try:
-                    segs = _render_markdown_lines(
-                        text_val, preview_content_w, console, state._preview_render_cache
-                    )
-                    return [_render_segment_line(seg_line, console) for seg_line in segs]
-                except Exception:
-                    return _wrap_visual_lines(text_val, preview_content_w)
+            def _apply_focus_and_hints(
+                all_lines_count: int,
+                *,
+                seg_lines: list[list[Any]] | None = None,
+                text_lines: list[str] | None = None,
+                prefix_lines: list[str] | None = None,
+                suffix_lines: list[str] | None = None,
+            ) -> list[str]:
+                nonlocal total_lines, max_scroll
+                total_lines = all_lines_count
+                max_scroll = max(0, total_lines - inner_h)
+                if state.link_mode == "focus" and state._preview_links:
+                    state.link_cursor = max(0, min(state.link_cursor, len(state._preview_links) - 1))
+                    if state._link_scroll_needed:
+                        t_line = state._preview_links[state.link_cursor].line
+                        if t_line < state.preview_scroll:
+                            state.preview_scroll = t_line
+                        elif t_line >= state.preview_scroll + inner_h:
+                            state.preview_scroll = t_line - inner_h + 1
+                        state._link_scroll_needed = False
+                if loading_preview or loading_entries:
+                    vis_start = 0
+                else:
+                    if state.preview_scroll > max_scroll:
+                        state.preview_scroll = max_scroll
+                    vis_start = state.preview_scroll
+                vis_end = vis_start + inner_h
+
+                hint_map: dict[int, dict[int, tuple[str, bool]]] = {}
+                focused: _PreviewLink | None = None
+                if state.link_mode == "focus" and state._preview_links:
+                    focused = state._preview_links[state.link_cursor]
+                    new_hints: dict[str, int] = {}
+                    hint_num = 1
+                    for l_idx, lnk in enumerate(state._preview_links):
+                        if vis_start <= lnk.line < vis_end and hint_num <= 9:
+                            key_ch = str(hint_num)
+                            new_hints[key_ch] = l_idx
+                            hint_map.setdefault(lnk.line, {})[lnk.col_start] = (
+                                key_ch,
+                                l_idx == state.link_cursor,
+                            )
+                            hint_num += 1
+                    state._visible_link_hints = new_hints
+                else:
+                    state._visible_link_hints = {}
+
+                p_len = len(prefix_lines) if prefix_lines else 0
+                out_vis: list[str] = []
+                for abs_i in range(vis_start, min(vis_end, total_lines)):
+                    if prefix_lines is not None and abs_i < p_len:
+                        out_vis.append(prefix_lines[abs_i])
+                    elif seg_lines is not None and (abs_i - p_len) < len(seg_lines):
+                        out_vis.append(
+                            _render_segment_line_with_links(
+                                seg_lines[abs_i - p_len],
+                                console,
+                                line_idx=abs_i,
+                                focused_link=focused,
+                                hint_overlays=hint_map.get(abs_i),
+                            )
+                        )
+                    elif text_lines is not None and (abs_i - p_len) < len(text_lines):
+                        if focused is not None or hint_map.get(abs_i):
+                            out_vis.append(
+                                _render_segment_line_with_links(
+                                    [Segment(text_lines[abs_i - p_len])],
+                                    console,
+                                    line_idx=abs_i,
+                                    focused_link=focused,
+                                    hint_overlays=hint_map.get(abs_i),
+                                )
+                            )
+                        else:
+                            out_vis.append(text_lines[abs_i - p_len])
+                    elif suffix_lines is not None:
+                        s_base = p_len + (
+                            len(seg_lines)
+                            if seg_lines is not None
+                            else (len(text_lines) if text_lines is not None else 0)
+                        )
+                        s_idx = abs_i - s_base
+                        if 0 <= s_idx < len(suffix_lines):
+                            out_vis.append(suffix_lines[s_idx])
+                return out_vis
 
             def _slice_lines(all_lines: list[str]) -> list[str]:
-                nonlocal total_lines, max_scroll
-                total_lines = len(all_lines)
-                max_scroll = max(0, total_lines - inner_h)
-                if loading_preview or loading_entries:
-                    return all_lines[:inner_h]
-                if state.preview_scroll > max_scroll:
-                    state.preview_scroll = max_scroll
-                return all_lines[state.preview_scroll : state.preview_scroll + inner_h]
+                return _apply_focus_and_hints(len(all_lines), text_lines=all_lines)
 
             if not state.raw_preview:
                 dir_children = state.current_preview_dir_children()
                 if loading_preview:
-                    rendered_preview = _slice_lines(_md_lines(preview_text))
+                    try:
+                        seg_lines_for_render = _render_markdown_lines(
+                            preview_text, preview_content_w, console, state._preview_render_cache
+                        )
+                        extracted_links = _extract_links_from_segment_lines(seg_lines_for_render)
+                    except Exception:
+                        text_lines_for_render = _wrap_visual_lines(preview_text, preview_content_w)
+                        extracted_links = _extract_links_from_text_lines(text_lines_for_render)
                 elif (
                     dir_children is not None
                     and not preview_text.startswith("Preview unavailable:")
@@ -2575,7 +3401,7 @@ def _build_frame_rows(
                         if n_items == 0
                         else (" [1 item]" if n_items == 1 else f" [{n_items} items]")
                     )
-                    dir_lines = _render_dir_preview_lines(
+                    header_segs, body_dir_lines = _build_dir_preview_content(
                         target,
                         dir_children,
                         preview_content_w,
@@ -2583,7 +3409,12 @@ def _build_frame_rows(
                         state._preview_render_cache,
                         max_rows=inner_h,
                     )
-                    rendered_preview = _slice_lines(dir_lines)
+                    if header_segs:
+                        seg_lines_for_render = header_segs
+                        suffix_lines_for_render = body_dir_lines
+                        extracted_links = _extract_links_from_segment_lines(header_segs)
+                    else:
+                        text_lines_for_render = body_dir_lines
                 elif payload is not None and payload.mode == "pdf" and payload.pdf_path is not None:
                     caps = (
                         state.loader._caps
@@ -2594,8 +3425,15 @@ def _build_frame_rows(
                     total_pages = max(1, payload.pdf_pages)
                     state.pdf_page = max(1, min(state.pdf_page, total_pages))
                     title_badge = f" [PDF p.{state.pdf_page}/{total_pages} · {level}]"
-                    text_lines = _md_lines(payload.text)
-                    combined: list[str] | None = None
+                    try:
+                        pdf_segs: list[list[Any]] | None = _render_markdown_lines(
+                            payload.text, preview_content_w, console, state._preview_render_cache
+                        )
+                        pdf_text_fallback: list[str] | None = None
+                    except Exception:
+                        pdf_segs = None
+                        pdf_text_fallback = _wrap_visual_lines(payload.text, preview_content_w)
+                    prefix_list: list[str] = []
                     if level == "halfblock":
                         img_rows_h = min(max(6, inner_h - 4), 24)
                         pdf_key = (
@@ -2627,8 +3465,8 @@ def _build_frame_rows(
                                 f"PDF p.{state.pdf_page}/{total_pages} · halfblock  ([/] page, m raw)",
                                 preview_content_w,
                             )
-                            combined = [hdr, *img_rows, "", *text_lines]
-                    elif level == "kitty" and state.preview_scroll == 0:
+                            prefix_list = [hdr, *img_rows, ""]
+                    elif level == "kitty" and state.preview_scroll == 0 and state.link_mode is None:
                         img_rows_h = min(max(6, inner_h - 4), 22)
                         max_px = max(240, preview_content_w * 12)
                         png_key = (str(payload.pdf_path), state.pdf_page, max_px)
@@ -2651,7 +3489,7 @@ def _build_frame_rows(
                                 f"PDF p.{state.pdf_page}/{total_pages} · kitty  ([/] page, m raw, J text)",
                                 preview_content_w,
                             )
-                            combined = [hdr, *([""] * img_rows_h), "", *text_lines]
+                            prefix_list = [hdr, *([""] * img_rows_h), ""]
                             kitty_col = (right_x + 2) if left_w else 3
                             state._kitty_overlay = encode_kitty_graphics(
                                 png_bytes,
@@ -2660,9 +3498,17 @@ def _build_frame_rows(
                                 cols=preview_content_w,
                                 rows=img_rows_h,
                             )
-                    if combined is None:
-                        combined = text_lines
-                    rendered_preview = _slice_lines(combined)
+                    prefix_lines_for_render = prefix_list or None
+                    if pdf_segs is not None:
+                        seg_lines_for_render = pdf_segs
+                        extracted_links = _extract_links_from_segment_lines(
+                            pdf_segs, line_offset=len(prefix_list)
+                        )
+                    elif pdf_text_fallback is not None:
+                        text_lines_for_render = pdf_text_fallback
+                        extracted_links = _extract_links_from_text_lines(
+                            pdf_text_fallback, line_offset=len(prefix_list)
+                        )
                 else:
                     fmt_fn = target.meta.get("formatted_preview") if payload is None else None
                     formatted_card: str | None = None
@@ -2680,19 +3526,13 @@ def _build_frame_rows(
                     if formatted_card is not None:
                         title_badge = " [CARD]"
                         try:
-                            md_lines = _render_markdown_lines(
+                            seg_lines_for_render = _render_markdown_lines(
                                 formatted_card, preview_content_w, console, state._preview_render_cache
                             )
-                            total_lines = len(md_lines)
-                            max_scroll = max(0, total_lines - inner_h)
-                            if state.preview_scroll > max_scroll:
-                                state.preview_scroll = max_scroll
-                            visible_md = md_lines[state.preview_scroll : state.preview_scroll + inner_h]
-                            rendered_preview = [
-                                _render_segment_line(seg_line, console) for seg_line in visible_md
-                            ]
+                            extracted_links = _extract_links_from_segment_lines(seg_lines_for_render)
                         except Exception:
-                            rendered_preview = _slice_lines(_wrap_visual_lines(formatted_card, preview_content_w))
+                            text_lines_for_render = _wrap_visual_lines(formatted_card, preview_content_w)
+                            extracted_links = _extract_links_from_text_lines(text_lines_for_render)
                     else:
                         syntax_lexer: str | None = None
                         if payload is not None and payload.mode == "syntax" and payload.lexer:
@@ -2712,75 +3552,90 @@ def _build_frame_rows(
                         if syntax_lexer:
                             title_badge = f" [{payload.badge}]" if (payload and payload.badge) else f" [{syntax_lexer}]"
                             try:
-                                syn_lines = _render_syntax_lines(
+                                seg_lines_for_render = _render_syntax_lines(
                                     preview_text,
                                     syntax_lexer,
                                     preview_content_w,
                                     console,
                                     state._syntax_render_cache,
                                 )
-                                total_lines = len(syn_lines)
-                                max_scroll = max(0, total_lines - inner_h)
-                                if state.preview_scroll > max_scroll:
-                                    state.preview_scroll = max_scroll
-                                visible_syn = syn_lines[state.preview_scroll : state.preview_scroll + inner_h]
-                                rendered_preview = [
-                                    _render_segment_line(seg_line, console) for seg_line in visible_syn
-                                ]
+                                extracted_links = _extract_links_from_segment_lines(seg_lines_for_render)
                             except Exception:
-                                rendered_preview = None
+                                seg_lines_for_render = None
                         elif (payload is not None and payload.mode == "markdown") or (
                             payload is None and _should_render_markdown(target, preview_text)
                         ):
                             if payload and payload.badge:
                                 title_badge = f" [{payload.badge}]"
                             try:
-                                md_lines = _render_markdown_lines(
+                                seg_lines_for_render = _render_markdown_lines(
                                     preview_text, preview_content_w, console, state._preview_render_cache
                                 )
-                                total_lines = len(md_lines)
-                                max_scroll = max(0, total_lines - inner_h)
-                                if state.preview_scroll > max_scroll:
-                                    state.preview_scroll = max_scroll
-                                visible_md = md_lines[state.preview_scroll : state.preview_scroll + inner_h]
-                                rendered_preview = [
-                                    _render_segment_line(seg_line, console) for seg_line in visible_md
-                                ]
+                                extracted_links = _extract_links_from_segment_lines(seg_lines_for_render)
                             except Exception:
-                                rendered_preview = None
+                                seg_lines_for_render = None
                         elif payload is not None and payload.mode == "plain" and payload.badge:
                             title_badge = f" [{payload.badge}]"
 
-            if rendered_preview is None:
-                rendered_preview = _slice_lines(_wrap_visual_lines(preview_text, preview_content_w))
+            if seg_lines_for_render is None and text_lines_for_render is None:
+                text_lines_for_render = _wrap_visual_lines(preview_text, preview_content_w)
+                extracted_links = _extract_links_from_text_lines(text_lines_for_render)
 
-            raw_preview_title = f"Preview: {_node_full_label(target)}"
-            if state.raw_preview:
-                raw_preview_title += " [RAW]"
-            elif title_badge:
-                raw_preview_title += title_badge
-            if loading_preview:
-                raw_preview_title += " (loading...)"
-            elif max_scroll > 0:
-                raw_preview_title += f" ({state.preview_scroll + 1}/{total_lines})"
+            state._preview_links = extracted_links
+            state._unique_links = _build_unique_links(extracted_links)
+            if state.link_mode is not None and not extracted_links:
+                state.exit_link_mode()
+
+            if state.link_mode == "list":
+                state._kitty_overlay = ""
+                rendered_preview, total_lines, max_scroll = _render_unique_links_lines(
+                    state, preview_content_w, inner_h, console
+                )
+                raw_preview_title = f"Links: {_node_full_label(target)} ({total_lines} unique)"
+            else:
+                total_count = (
+                    (len(prefix_lines_for_render) if prefix_lines_for_render else 0)
+                    + (
+                        len(seg_lines_for_render)
+                        if seg_lines_for_render is not None
+                        else (len(text_lines_for_render) if text_lines_for_render is not None else 0)
+                    )
+                    + (len(suffix_lines_for_render) if suffix_lines_for_render else 0)
+                )
+                rendered_preview = _apply_focus_and_hints(
+                    total_count,
+                    seg_lines=seg_lines_for_render,
+                    text_lines=text_lines_for_render,
+                    prefix_lines=prefix_lines_for_render,
+                    suffix_lines=suffix_lines_for_render,
+                )
+                raw_preview_title = f"Preview: {_node_full_label(target)}"
+                if state.raw_preview:
+                    raw_preview_title += " [RAW]"
+                elif title_badge:
+                    raw_preview_title += title_badge
+                if loading_preview:
+                    raw_preview_title += " (loading...)"
+                elif max_scroll > 0:
+                    raw_preview_title += f" ({state.preview_scroll + 1}/{total_lines})"
 
         if left_w == 0:
             rows.append(
                 f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
-                + _box_top_row(body_top_row, 1, term_w, "blue", raw_preview_title, console)
+                + _box_top_row(body_top_row, 1, term_w, preview_border, raw_preview_title, console)
             )
             for offset in range(inner_h):
                 r = body_top_row + 1 + offset
                 p_line = rendered_preview[offset] if rendered_preview and offset < len(rendered_preview) else ""
                 rows.append(
                     f"\x1b[{r};1H\x1b[0m\x1b[2K"
-                    f"\x1b[{r};1H{_style_str('│', 'blue', console)}"
+                    f"\x1b[{r};1H{_style_str('│', preview_border, console)}"
                     f"\x1b[{r};3H{p_line}"
-                    f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', 'blue', console)}\x1b[0m"
+                    f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', preview_border, console)}\x1b[0m"
                 )
             rows.append(
                 f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
-                + _box_bottom_row(body_bot_row, 1, term_w, "blue", console)
+                + _box_bottom_row(body_bot_row, 1, term_w, preview_border, console)
             )
         else:
             left_inner_w = max(11, left_w - 5)  # borders + left padding (2) + right padding (1)
@@ -2805,7 +3660,7 @@ def _build_frame_rows(
             )
             if right_w > 0:
                 top_row += _box_top_row(
-                    body_top_row, right_x, right_w, "blue", raw_preview_title, console
+                    body_top_row, right_x, right_w, preview_border, raw_preview_title, console
                 )
             rows.append(top_row)
 
@@ -2922,11 +3777,11 @@ def _build_frame_rows(
                 # Isolation barrier: wipe left spillover before painting left right-border.
                 parts.append(f"\x1b[{r};{left_w}H\x1b[0m\x1b[K{_style_str('│', 'cyan', console)}")
                 if right_w > 0:
-                    parts.append(f"\x1b[{r};{right_x}H{_style_str('│', 'blue', console)}")
+                    parts.append(f"\x1b[{r};{right_x}H{_style_str('│', preview_border, console)}")
                     p_line = rendered_preview[offset] if rendered_preview and offset < len(rendered_preview) else ""
                     parts.append(f"\x1b[{r};{right_x + 2}H{p_line}")
                     parts.append(
-                        f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', 'blue', console)}\x1b[0m"
+                        f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', preview_border, console)}\x1b[0m"
                     )
                 else:
                     parts.append("\x1b[0m")
@@ -2937,7 +3792,7 @@ def _build_frame_rows(
                 + _box_bottom_row(body_bot_row, 1, left_w, "cyan", console)
             )
             if right_w > 0:
-                bot_row += _box_bottom_row(body_bot_row, right_x, right_w, "blue", console)
+                bot_row += _box_bottom_row(body_bot_row, right_x, right_w, preview_border, console)
             rows.append(bot_row)
 
     # Footer (rows term_h - 2 .. term_h)
@@ -2958,8 +3813,10 @@ def _build_frame_rows(
         footer_text = _style_str(
             _truncate_cells(state.status, footer_inner_w), status_style, console
         )
+    elif state.link_mode is not None:
+        footer_text = _format_link_footer_bar(state, footer_inner_w, console)
     else:
-        hints = "↑/↓ move · → open · ← back · Space sel · y/Y copy · d dl · D batch · / filter · m raw · ? help · q quit"
+        hints = "↑/↓ move · → open · ← back · f links · u list · Space sel · y/Y copy · d dl · / filter · ? help · q quit"
         footer_text = _style_str(_truncate_cells(hints, footer_inner_w), "dim", console)
     rows.append(
         f"\x1b[{footer_top};1H\x1b[0m\x1b[2K"
@@ -3407,6 +4264,40 @@ def _run_copy_action(
     _run_copy_text_action(state, write_tty=write_tty)
 
 
+def _run_open_link_action(
+    state: BrowserState,
+    *,
+    opener: Callable[[str], tuple[bool, str]] = open_url,
+) -> None:
+    """Validate and open the currently focused preview link via *opener*."""
+    lnk = state.focused_link()
+    if lnk is None:
+        state.set_status("No link focused.", kind="light")
+        return
+    badge, _style, allowed = _classify_url(lnk.url, state.base_url)
+    if not allowed:
+        state.set_status(f"Blocked {badge} URL: {lnk.url}", kind="sticky", level="error")
+        return
+    ok, msg = opener(lnk.url)
+    state.set_status(msg, kind="light", level="normal" if ok else "error")
+    if ok and state.copy_config.link_exit_on_open:
+        state.exit_link_mode()
+
+
+def _run_copy_link_action(
+    state: BrowserState,
+    *,
+    write_tty: Callable[[str], None] | None = None,
+) -> None:
+    """Copy the focused link's raw URL to the clipboard."""
+    lnk = state.focused_link()
+    if lnk is None:
+        state.set_status("No link focused.", kind="light")
+        return
+    res = copy_text(lnk.url, write_tty=write_tty)
+    state.set_status(res.message, kind=_copy_text_status_kind(res), level="normal" if res.ok else "error")
+
+
 def _apply_copy_events(state: BrowserState, loader: _AsyncVfsLoader | None) -> None:
     if loader is None or not hasattr(loader, "consume_copy_events"):
         return
@@ -3721,6 +4612,7 @@ def run_browser(
             root=root,
             output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR,
             copy_config=effective_copy_config,
+            base_url=str(getattr(client, "base_url", "") or ""),
             loader=active_loader,
         )
         if startup_error:
@@ -3796,6 +4688,12 @@ def run_browser(
                         action = None
                     elif action == "copy_reverse":
                         _run_copy_action(state, reverse=True, write_tty=_write_frame, client=client)
+                        action = None
+                    elif action == "open_focused_link":
+                        _run_open_link_action(state)
+                        action = None
+                    elif action == "copy_focused_link":
+                        _run_copy_link_action(state, write_tty=_write_frame)
                         action = None
                     elif action == "copy_confirm_yes":
                         confirm = state.pending_copy_confirm

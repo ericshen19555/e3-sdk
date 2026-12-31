@@ -77,7 +77,7 @@ CONFIG_SCHEMA: tuple[ConfigField, ...] = (
         "archive.exclude_course_ids", "archive", "exclude_course_ids", "int_list", [],
         "Denylist of course IDs to skip", comment_hint="e.g. [27532, 7528]",
     ),
-    # [tui] (6 keys)
+    # [tui] (8 keys)
     ConfigField(
         "tui.copy_text_default", "tui", "copy_text_default", "enum", "content",
         "Default y copy mode for text/code files",
@@ -103,6 +103,14 @@ CONFIG_SCHEMA: tuple[ConfigField, ...] = (
     ConfigField(
         "tui.open_on_download", "tui", "open_on_download", "bool", False,
         "Open downloaded file/folder in system viewer", env_var="E3_OPEN_ON_DOWNLOAD",
+    ),
+    ConfigField(
+        "tui.link_auto_expand", "tui", "link_auto_expand", "bool", False,
+        "Auto-expand preview pane when entering link mode", env_var="E3_LINK_AUTO_EXPAND",
+    ),
+    ConfigField(
+        "tui.link_exit_on_open", "tui", "link_exit_on_open", "bool", False,
+        "Exit link mode after opening a link", env_var="E3_LINK_EXIT_ON_OPEN",
     ),
     # [update] (1 key)
     ConfigField(
