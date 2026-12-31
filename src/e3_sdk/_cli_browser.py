@@ -1557,11 +1557,17 @@ class BrowserState:
             anchor_node = self.stack[anchor_idx].node
             cur_children = anchor_node.load_children()
             chain: list[VfsNode] = []
+            step_positions: list[int] = []
             for seg_idx, seg_id in enumerate(path_ids):
-                matched = next((n for n in cur_children if n.id == seg_id), None)
-                if matched is None:
+                matched_pair = next(
+                    ((pos, n) for pos, n in enumerate(cur_children) if n.id == seg_id),
+                    None,
+                )
+                if matched_pair is None:
                     return False
+                matched_pos, matched = matched_pair
                 chain.append(matched)
+                step_positions.append(matched_pos)
                 if seg_idx < len(path_ids) - 1:
                     if not matched.is_dir or matched.children_loader is None:
                         return False
@@ -1581,19 +1587,38 @@ class BrowserState:
         is_dir_dest = dest.is_dir and dest.children_loader is not None
         new_stack = list(self.stack[: anchor_idx + 1])
         push_nodes = chain if is_dir_dest else chain[:-1]
-        for node in push_nodes:
-            mem = self._cursor_history.get(node.id)
-            if mem is not None:
-                new_stack.append(
-                    _Frame(
-                        node=node,
-                        cursor=mem.cursor,
-                        scroll=mem.scroll,
-                        anchor_id=mem.node_id,
-                    )
+        if push_nodes:
+            anchor_frame = _Frame(
+                node=anchor_node,
+                cursor=step_positions[0],
+                scroll=0,
+                anchor_id=push_nodes[0].id,
+            )
+            new_stack[anchor_idx] = anchor_frame
+            self._save_cursor_memory(anchor_frame)
+        for idx, node in enumerate(push_nodes):
+            if idx < len(push_nodes) - 1:
+                parent_frame = _Frame(
+                    node=node,
+                    cursor=step_positions[idx + 1],
+                    scroll=0,
+                    anchor_id=push_nodes[idx + 1].id,
                 )
+                new_stack.append(parent_frame)
+                self._save_cursor_memory(parent_frame)
             else:
-                new_stack.append(_Frame(node=node))
+                mem = self._cursor_history.get(node.id)
+                if mem is not None:
+                    new_stack.append(
+                        _Frame(
+                            node=node,
+                            cursor=mem.cursor,
+                            scroll=mem.scroll,
+                            anchor_id=mem.node_id,
+                        )
+                    )
+                else:
+                    new_stack.append(_Frame(node=node))
 
         if isinstance(raw_hl, Sequence) and not isinstance(raw_hl, (str, bytes)) and raw_hl:
             hl_ids = frozenset(str(x) for x in raw_hl)

@@ -595,6 +595,13 @@ def test_overview_stay_and_jump_navigation():
     assert st_leaf.frame.highlight_ids == frozenset({leaf_canon.id})
     assert st_leaf.selected == {}
 
+    # Pressing h from canonical leaf returns to course with cursor on announcements (not overview)
+    st_leaf.back()
+    assert st_leaf.current_node.id == "course:101"
+    assert st_leaf.highlighted is not None and st_leaf.highlighted.id == "c:101:announcements"
+    st_leaf.enter()
+    assert st_leaf.current_node.id == "c:101:announcements"
+
     # Pressing L outside any overview path is a quiet no-op
     before_stack = [f.node.id for f in st_leaf.stack]
     st_leaf.handle_key("L")
@@ -1223,6 +1230,27 @@ def test_locate_from_overview_grade_batch_subtree_and_root_domains():
     hw_row = next(r for r in rows if "HW 2" in r)
     assert "•" in hw_row
     assert "\x1b[1;33m" in hw_row or "\x1b[33m" in hw_row
+
+    # Verify h/l retraces every ancestor along the jumped canonical path
+    st_hl.back()
+    assert st_hl.current_node.id == "course:101"
+    assert st_hl.highlighted is not None and st_hl.highlighted.id == "c:101:grades"
+    st_hl.enter()
+    assert st_hl.current_node.id == "c:101:grades"
+
+    st_hl.back()
+    st_hl.back()
+    assert st_hl.current_node.id == "courses"
+    assert st_hl.highlighted is not None and st_hl.highlighted.id == "course:101"
+    st_hl.enter()
+    assert st_hl.current_node.id == "course:101"
+
+    st_hl.back()
+    st_hl.back()
+    assert st_hl.current_node.id == "root"
+    assert st_hl.highlighted is not None and st_hl.highlighted.id == "courses"
+    st_hl.enter()
+    assert st_hl.current_node.id == "courses"
 
     # 3. Inside a folder/subdir opened from overview, L expands full breadcrumb keeping cursor on slides.pdf
     st_sub = BrowserState(root=root)
