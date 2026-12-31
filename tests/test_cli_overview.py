@@ -1,0 +1,671 @@
+"""Tests for course overview timeline, folder compaction DP, config, adaptive preview, and jump nav."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from e3_sdk._cli_config import (
+    OVERVIEW_INCLUDE_CHOICES,
+    load_config_lenient,
+    render_default_config_template,
+    resolve_effective_entries,
+    resolve_tui_overview_config,
+)
+from e3_sdk._cli_overview import (
+    FolderEvent,
+    build_course_overview_root,
+    cluster_folder_item_events,
+    compact_timeline_folder_events,
+)
+from e3_sdk._cli_vfs import VfsNode, build_course_root
+from e3_sdk.domains.courses import ParsedCourse
+from e3_sdk.domains.materials import MaterialFile, MaterialItem, build_course_materials
+
+
+def _make_course(cid: int = 101) -> ParsedCourse:
+    return ParsedCourse(
+        id=cid,
+        shortname="1151.CS101",
+        fullname="1151.CS101.Networks",
+        term="1151",
+        code="CS101",
+        title_zh="計算機網路",
+        title_en="Networks",
+        display_title="計算機網路",
+        category="CS",
+        is_test_zone=False,
+        is_ict=False,
+        archive_path="1151/CS101",
+    )
+
+
+def _mf(name: str, filepath: str, ts: int) -> MaterialFile:
+    return MaterialFile(
+        key=f"{filepath}{name}",
+        filename=name,
+        filepath=filepath,
+        url=f"https://e3.example/files/{name}",
+        size=1024,
+        ext="pdf",
+        kind="doc",
+        is_video=False,
+        timemodified=ts,
+    )
+
+
+def _folder_item(cmid: int, title: str, files: list[MaterialFile], *, timemodified: int = 0) -> MaterialItem:
+    return MaterialItem(
+        cmid=cmid,
+        instance=cmid,
+        modname="folder",
+        kind="folder",
+        title=title,
+        section_id=1,
+        section_name="Week 1",
+        visible=True,
+        description="",
+        afterlink="",
+        url=None,
+        href=None,
+        files=files,
+        intro_files=[],
+        dates={},
+        raw_dates=[],
+        timemodified=timemodified,
+    )
+
+
+def test_build_course_materials_backfills_folder_timemodified():
+    sections = [
+        {
+            "id": 1,
+            "name": "General",
+            "modules": [
+                {
+                    "id": 500,
+                    "instance": 10,
+                    "modname": "folder",
+                    "name": "Empty Folder",
+                    "contents": [],
+                    "contentsinfo": {},
+                }
+            ],
+        }
+    ]
+    mat = build_course_materials(
+        101,
+        sections,
+        folder_map={500: {"coursemodule": 500, "intro": "<p>hi</p>", "timemodified": 1700001234, "introfiles": []}},
+    )
+    assert len(mat.items) == 1
+    assert mat.items[0].timemodified == 1700001234
+
+
+def test_overview_config_validation_env_and_template(tmp_path: Path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[tui]\noverview_open_mode = "jump"\noverview_include = ["Announcements", "bad_type", "grades", "grades"]\n',
+        encoding="utf-8",
+    )
+    loaded = load_config_lenient(cfg_path)
+    assert loaded.sections["tui"]["overview_open_mode"] == "jump"
+    assert loaded.sections["tui"]["overview_include"] == ["announcements", "grades"]
+    assert any("bad_type" in issue.message for issue in loaded.issues)
+
+    mode, inc = resolve_tui_overview_config(loaded, environ={})
+    assert mode == "jump"
+    assert inc == ("announcements", "grades")
+
+    # Env overrides TOML
+    mode2, inc2 = resolve_tui_overview_config(
+        loaded,
+        environ={"E3_OVERVIEW_OPEN_MODE": "stay", "E3_OVERVIEW_INCLUDE": "quizzes,mail"},
+    )
+    assert mode2 == "stay"
+    assert inc2 == ("quizzes", "mail")
+
+    # Empty env string clears list
+    _, inc3 = resolve_tui_overview_config(loaded, environ={"E3_OVERVIEW_INCLUDE": ""})
+    assert inc3 == ()
+
+    entries = {
+        e["key"]: e
+        for e in resolve_effective_entries(
+            loaded,
+            environ={"E3_OVERVIEW_OPEN_MODE": "stay", "E3_OVERVIEW_INCLUDE": "quizzes"},
+        )
+    }
+    assert entries["tui.overview_open_mode"]["value"] == "stay"
+    assert entries["tui.overview_open_mode"]["source"] == "env (E3_OVERVIEW_OPEN_MODE)"
+    assert entries["tui.overview_include"]["value"] == ["quizzes"]
+
+    tmpl = render_default_config_template()
+    assert "# overview_open_mode = \"stay\"" in tmpl
+    for choice in OVERVIEW_INCLUDE_CHOICES:
+        assert f'"{choice}"' in tmpl
+
+
+def test_stage1_cluster_folder_events_24h_greedy():
+    base = 1_800_000_000
+    item = _folder_item(
+        10,
+        "Slides",
+        [
+            _mf("a.pdf", "/", base),
+            _mf("b.pdf", "/", base - 3600),         # within 24h -> merges into base
+            _mf("c.pdf", "/", base - 24 * 3600),    # exact boundary 24h -> merges into base
+            _mf("d.pdf", "/", base - 48 * 3600),    # >24h -> new batch
+            _mf("e.pdf", "/", base - 48 * 3600 - 60),
+        ],
+    )
+    events = cluster_folder_item_events(item)
+    assert len(events) == 2
+    assert events[0].timestamp == base
+    assert events[0].file_count == 3
+    assert events[1].timestamp == base - 48 * 3600
+    assert events[1].file_count == 2
+
+
+def test_stage2_dp_compaction_rules():
+    base = 1_800_000_000
+    # 1. Nested subdirs under same mod_folder within 24h -> merges to LCA ("Lab1",)
+    nested = [
+        (base, "folder_event", FolderEvent(10, "Labs", "sec", ("Lab1", "src"), base, 2)),
+        (base - 300, "folder_event", FolderEvent(10, "Labs", "sec", ("Lab1", "docs"), base - 300, 1)),
+    ]
+    res = compact_timeline_folder_events(nested)
+    assert len(res) == 1
+    ev = res[0][2]
+    assert ev.cmid == 10
+    assert ev.subdir_parts == ("Lab1",)
+    assert ev.file_count == 3
+    assert ev.is_merged is True
+
+    # 2. Weekly subdirs > 24h apart -> NOT merged
+    weekly = [
+        (base, "folder_event", FolderEvent(10, "Course", "sec", ("Week02",), base, 1)),
+        (base - 7 * 86400, "folder_event", FolderEvent(10, "Course", "sec", ("Week01",), base - 7 * 86400, 1)),
+    ]
+    res_weekly = compact_timeline_folder_events(weekly)
+    assert len(res_weekly) == 2
+
+    # 3. Different mod_folders within 1 minute -> NOT merged (depth 1 boundary)
+    diff_mods = [
+        (base, "folder_event", FolderEvent(10, "FolderA", "sec", (), base, 1)),
+        (base - 60, "folder_event", FolderEvent(11, "FolderB", "sec", (), base - 60, 1)),
+    ]
+    assert len(compact_timeline_folder_events(diff_mods)) == 2
+
+    # 4. Interleaved non-material event -> hard boundary, NOT merged
+    interleaved = [
+        (base, "folder_event", FolderEvent(10, "Labs", "sec", ("Lab1", "src"), base, 1)),
+        (base - 10, "discussion", {"subject": "Update"}),
+        (base - 20, "folder_event", FolderEvent(10, "Labs", "sec", ("Lab1", "docs"), base - 20, 1)),
+    ]
+    res_inter = compact_timeline_folder_events(interleaved)
+    assert [k for _, k, _ in res_inter] == ["folder_event", "discussion", "folder_event"]
+
+    # 5. Depth diff > 2 -> NOT merged
+    too_deep = [
+        (base, "folder_event", FolderEvent(10, "Repo", "sec", ("a", "b", "c"), base, 1)),
+        (base - 30, "folder_event", FolderEvent(10, "Repo", "sec", (), base - 30, 1)),
+    ]
+    assert len(compact_timeline_folder_events(too_deep)) == 2
+
+
+class _StubOverviewClient:
+    base_url = "https://e3.example"
+
+    def __init__(self, responses: dict[str, Any]):
+        self.responses = responses
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def get_site_info(self) -> dict[str, Any]:
+        return {"userid": 7}
+
+    def call(self, wsfn: str, params: dict[str, Any] | None = None) -> Any:
+        p = dict(params or {})
+        self.calls.append((wsfn, p))
+        if wsfn == "mod_forum_get_forum_discussions":
+            fid = int(p.get("forumid") or 0)
+            return self.responses.get(f"disc:{fid}", {"discussions": []})
+        return self.responses.get(wsfn, {})
+
+    def call_many_safe(self, reqs):
+        out = []
+        for wsfn, params in reqs:
+            try:
+                out.append({"ok": True, "data": self.call(wsfn, params)})
+            except Exception as exc:  # pragma: no cover
+                out.append({"ok": False, "error": str(exc)})
+        return out
+
+
+def test_overview_filtering_quiz_grade_and_ordering():
+    now = 1_800_000_000
+    client = _StubOverviewClient(
+        {
+            "core_course_get_contents": [
+                {
+                    "id": 1,
+                    "name": "General",
+                    "modules": [
+                        {
+                            "id": 201,
+                            "instance": 201,
+                            "modname": "folder",
+                            "name": "Week 1",
+                            "contents": [
+                                {
+                                    "type": "file",
+                                    "filename": "notes.pdf",
+                                    "filepath": "/",
+                                    "fileurl": "https://e3.example/notes.pdf",
+                                    "filesize": 100,
+                                    "timemodified": now - 5000,
+                                }
+                            ],
+                        },
+                        {
+                            "id": 202,
+                            "instance": 202,
+                            "modname": "supervideo",
+                            "name": "Video 1",
+                            "contents": [],
+                        },
+                    ],
+                }
+            ],
+            "mod_folder_get_folders_by_courses": {"folders": []},
+            "mod_forum_get_forums_by_courses": [
+                {"id": 31, "course": 101, "name": "News", "type": "news"},
+                {"id": 32, "course": 101, "name": "Q&A", "type": "general"},
+            ],
+            "disc:31": {
+                "discussions": [
+                    {
+                        "discussion": 1,
+                        "subject": "Old Pinned",
+                        "pinned": True,
+                        "created": now - 90000,
+                        "timemodified": now - 90000,
+                        "numreplies": 0,
+                        "message": "<p>hi</p>",
+                        "userfullname": "Prof",
+                    },
+                    {
+                        "discussion": 2,
+                        "subject": "Fresh Announcement",
+                        "pinned": False,
+                        "created": now - 100,
+                        "timemodified": now - 100,
+                        "numreplies": 0,
+                        "message": "<p>yo</p>",
+                        "userfullname": "TA",
+                    },
+                ]
+            },
+            "disc:32": {
+                "discussions": [
+                    {
+                        "discussion": 3,
+                        "subject": "Question 1",
+                        "pinned": False,
+                        "created": now - 2000,
+                        "timemodified": now - 2000,
+                        "numreplies": 2,
+                        "userfullname": "Alice",
+                    }
+                ]
+            },
+            "mod_assign_get_assignments": {
+                "courses": [
+                    {
+                        "id": 101,
+                        "assignments": [
+                            {
+                                "id": 401,
+                                "cmid": 401,
+                                "name": "Due Soon",
+                                "duedate": now + 3600,
+                                "allowsubmissionsfromdate": now - 3600,
+                                "timemodified": now - 3600,
+                            },
+                            {
+                                "id": 402,
+                                "cmid": 402,
+                                "name": "Due Later",
+                                "duedate": now + 7200,
+                                "allowsubmissionsfromdate": now - 3600,
+                                "timemodified": now - 3600,
+                            },
+                        ],
+                    }
+                ]
+            },
+            "mod_quiz_get_quizzes_by_courses": {
+                "quizzes": [
+                    # Real E3 quiz with timeclose -> INCLUDED
+                    {
+                        "id": 501,
+                        "course": 101,
+                        "coursemodule": 501,
+                        "name": "Online HW1",
+                        "timeopen": now - 10000,
+                        "timeclose": now - 3000,
+                        "sumgrades": 100,
+                        "hasquestions": None,
+                    },
+                    # Grade-only paper-exam shell (sumgrades == 0) -> EXCLUDED from [QUIZ]
+                    {
+                        "id": 502,
+                        "course": 101,
+                        "coursemodule": 502,
+                        "name": "Paper Exam 1",
+                        "timeopen": 0,
+                        "timeclose": now - 4000,
+                        "sumgrades": 0,
+                        "hasquestions": None,
+                    },
+                    # Real E3 quiz with NO timeclose -> EXCLUDED
+                    {
+                        "id": 503,
+                        "course": 101,
+                        "coursemodule": 503,
+                        "name": "Untimed Quiz",
+                        "timeopen": 0,
+                        "timeclose": 0,
+                        "sumgrades": 50,
+                        "hasquestions": True,
+                    },
+                ]
+            },
+            "gradereport_user_get_grade_items": {
+                "usergrades": [
+                    {
+                        "courseid": 101,
+                        "gradeitems": [
+                            {
+                                "id": 601,
+                                "itemname": "Paper Exam 1",
+                                "itemtype": "mod",
+                                "itemmodule": "quiz",
+                                "gradeformatted": '<i class="icon fa fa-check"></i>92.00',
+                                "graderaw": 92.0,
+                                "gradedategraded": now - 500,
+                            },
+                            {
+                                "id": 602,
+                                "itemname": "Online HW1",
+                                "itemtype": "mod",
+                                "itemmodule": "quiz",
+                                "gradeformatted": "100.00",
+                                "graderaw": 100.0,
+                                "gradedategraded": now - 200,
+                            },
+                        ],
+                    }
+                ]
+            },
+            "local_dcpcmail_get_index": {"messages": []},
+            "core_calendar_get_action_events_by_timesort": {"events": []},
+        }
+    )
+
+    ov = build_course_overview_root(client, _make_course(), now=now)  # type: ignore[arg-type]
+    assert ov.downloadable is False
+    items = ov.load_children()
+
+    # Never calls per-assignment status endpoint
+    assert not any(ws == "mod_assign_get_submission_status" for ws, _ in client.calls)
+
+    # Ordering: Upcoming ascending ("Due Soon" before "Due Later"), then Recent descending
+    labels_and_prefixes = [(n.meta.get("prefix"), n.label) for n in items]
+    assert labels_and_prefixes[:2] == [("ASSIGN", "Due Soon"), ("ASSIGN", "Due Later")]
+    assert labels_and_prefixes[2:] == [
+        ("ANNO", "Fresh Announcement"),
+        ("GRADE", "Online HW1"),
+        ("GRADE", "Paper Exam 1"),
+        ("Q&A", "Question 1"),
+        ("QUIZ", "Online HW1"),
+        ("FILE", "Week 1"),
+        ("ANNO", "Old Pinned"),
+    ]
+    # HTML stripped in grade badge, pinned announcement keeps PIN badge
+    hw1_grade = next(n for n in items if n.meta.get("prefix") == "GRADE" and n.label == "Paper Exam 1")
+    assert hw1_grade.badge == "92.00"
+    pinned = next(n for n in items if n.label == "Old Pinned")
+    assert "PIN" in pinned.badge
+
+
+def test_adaptive_overview_preview_heights_and_no_plus_one():
+    pytest.importorskip("rich")
+    from rich.console import Console
+    from e3_sdk._cli_browser import _render_dir_preview_lines
+
+    console = Console(width=70, height=30, force_terminal=True, color_system=None)
+    now = 1_800_000_000
+    upcoming = [
+        VfsNode(
+            id=f"u{i}",
+            label=f"Up {i}",
+            kind="assignment",
+            badge="TODO",
+            timestamp=now + 3600 * (i + 1),
+            meta={"prefix": "ASSIGN", "overview_bucket": "upcoming"},
+        )
+        for i in range(5)
+    ]
+    recent = [
+        VfsNode(
+            id=f"r{i}",
+            label=f"Rec {i}",
+            kind="discussion",
+            badge="TA",
+            timestamp=now - 3600 * (i + 1),
+            meta={"prefix": "ANNO", "overview_bucket": "recent"},
+        )
+        for i in range(10)
+    ]
+    ov = VfsNode(
+        id="course:101",
+        label="Course",
+        kind="course",
+        is_dir=True,
+        meta={"overview_sections": True},
+    )
+
+    # Normal height (H >= 9): both ruled section headers shown, flush-left, no "+1 more"
+    lines_tall = _render_dir_preview_lines(ov, upcoming + recent, 70, console, OrderedDict(), max_rows=12)
+    joined_tall = "\n".join(lines_tall)
+    assert "── Upcoming (5) ──" in joined_tall
+    assert "── Recent ──" in joined_tall
+    assert "+1 more" not in joined_tall
+    assert len(lines_tall) <= 12
+    assert lines_tall[1].startswith("[ASSIGN]")
+
+    # Color mode uses bold yellow for Upcoming rule, bold white for Recent rule, yellow metadata for Upcoming
+    color_console = Console(width=70, height=30, force_terminal=True, color_system="truecolor")
+    color_lines = _render_dir_preview_lines(ov, upcoming + recent, 70, color_console, OrderedDict(), max_rows=12)
+    assert "\x1b[1;33mUpcoming (5)\x1b[0m" in color_lines[0]
+    assert "\x1b[33m" in color_lines[1]
+    assert "\x1b[1;37mRecent\x1b[0m" in "\n".join(color_lines)
+
+    # Short height (5 <= H <= 8): Recent rule only (no top "Upcoming" header)
+    lines_short = _render_dir_preview_lines(ov, upcoming + recent, 70, console, OrderedDict(), max_rows=6)
+    joined_short = "\n".join(lines_short)
+    assert "Upcoming" not in joined_short
+    assert "── Recent ──" in joined_short
+    assert "+1 more" not in joined_short
+    assert len(lines_short) <= 6
+
+    # Ultra-short height (H <= 4): no section headers at all
+    lines_tiny = _render_dir_preview_lines(ov, upcoming + recent, 70, console, OrderedDict(), max_rows=3)
+    joined_tiny = "\n".join(lines_tiny)
+    assert "Upcoming" not in joined_tiny
+    assert "Recent" not in joined_tiny
+    assert len(lines_tiny) <= 3
+
+    # No upcoming: no section headers
+    lines_no_up = _render_dir_preview_lines(ov, recent, 70, console, OrderedDict(), max_rows=10)
+    joined_no_up = "\n".join(lines_no_up)
+    assert "Upcoming" not in joined_no_up
+    assert "Recent" not in joined_no_up
+    assert "+1 more" not in joined_no_up
+
+
+def test_overview_stay_and_jump_navigation():
+    from e3_sdk._cli_browser import BrowserState
+
+    leaf_canon = VfsNode(id="c:101:ann:disc:9", label="Notice", kind="discussion", preview_loader=lambda: "body")
+    ann_dir = VfsNode(id="c:101:announcements", label="announcements", kind="dir", is_dir=True, children_loader=lambda: [leaf_canon])
+
+    sub_canon = VfsNode(id="c:101:m:20:subdir:Lab1", label="Lab1", kind="subdir", is_dir=True, children_loader=lambda: [])
+    mat_folder = VfsNode(id="c:101:m:20", label="Labs", kind="folder", is_dir=True, children_loader=lambda: [sub_canon])
+    sec_dir = VfsNode(id="c:101:sec:w1", label="Week 1", kind="section", is_dir=True, children_loader=lambda: [mat_folder])
+    mat_dir = VfsNode(id="c:101:materials", label="materials", kind="dir", is_dir=True, children_loader=lambda: [sec_dir])
+
+    ov_leaf = VfsNode(
+        id="ov:101:disc:9",
+        label="Notice",
+        kind="discussion",
+        meta={"overview_jump": {"domain": "announcements", "target_id": leaf_canon.id, "path_ids": [ann_dir.id, leaf_canon.id]}},
+    )
+    ov_dir = VfsNode(
+        id="ov:101:mat:20:Lab1:100",
+        label="Labs/Lab1",
+        kind="subdir",
+        is_dir=True,
+        children_loader=lambda: [],
+        meta={
+            "overview_jump": {
+                "domain": "materials",
+                "target_id": sub_canon.id,
+                "path_ids": [mat_dir.id, sec_dir.id, mat_folder.id, sub_canon.id],
+            }
+        },
+    )
+    ov_missing = VfsNode(
+        id="ov:101:missing",
+        label="Ghost",
+        kind="folder",
+        is_dir=True,
+        children_loader=lambda: [],
+        meta={"overview_jump": {"domain": "materials", "target_id": "nope", "path_ids": [mat_dir.id, "nope"]}},
+    )
+    ov_root = VfsNode(id="c:101:overview", label="overview", kind="overview", is_dir=True, children_loader=lambda: [ov_leaf, ov_dir, ov_missing])
+    course_node = VfsNode(id="course:101", label="CS101", kind="course", is_dir=True, children_loader=lambda: [ov_root, mat_dir, ann_dir])
+
+    # Stay mode keeps overview in stack
+    st_stay = BrowserState(root=course_node, overview_open_mode="stay")
+    st_stay.enter()  # into overview
+    st_stay.move(1)  # ov_dir
+    st_stay.enter()
+    assert [f.node.id for f in st_stay.stack] == ["course:101", "c:101:overview", "ov:101:mat:20:Lab1:100"]
+
+    # Jump mode for directory replaces overview with canonical chain
+    st_jump = BrowserState(root=course_node, overview_open_mode="jump")
+    st_jump.enter()  # into overview
+    st_jump.move(1)  # ov_dir
+    st_jump.enter()
+    assert [f.node.id for f in st_jump.stack] == [
+        "course:101",
+        "c:101:materials",
+        "c:101:sec:w1",
+        "c:101:m:20",
+        "c:101:m:20:subdir:Lab1",
+    ]
+    st_jump.back()
+    assert st_jump.current_node.id == "c:101:m:20"
+
+    # Jump mode for leaf positions cursor on canonical leaf and toggles wide preview
+    st_leaf = BrowserState(root=course_node, overview_open_mode="jump")
+    st_leaf.enter()  # into overview
+    st_leaf.enter()  # ov_leaf (cursor 0)
+    assert [f.node.id for f in st_leaf.stack] == ["course:101", "c:101:announcements"]
+    assert st_leaf.highlighted is not None and st_leaf.highlighted.id == leaf_canon.id
+    assert st_leaf.wide_preview is True
+
+    # Missing canonical target falls back gracefully to stay
+    st_fb = BrowserState(root=course_node, overview_open_mode="jump")
+    st_fb.enter()
+    st_fb.move(2)  # ov_missing
+    st_fb.enter()
+    assert [f.node.id for f in st_fb.stack] == ["course:101", "c:101:overview", "ov:101:missing"]
+
+
+def test_course_preview_delegate_shares_cache():
+    calls = 0
+
+    def _load_ov():
+        nonlocal calls
+        calls += 1
+        return [VfsNode(id="ov:1", label="Hello", kind="discussion")]
+
+    ov = VfsNode(id="c:1:overview", label="overview", kind="overview", is_dir=True, children_loader=_load_ov)
+    course = VfsNode(
+        id="course:1",
+        label="CS101",
+        kind="course",
+        is_dir=True,
+        children_loader=lambda: [ov],
+        preview_delegate=ov,
+    )
+    assert course.wants_dir_preview() is True
+    assert "Hello" in course.load_preview()
+    assert calls == 1
+    assert [n.id for n in ov.load_children()] == ["ov:1"]
+    assert calls == 1
+    course.clear_cache()
+    assert ov._children_cache is None
+
+
+def test_overview_left_pane_highlights_upcoming_metadata_yellow():
+    pytest.importorskip("rich")
+    from rich.console import Console
+    from e3_sdk._cli_browser import BrowserState, _build_frame_rows
+
+    now = 1_800_000_000
+    up_item = VfsNode(
+        id="ov:u1",
+        label="Due Soon",
+        kind="assignment",
+        badge="TODO",
+        timestamp=now + 3600,
+        meta={"prefix": "ASSIGN", "overview_bucket": "upcoming"},
+    )
+    rec_item = VfsNode(
+        id="ov:r1",
+        label="Past Post",
+        kind="discussion",
+        badge="TA",
+        timestamp=now - 3600,
+        meta={"prefix": "ANNO", "overview_bucket": "recent"},
+    )
+    ov = VfsNode(
+        id="c:101:overview",
+        label="overview",
+        kind="overview",
+        is_dir=True,
+        children_loader=lambda: [up_item, rec_item],
+        meta={"overview_sections": True},
+    )
+    state = BrowserState(root=ov)
+    console = Console(width=100, height=20, force_terminal=True, color_system="truecolor")
+    rows, _ = _build_frame_rows(state, console, size=(100, 20))
+    up_row = next(r for r in rows if "Due Soon" in r and "Preview:" not in r)
+    rec_row = next(r for r in rows if "Past Post" in r and "Preview:" not in r)
+    assert "\x1b[33m" in up_row
+    assert "\x1b[33m" not in rec_row
+    assert "\x1b[2m" in rec_row
+
+    # Also verify non-current upcoming row stays yellow
+    state.move(1)
+    rows_after, _ = _build_frame_rows(state, console, size=(100, 20))
+    up_row_inactive = next(r for r in rows_after if "Due Soon" in r and "Preview:" not in r)
+    assert "\x1b[33m" in up_row_inactive
+

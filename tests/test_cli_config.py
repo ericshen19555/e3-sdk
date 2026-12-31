@@ -76,7 +76,7 @@ def test_config_show_default_and_active_table_and_json(tmp_path, monkeypatch, ca
 
     assert cli.main(["config", "show", "--default", "--json"]) == 0
     schema_json = json.loads(capsys.readouterr().out)
-    assert len(schema_json) == len(CONFIG_SCHEMA) == 23
+    assert len(schema_json) == len(CONFIG_SCHEMA) == 25
     by_default_key = {item["key"]: item for item in schema_json}
     assert by_default_key["archive.output_dir"]["default"] is None
 

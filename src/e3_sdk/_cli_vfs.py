@@ -237,6 +237,7 @@ class VfsNode:
     preload_requests: tuple[tuple[str, dict[str, Any]], ...] = ()
     auto_preview_children: bool = True
     expand_in_tree: bool = False
+    preview_delegate: VfsNode | None = None
     on_clear: Callable[[], None] | None = None
     meta: dict[str, Any] = field(default_factory=dict)
 
@@ -251,13 +252,14 @@ class VfsNode:
             reqs.extend(self.preload_requests)
         return reqs
 
+    def preview_dir_target(self) -> VfsNode:
+        return self.preview_delegate if self.preview_delegate is not None else self
+
     def wants_dir_preview(self) -> bool:
-        return bool(
-            self.is_dir
-            and self.children_loader is not None
-            and self.preview_loader is None
-            and self.auto_preview_children
-        )
+        if self.preview_loader is not None or not self.auto_preview_children:
+            return False
+        target = self.preview_dir_target()
+        return bool(target.is_dir and target.children_loader is not None)
 
     def load_children(self, *, refresh: bool = False) -> list[VfsNode]:
         if not self.is_dir or self.children_loader is None:
@@ -271,7 +273,7 @@ class VfsNode:
             if self.preview_loader is not None:
                 self._preview_cache = self.preview_loader()
             elif self.wants_dir_preview():
-                children = self.load_children(refresh=refresh)
+                children = self.preview_dir_target().load_children(refresh=refresh)
                 self._preview_cache = format_dir_preview(self, children)
             else:
                 self._preview_cache = self.default_preview()
@@ -283,6 +285,8 @@ class VfsNode:
         self._preview_cache = None
         if self.on_clear is not None:
             self.on_clear()
+        if self.preview_delegate is not None:
+            self.preview_delegate.clear_cache()
         if children:
             for child in children:
                 child.clear_cache()
@@ -328,7 +332,7 @@ def format_dir_preview(
         lines.append(f"_{count_label}_")
     lines.append("")
 
-    for child in children[:max_items]:
+    def _fmt_item(child: VfsNode) -> str:
         prefix = str(child.meta.get("prefix") or "").strip()
         full_label = f"[{prefix}] {child.label}" if prefix else child.label
         name = f"**{full_label}/**" if child.is_dir else full_label
@@ -342,7 +346,34 @@ def format_dir_preview(
             if ts_str and ts_str != "-":
                 parts.append(ts_str[:10])
         suffix = f" — {' · '.join(parts)}" if parts else ""
-        lines.append(f"- {name}{suffix}")
+        return f"- {name}{suffix}"
+
+    if node.meta.get("overview_sections"):
+        upcoming = [c for c in children if c.meta.get("overview_bucket") == "upcoming"]
+        recent = [c for c in children if c.meta.get("overview_bucket") != "upcoming"]
+        remaining = max_items
+        if upcoming:
+            lines.extend(["## Upcoming", ""])
+            shown = upcoming[:remaining]
+            for child in shown:
+                lines.append(_fmt_item(child))
+            remaining -= len(shown)
+            if len(upcoming) > len(shown):
+                lines.append(f"_… +{len(upcoming) - len(shown)} more_")
+            if recent and remaining > 0:
+                lines.append("")
+        if recent and remaining > 0:
+            if upcoming:
+                lines.extend(["## Recent", ""])
+            shown = recent[:remaining]
+            for child in shown:
+                lines.append(_fmt_item(child))
+            if len(recent) > len(shown):
+                lines.append(f"_… +{len(recent) - len(shown)} more_")
+        return "\n".join(lines)
+
+    for child in children[:max_items]:
+        lines.append(_fmt_item(child))
 
     if len(children) > max_items:
         lines.extend(
@@ -2305,10 +2336,22 @@ def build_teaching_submissions_root(
     )
 
 
-def build_course_root(client: MoodleClient, course: ParsedCourse) -> VfsNode:
-    """Build a VFS root for a single course with all archiveable domains."""
+def build_course_root(
+    client: MoodleClient,
+    course: ParsedCourse,
+    *,
+    overview_include: Sequence[str] | None = None,
+) -> VfsNode:
+    """Build a VFS root for a single course with overview and all archiveable domains."""
+    from e3_sdk._cli_overview import build_course_overview_root
+
     archive_rel = build_archive_path(course)
     state = _ClosureCache()
+    overview_node = build_course_overview_root(
+        client,
+        course,
+        include_types=overview_include,
+    )
 
     def _roles() -> list[str]:
         def _fetch_roles() -> list[str]:
@@ -2359,6 +2402,7 @@ def build_course_root(client: MoodleClient, course: ParsedCourse) -> VfsNode:
     def _load() -> list[VfsNode]:
         is_staff = is_teacher_role(_roles())
         nodes = [
+            overview_node,
             build_materials_root(client, course.id, label="materials"),
             build_announcements_root(client, course_id=course.id, include_qa=True, label="announcements"),
             build_assignments_root(client, course.id, include_status=True, is_staff=is_staff, label="assignments"),
@@ -2389,33 +2433,11 @@ def build_course_root(client: MoodleClient, course: ParsedCourse) -> VfsNode:
         )
         return nodes
 
-    def _preview_course() -> str:
-        lines = [
-            f"# {course.display_title}",
-            "",
-            f"- Term: {course.term or '-'}",
-            f"- Code: {course.code or '-'}",
-            f"- Archive path: `{archive_rel}`",
-        ]
-        roles = state.get("roles") if state.has("roles") else None
-        if state.has("roles"):
-            lines.append(f"- Roles: {', '.join(roles or []) or '-'}")
-        lines.extend(
-            [
-                "",
-                "## Contents",
-                "",
-                "- **materials/** — `MATERIALS`",
-                "- **announcements/** — `FORUM`",
-                "- **assignments/** — `ASSIGN`",
-                "- **quizzes/** — `QUIZ`",
-                "- **grades/** — `GRADES`",
-            ]
-        )
-        if roles and is_teacher_role(roles):
-            lines.append("- **roster/** — `ROSTER`")
-        lines.append("- course.json — `META`")
-        return "\n".join(lines) + "\n"
+    header_parts = [f"**{course.display_title}**"]
+    if course.term:
+        header_parts.append(course.term)
+    if course.code:
+        header_parts.append(f"`{course.code}`")
 
     return VfsNode(
         id=f"course:{course.id}",
@@ -2425,8 +2447,13 @@ def build_course_root(client: MoodleClient, course: ParsedCourse) -> VfsNode:
         badge=course.term or "COURSE",
         rel_path=archive_rel,
         children_loader=_load,
-        preview_loader=_preview_course,
+        preview_loader=None,
+        preview_delegate=overview_node,
         on_clear=state.clear,
+        meta={
+            "dir_preview_header": " · ".join(header_parts),
+            "overview_sections": True,
+        },
     )
 
 
@@ -2476,6 +2503,7 @@ def build_domain_courses_root(
     teaching_only: bool = False,
     include_status: bool = True,
     fetch_statuses: bool = False,
+    overview_include: Sequence[str] | None = None,
     label: str | None = None,
 ) -> VfsNode:
     """Build a course picker VFS root whose entries open directly into *domain*."""
@@ -2497,7 +2525,7 @@ def build_domain_courses_root(
                 client, course.id, fetch_statuses=fetch_statuses, label=course.display_title
             )
         else:
-            node = build_course_root(client, course)
+            node = build_course_root(client, course, overview_include=overview_include)
         node.kind = "course"
         node.badge = course.term or domain.upper()
         node.rel_path = build_archive_path(course)
@@ -2531,13 +2559,17 @@ def build_courses_root(
     client: MoodleClient,
     *,
     include_test_zone: bool = False,
+    overview_include: Sequence[str] | None = None,
     label: str = "courses",
 ) -> VfsNode:
     """Build a VFS root listing enrolled courses."""
 
     def _load() -> list[VfsNode]:
         raw = get_enrolled_courses(client, include_test_zone=include_test_zone, strip_images=True)
-        return [build_course_root(client, parse_course(c)) for c in raw]
+        return [
+            build_course_root(client, parse_course(c), overview_include=overview_include)
+            for c in raw
+        ]
 
     return VfsNode(
         id="courses",
@@ -2554,6 +2586,7 @@ def build_teaching_courses_root(
     client: MoodleClient,
     *,
     include_test_zone: bool = False,
+    overview_include: Sequence[str] | None = None,
     label: str = "teaching",
 ) -> VfsNode:
     """Build a VFS root listing courses where the user has teaching permissions."""
@@ -2566,7 +2599,7 @@ def build_teaching_courses_root(
         for c in parsed:
             flags = access.get(c.id) or {}
             if flags.get("can_manage") or flags.get("is_teacher") or any(flags.values()):
-                out.append(build_course_root(client, c))
+                out.append(build_course_root(client, c, overview_include=overview_include))
         return out
 
     return VfsNode(
@@ -2584,10 +2617,16 @@ def build_workspace_root(
     client: MoodleClient,
     *,
     include_test_zone: bool = False,
+    overview_include: Sequence[str] | None = None,
 ) -> VfsNode:
     """Build the top-level virtual filesystem root spanning everything `archive` crawls."""
     children = [
-        build_courses_root(client, include_test_zone=include_test_zone, label="courses"),
+        build_courses_root(
+            client,
+            include_test_zone=include_test_zone,
+            overview_include=overview_include,
+            label="courses",
+        ),
         build_announcements_root(client, course_id=None, label="announcements"),
         build_grades_overview_root(client, label="grades"),
         build_site_news_root(client, label="site_news"),

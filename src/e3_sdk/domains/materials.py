@@ -258,6 +258,7 @@ def build_course_materials(
 
             files: list[MaterialFile] = []
             intro_files: list[MaterialFile] = []
+            folder_timemodified = 0
             url_target: str | None = None
             href: str | None = None
             skipped_reason: str | None = None
@@ -283,6 +284,7 @@ def build_course_materials(
                 elif modname == "folder":
                     folder_info = folders_lookup.get(cmid)
                     if folder_info:
+                        folder_timemodified = int(folder_info.get("timemodified") or 0)
                         folder_intro = str(folder_info.get("intro") or "")
                         if folder_intro:
                             description = folder_intro
@@ -298,6 +300,7 @@ def build_course_materials(
                 *(f.timemodified for f in files),
                 *(f.timemodified for f in intro_files),
                 int(contents_info.get("lastmodified") or 0),
+                folder_timemodified,
             ]
             latest_time = max(all_times, default=0)
 

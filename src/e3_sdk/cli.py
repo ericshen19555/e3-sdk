@@ -103,6 +103,7 @@ def run_browser(
     output_dir: Path | None = None,
     update_check: Any | None = None,
     copy_config: Any | None = None,
+    overview_open_mode: str = "stay",
     startup_error: str | None = None,
 ) -> int:
     """Lazily import and launch the interactive TUI browser."""
@@ -112,6 +113,7 @@ def run_browser(
         "output_dir": output_dir,
         "update_check": update_check,
         "copy_config": copy_config,
+        "overview_open_mode": overview_open_mode,
     }
     if startup_error is not None:
         kwargs["startup_error"] = startup_error
@@ -120,7 +122,11 @@ def run_browser(
 
 def _cmd_open(args: argparse.Namespace) -> int:
     from e3_sdk._cli_clipboard import load_browse_copy_config
-    from e3_sdk._cli_config import format_config_error, load_config_lenient
+    from e3_sdk._cli_config import (
+        format_config_error,
+        load_config_lenient,
+        resolve_tui_overview_config,
+    )
 
     loaded = getattr(args, "_loaded_config", None) or load_config_lenient()
     startup_error = format_config_error(loaded, compact=True) if loaded.issues else None
@@ -131,6 +137,7 @@ def _cmd_open(args: argparse.Namespace) -> int:
         raise E3Error("Interactive browser requires a TTY (and cannot be used with --no-input or --json).")
 
     copy_config = load_browse_copy_config(toml_values=loaded.sections.get("tui", {}))
+    overview_open_mode, overview_include = resolve_tui_overview_config(loaded)
     entered_browser = False
 
     def _run(client: MoodleClient) -> int:
@@ -146,13 +153,18 @@ def _cmd_open(args: argparse.Namespace) -> int:
             match = next((parse_course(c) for c in raw if int(c.get("id") or 0) == course_id), None)
             if match is None:
                 raise E3Error(f"Course {course_id} not found.")
-            root = build_course_root(client, match)
+            root = build_course_root(client, match, overview_include=overview_include)
         else:
-            root = build_workspace_root(client, include_test_zone=args.include_test_zone)
+            root = build_workspace_root(
+                client,
+                include_test_zone=args.include_test_zone,
+                overview_include=overview_include,
+            )
         update_check = getattr(args, "_update_check", None)
         kwargs: dict[str, Any] = {
             "output_dir": _browser_output_dir(args),
             "copy_config": copy_config,
+            "overview_open_mode": overview_open_mode,
         }
         if update_check is not None:
             kwargs["update_check"] = update_check

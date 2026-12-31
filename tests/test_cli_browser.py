@@ -328,7 +328,9 @@ def test_cli_tui_dispatch_and_get_headless(monkeypatch, tmp_path: Path, capsys):
     monkeypatch.setattr(
         cli,
         "run_browser",
-        lambda client, root, *, output_dir=None, copy_config=None: (seen.append((root.label, output_dir)) or 0),
+        lambda client, root, *, output_dir=None, copy_config=None, overview_open_mode="stay": (
+            seen.append((root.label, output_dir)) or 0
+        ),
     )
     monkeypatch.setattr(
         cli,
@@ -890,8 +892,15 @@ def test_course_root_preview_defers_roles_lookup(monkeypatch):
     monkeypatch.setattr(_cli_vfs, "get_user_course_roles", _fake_roles)
     from e3_sdk.domains.courses import parse_course
 
+    class _EmptyApiClient(_FakeClient):
+        def get_site_info(self):
+            return {"userid": 1}
+
+        def call(self, *args, **kwargs):
+            return [] if args and args[0] in ("core_course_get_contents", "mod_forum_get_forums_by_courses") else {}
+
     course = parse_course({"id": 42, "shortname": "1141.CS101", "fullname": "1141.CS101.Algorithms"})
-    node = _cli_vfs.build_course_root(_FakeClient(), course)
+    node = _cli_vfs.build_course_root(_EmptyApiClient(), course)
     preview = node.load_preview()
     assert "Algorithms" in preview
     assert called is False
@@ -3239,7 +3248,8 @@ def test_window_preload_multi_requests_cursor_outward_and_dir_radius():
         loader2.close()
 
 
-def test_vfs_builder_preload_hints_and_course_preview():
+def test_vfs_builder_preload_hints_and_course_preview(monkeypatch):
+    from e3_sdk import _cli_vfs
     from e3_sdk._cli_vfs import (
         build_announcements_root,
         build_assignments_root,
@@ -3254,6 +3264,9 @@ def test_vfs_builder_preload_hints_and_course_preview():
 
     class _NoCallClient:
         base_url = "https://e3.example"
+
+        def get_site_info(self):
+            return {"userid": 1}
 
         def call(self, *args, **kwargs):
             raise AssertionError(f"unexpected call: {args} {kwargs}")
@@ -3308,11 +3321,25 @@ def test_vfs_builder_preload_hints_and_course_preview():
         is_ict=False,
         archive_path="1141/CS101",
     )
-    course_node = build_course_root(client, course)  # type: ignore[arg-type]
+    course_node = build_course_root(client, course, overview_include=())  # type: ignore[arg-type]
+    assert course_node.preview_delegate is not None
+    assert course_node.preview_delegate.id == "c:42:overview"
+    assert course_node.wants_dir_preview() is True
     md = course_node.load_preview()
-    for section in ("materials/", "announcements/", "assignments/", "quizzes/", "grades/", "course.json"):
-        assert section in md
-    assert "roster/" not in md
+    assert "計算機概論" in md
+    assert "empty" in md.lower()
+    monkeypatch.setattr(_cli_vfs, "get_user_course_roles", lambda _c, _cid: ["student"])
+    children = course_node.load_children()
+    assert [c.label for c in children] == [
+        "overview",
+        "materials",
+        "announcements",
+        "assignments",
+        "quizzes",
+        "grades",
+        "course.json",
+    ]
+    assert children[0].downloadable is False
 
 
 def test_format_preview_list_row_truncation_and_right_align():

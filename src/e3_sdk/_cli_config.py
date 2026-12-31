@@ -28,6 +28,16 @@ from typing import Any
 from e3_sdk.archive.config import default_archive_config_path
 
 SECTION_ORDER: tuple[str, ...] = ("archive", "tui", "update")
+OVERVIEW_INCLUDE_CHOICES: tuple[str, ...] = (
+    "announcements",
+    "qa",
+    "materials",
+    "assignments",
+    "quizzes",
+    "grades",
+    "mail",
+    "calendar",
+)
 _TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _FALSY: frozenset[str] = frozenset({"0", "false", "no", "off"})
 
@@ -39,7 +49,7 @@ class ConfigField:
     key: str
     section: str
     name: str
-    value_type: str  # "str" | "path" | "int" | "bool" | "enum" | "int_list" | "ext_rules"
+    value_type: str  # "str" | "path" | "int" | "bool" | "enum" | "enum_list" | "int_list" | "ext_rules"
     default: Any
     description: str
     choices: tuple[str, ...] = ()
@@ -103,6 +113,17 @@ CONFIG_SCHEMA: tuple[ConfigField, ...] = (
     ConfigField(
         "tui.open_on_download", "tui", "open_on_download", "bool", False,
         "Open downloaded file/folder in system viewer", env_var="E3_OPEN_ON_DOWNLOAD",
+    ),
+    ConfigField(
+        "tui.overview_open_mode", "tui", "overview_open_mode", "enum", "stay",
+        "Navigation behavior when opening an item from course overview",
+        choices=("stay", "jump"), env_var="E3_OVERVIEW_OPEN_MODE", comment_hint='"stay" or "jump"',
+    ),
+    ConfigField(
+        "tui.overview_include", "tui", "overview_include", "enum_list", list(OVERVIEW_INCLUDE_CHOICES),
+        "Item categories included in course overview",
+        choices=OVERVIEW_INCLUDE_CHOICES, env_var="E3_OVERVIEW_INCLUDE",
+        comment_hint='subset of ["announcements", "qa", "materials", "assignments", "quizzes", "grades", "mail", "calendar"]',
     ),
     ConfigField(
         "tui.link_auto_expand", "tui", "link_auto_expand", "bool", False,
@@ -256,6 +277,28 @@ def _validate_value(cfg_field: ConfigField, value: Any, issues: list[ConfigIssue
             issues.append(ConfigIssue(key, f"{key} must be a nonempty string"))
             return (False, None)
         return (True, value)
+    if vtype == "enum_list":
+        if not isinstance(value, list):
+            choices_str = ", ".join(cfg_field.choices)
+            issues.append(ConfigIssue(key, f"{key} must be an array of choices ({choices_str})"))
+            return (False, None)
+        valid_items: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            if not isinstance(item, str):
+                issues.append(ConfigIssue(key, f"{key}: expected string choice, got {item!r}"))
+                continue
+            norm = item.strip().lower()
+            if norm not in cfg_field.choices:
+                choices_str = ", ".join(cfg_field.choices)
+                issues.append(ConfigIssue(key, f"{key}: invalid choice {item!r} (expected one of: {choices_str})"))
+                continue
+            if norm not in seen:
+                seen.add(norm)
+                valid_items.append(norm)
+        if value and not valid_items:
+            return (False, None)
+        return (True, valid_items)
     if vtype == "int_list":
         if not isinstance(value, list) or any(type(x) is not int or x <= 0 for x in value):
             issues.append(ConfigIssue(key, f"{key} must be an array of positive integers"))
@@ -379,6 +422,8 @@ def _format_template_literal(value: Any) -> str:
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
     if isinstance(value, list):
+        if all(isinstance(x, str) for x in value):
+            return "[" + ", ".join(json.dumps(x, ensure_ascii=False) for x in value) + "]"
         return "[" + ", ".join(str(x) for x in value) + "]"
     if isinstance(value, dict):
         return "{}"
@@ -504,6 +549,72 @@ def _parse_env_ext_rules(raw: str | None) -> dict[str, str]:
     return rules
 
 
+def _parse_env_enum_list(raw: str, choices: Sequence[str]) -> list[str]:
+    stripped = raw.strip()
+    if not stripped:
+        return []
+    allowed = set(choices)
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in stripped.split(","):
+        cand = part.strip().lower()
+        if cand in allowed and cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+    return out
+
+
+def resolve_tui_overview_config(
+    loaded: LoadedConfig | None = None,
+    *,
+    toml_values: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, tuple[str, ...]]:
+    """Resolve ``(overview_open_mode, overview_include)`` respecting ``env > config.toml > default``."""
+    proc = os.environ if environ is None else environ
+    sec: Mapping[str, Any]
+    if toml_values is not None:
+        sec = toml_values
+    elif loaded is not None:
+        sec = loaded.sections.get("tui", {})
+    else:
+        sec = {}
+
+    open_mode = "stay"
+    raw_toml_mode = sec.get("overview_open_mode")
+    if isinstance(raw_toml_mode, str) and raw_toml_mode in ("stay", "jump"):
+        open_mode = raw_toml_mode
+    env_mode = proc.get("E3_OVERVIEW_OPEN_MODE")
+    if env_mode is not None and env_mode.strip():
+        cand = env_mode.strip().lower()
+        if cand in ("stay", "jump"):
+            open_mode = cand
+
+    include_items: list[str] = list(OVERVIEW_INCLUDE_CHOICES)
+    raw_toml_inc = sec.get("overview_include")
+    if isinstance(raw_toml_inc, list):
+        allowed = set(OVERVIEW_INCLUDE_CHOICES)
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in raw_toml_inc:
+            if isinstance(item, str):
+                norm = item.strip().lower()
+                if norm in allowed and norm not in seen:
+                    seen.add(norm)
+                    cleaned.append(norm)
+        include_items = cleaned
+    if "E3_OVERVIEW_INCLUDE" in proc:
+        raw_env_inc = proc["E3_OVERVIEW_INCLUDE"]
+        if not raw_env_inc.strip():
+            include_items = []
+        else:
+            parsed = _parse_env_enum_list(raw_env_inc, OVERVIEW_INCLUDE_CHOICES)
+            if parsed:
+                include_items = parsed
+
+    return (open_mode, tuple(include_items))
+
+
 def format_config_value(value: Any) -> str:
     """Format a Python config value cleanly for CLI tables and plain output."""
     if value is None:
@@ -539,7 +650,28 @@ def resolve_effective_entries(
         env_name = cfg_field.env_var
         toml_sec = loaded.sections.get(cfg_field.section, {})
 
-        if cfg_field.value_type == "ext_rules":
+        if cfg_field.value_type == "enum_list":
+            if env_name and env_name in proc:
+                raw_env = proc[env_name]
+                if not raw_env.strip():
+                    value = []
+                    source = f"env ({env_name})"
+                else:
+                    parsed_list = _parse_env_enum_list(raw_env, cfg_field.choices)
+                    if parsed_list:
+                        value = parsed_list
+                        source = f"env ({env_name})"
+                    elif cfg_field.name in toml_sec:
+                        value = list(toml_sec[cfg_field.name])
+                        source = config_source
+                    elif has_key_issue or not loaded.raw_valid:
+                        source = "default (fallback)"
+            elif cfg_field.name in toml_sec:
+                value = list(toml_sec[cfg_field.name])
+                source = config_source
+            elif has_key_issue or not loaded.raw_valid:
+                source = "default (fallback)"
+        elif cfg_field.value_type == "ext_rules":
             merged: dict[str, str] = {}
             used_sources: list[str] = []
             if cfg_field.name in toml_sec:

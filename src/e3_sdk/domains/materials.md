@@ -22,6 +22,7 @@ Read-only course contents fetching, material normalization, folder intro backfil
 ## Moodle 4.5 / NYCU E3 Quirks
 
 - `core_course_get_contents` omits folder `intro` and `introfiles` whenever `showdescription` is disabled; empty folders storing embedded videos or Google Drive links require `mod_folder_get_folders_by_courses`.
+- `folder_info["timemodified"]` from `mod_folder_get_folders_by_courses` is included in `MaterialItem.timemodified` so empty or intro-only folders retain modification timestamps.
 - Folder subdirectories are stored in `filepath` (e.g. `/1009講義/`) and are preserved with normalized slashes.
 - Server `mimetype` is unreliable (`.f3d` -> `application/zip`, `.dxf` -> `text/plain`, `.py` -> `document/unknown`); always infer type from the filename extension.
 - `dates[]` labels are localized; `build_course_materials` keys on `dataid` (`allowsubmissionsfromdate`, `duedate`, `timeclose`).

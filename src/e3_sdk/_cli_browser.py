@@ -618,9 +618,10 @@ class _AsyncVfsLoader:
                 self._desired_preview = None
                 if self._prev_versions.get(node.id, 0) != version:
                     continue
-                dir_version = self._dir_versions.get(node.id, 0)
+                dir_version = self._dir_versions.get(node.preview_dir_target().id, 0)
                 self._prev_inflight.add(node.id)
             is_dir_preview = node.wants_dir_preview()
+            dir_target = node.preview_dir_target() if is_dir_preview else node
             loaded_entries: list[VfsNode] | None = None
             payload: PreviewPayload | None = None
             try:
@@ -628,14 +629,14 @@ class _AsyncVfsLoader:
                     cached_entries: list[VfsNode] | None = None
                     if not refresh:
                         with self._lock:
-                            if node.id in self._dir_results:
-                                cached_entries = list(self._dir_results[node.id])
+                            if dir_target.id in self._dir_results:
+                                cached_entries = list(self._dir_results[dir_target.id])
                     if cached_entries is not None:
                         loaded_entries = cached_entries
                     else:
                         loaded_entries = list(
                             self._run_with_refresh(
-                                refresh, lambda: node.load_children(refresh=refresh)
+                                refresh, lambda: dir_target.load_children(refresh=refresh)
                             )
                         )
                     text = format_dir_preview(node, loaded_entries)
@@ -678,11 +679,11 @@ class _AsyncVfsLoader:
                         if (
                             is_dir_preview
                             and loaded_entries is not None
-                            and self._dir_versions.get(node.id, 0) == dir_version
-                            and node.id not in self._dir_inflight
+                            and self._dir_versions.get(dir_target.id, 0) == dir_version
+                            and dir_target.id not in self._dir_inflight
                         ):
-                            self._dir_results[node.id] = loaded_entries
-                            self._dir_errors.pop(node.id, None)
+                            self._dir_results[dir_target.id] = loaded_entries
+                            self._dir_errors.pop(dir_target.id, None)
                     self._dirty.set()
                 self._preload_cond.notify()
 
@@ -1017,21 +1018,22 @@ class _AsyncVfsLoader:
             if node.id in self._prev_errors:
                 return ("error", self._prev_errors[node.id])
             if wants_dir:
-                if node.id in self._dir_results and node.id not in self._dir_inflight:
-                    text = format_dir_preview(node, self._dir_results[node.id])
+                dir_target = node.preview_dir_target()
+                if dir_target.id in self._dir_results and dir_target.id not in self._dir_inflight:
+                    text = format_dir_preview(node, self._dir_results[dir_target.id])
                     self._prev_results[node.id] = text
                     return ("ready", text)
                 if (
-                    node._children_cache is not None
-                    and node.id not in self._dir_inflight
+                    dir_target._children_cache is not None
+                    and dir_target.id not in self._dir_inflight
                     and node.id not in self._prev_inflight
                 ):
-                    text = format_dir_preview(node, node._children_cache)
+                    text = format_dir_preview(node, dir_target._children_cache)
                     self._prev_results[node.id] = text
                     return ("ready", text)
-                if node.id in self._dir_errors and node.id not in self._dir_inflight:
-                    return ("error", f"Preview unavailable: {self._dir_errors[node.id]}")
-                if node.id in self._dir_inflight:
+                if dir_target.id in self._dir_errors and dir_target.id not in self._dir_inflight:
+                    return ("error", f"Preview unavailable: {self._dir_errors[dir_target.id]}")
+                if dir_target.id in self._dir_inflight:
                     return ("loading", "")
             elif node._preview_cache is not None and node.id not in self._prev_inflight:
                 return ("ready", node._preview_cache)
@@ -1051,15 +1053,16 @@ class _AsyncVfsLoader:
     def get_preview_dir_children(self, node: VfsNode) -> list[VfsNode] | None:
         if not node.wants_dir_preview():
             return None
+        dir_target = node.preview_dir_target()
         with self._prev_cond:
-            if node.id in self._dir_results and node.id not in self._dir_inflight:
-                return list(self._dir_results[node.id])
+            if dir_target.id in self._dir_results and dir_target.id not in self._dir_inflight:
+                return list(self._dir_results[dir_target.id])
             if (
-                node._children_cache is not None
-                and node.id not in self._dir_inflight
+                dir_target._children_cache is not None
+                and dir_target.id not in self._dir_inflight
                 and node.id not in self._prev_inflight
             ):
-                return list(node._children_cache)
+                return list(dir_target._children_cache)
             return None
 
     def request_preview(self, node: VfsNode, *, refresh: bool = True) -> None:
@@ -1076,10 +1079,11 @@ class _AsyncVfsLoader:
             self._prev_errors.pop(node.id, None)
             self._prev_inflight.discard(node.id)
             if wants_dir and refresh:
-                self._dir_versions[node.id] = self._dir_versions.get(node.id, 0) + 1
-                self._dir_results.pop(node.id, None)
-                self._dir_errors.pop(node.id, None)
-                self._dir_inflight.discard(node.id)
+                dir_target = node.preview_dir_target()
+                self._dir_versions[dir_target.id] = self._dir_versions.get(dir_target.id, 0) + 1
+                self._dir_results.pop(dir_target.id, None)
+                self._dir_errors.pop(dir_target.id, None)
+                self._dir_inflight.discard(dir_target.id)
             self._desired_preview = (node, version, refresh, time.monotonic())
             self._prev_cond.notify()
             self._dirty.set()
@@ -1186,6 +1190,7 @@ class BrowserState:
     update_notice: str | None = None
     pending_action: str | None = None
     copy_config: BrowseCopyConfig = field(default_factory=BrowseCopyConfig)
+    overview_open_mode: str = "stay"
     pending_copy_confirm: _PendingCopyConfirm | None = None
     base_url: str = ""
     link_mode: str | None = None  # None | "focus" | "list"
@@ -1471,9 +1476,85 @@ class BrowserState:
                 self.pdf_page = 1
                 self._schedule_window_preload(entries)
 
+    def _try_jump_from_overview(self, target: VfsNode) -> bool:
+        jump = target.meta.get("overview_jump")
+        if not isinstance(jump, Mapping):
+            return False
+        raw_path = jump.get("path_ids")
+        if not isinstance(raw_path, Sequence) or isinstance(raw_path, (str, bytes)) or not raw_path:
+            return False
+        path_ids = [str(x) for x in raw_path]
+        course_idx: int | None = None
+        for idx in range(len(self.stack) - 1, -1, -1):
+            if self.stack[idx].node.kind == "course":
+                course_idx = idx
+                break
+        if course_idx is None:
+            return False
+        try:
+            course_node = self.stack[course_idx].node
+            cur_children = course_node.load_children()
+            chain: list[VfsNode] = []
+            for seg_idx, seg_id in enumerate(path_ids):
+                matched = next((n for n in cur_children if n.id == seg_id), None)
+                if matched is None:
+                    return False
+                chain.append(matched)
+                if seg_idx < len(path_ids) - 1:
+                    if not matched.is_dir or matched.children_loader is None:
+                        return False
+                    cur_children = matched.load_children()
+        except Exception:
+            return False
+
+        self.exit_link_mode()
+        self.frame.anchor_id = target.id
+        self.filtering = False
+        self.frame.filter_query = ""
+        self.clamp_cursor()
+        self._save_cursor_memory(self.frame)
+
+        dest = chain[-1]
+        is_dir_dest = dest.is_dir and dest.children_loader is not None
+        new_stack = list(self.stack[: course_idx + 1])
+        push_nodes = chain if is_dir_dest else chain[:-1]
+        for node in push_nodes:
+            mem = self._cursor_history.get(node.id)
+            if mem is not None:
+                new_stack.append(
+                    _Frame(
+                        node=node,
+                        cursor=mem.cursor,
+                        scroll=mem.scroll,
+                        anchor_id=mem.node_id,
+                    )
+                )
+            else:
+                new_stack.append(_Frame(node=node))
+        self.stack = new_stack
+        self.preview_scroll = 0
+        self.pdf_page = 1
+        self._refresh_anchor_id = None
+        if not is_dir_dest:
+            self.frame.anchor_id = dest.id
+            entries = self.current_entries()
+            pos = next((i for i, n in enumerate(entries) if n.id == dest.id), 0)
+            self.frame.cursor = pos
+            self.wide_preview = True
+        self.clamp_cursor()
+        self.expire_status(on_keypress=True)
+        self._schedule_window_preload()
+        return True
+
     def enter(self) -> None:
         target = self.highlighted
         if target is None:
+            return
+        if (
+            self.overview_open_mode == "jump"
+            and self.current_node.kind == "overview"
+            and self._try_jump_from_overview(target)
+        ):
             return
         if target.is_dir and target.children_loader is not None:
             self.exit_link_mode()
@@ -2446,6 +2527,7 @@ _META_POLICIES: dict[str, _MetaPolicy] = {
     "url": _MetaPolicy(("date", "badge"), min_name_w=14, max_info_ratio=0.38),
     "other": _MetaPolicy(("date", "badge"), min_name_w=14, max_info_ratio=0.38),
     "course": _MetaPolicy(("badge",), min_name_w=14, max_info_ratio=0.35),
+    "overview": _MetaPolicy(("badge",), min_name_w=16, max_info_ratio=0.35, drop_on_tight=True),
     "section": _MetaPolicy(("badge",), min_name_w=16, max_info_ratio=0.35, drop_on_tight=True),
     "subdir": _MetaPolicy(("badge",), min_name_w=16, max_info_ratio=0.35, drop_on_tight=True),
     "forum": _MetaPolicy(("badge",), min_name_w=16, max_info_ratio=0.35, drop_on_tight=True),
@@ -2628,6 +2710,7 @@ def _format_preview_list_row(
     prefix: str,
     width: int,
     console: Console,
+    info_style: str = "dim",
 ) -> str:
     """Format one single-line right-pane directory entry matching left-pane layout."""
     prefix_w = _display_width(prefix)
@@ -2656,7 +2739,7 @@ def _format_preview_list_row(
         left_w = prefix_w + _display_width(name_str)
         pad = max(1, width - left_w - info_w)
         parts.append(" " * pad)
-        parts.append(_style_str(info_str, "dim", console))
+        parts.append(_style_str(info_str, info_style, console))
     return "".join(parts)
 
 
@@ -2799,6 +2882,88 @@ def _build_dir_preview_content(
                 exp_indices.append(idx)
 
     pane_rows = max_rows if max_rows is not None else max(12, console.size.height - 8)
+    if node.meta.get("overview_sections"):
+        upcoming = [c for c in children if c.meta.get("overview_bucket") == "upcoming"]
+        recent = [c for c in children if c.meta.get("overview_bucket") != "upcoming"]
+        avail_rows = max(1, pane_rows - header_rows)
+
+        def _append_capped(items: Sequence[VfsNode], budget: int, *, info_style: str = "dim") -> None:
+            if budget <= 0 or not items:
+                return
+            if len(items) <= budget:
+                for item in items:
+                    lines.append(
+                        _format_preview_list_row(
+                            item, prefix="", width=width, console=console, info_style=info_style
+                        )
+                    )
+                return
+            shown_count = max(0, budget - 1)
+            for item in items[:shown_count]:
+                lines.append(
+                    _format_preview_list_row(
+                        item, prefix="", width=width, console=console, info_style=info_style
+                    )
+                )
+            rem = len(items) - shown_count
+            more_txt = _truncate_cells(f"… +{rem} more", width)
+            lines.append(_style_str(more_txt, "dim", console))
+
+        def _section_rule(title: str, title_style: str) -> str:
+            lead = "── "
+            lead_w = _display_width(lead)
+            max_title_w = max(1, width - lead_w - 1)
+            clean_title = _truncate_cells(title, max_title_w)
+            title_w = _display_width(clean_title)
+            rem_w = width - lead_w - title_w
+            if rem_w >= 2:
+                tail = " " + ("─" * (rem_w - 1))
+            elif rem_w == 1:
+                tail = " "
+            else:
+                tail = ""
+            return (
+                _style_str(lead, "dim", console)
+                + _style_str(clean_title, title_style, console)
+                + (_style_str(tail, "dim", console) if tail else "")
+            )
+
+        up_title = f"Upcoming ({len(upcoming)})"
+        if not upcoming:
+            _append_capped(recent, avail_rows, info_style="dim")
+        elif not recent:
+            if avail_rows <= 4:
+                _append_capped(upcoming, avail_rows, info_style="yellow")
+            else:
+                lines.append(_section_rule(up_title, "bold yellow"))
+                _append_capped(upcoming, avail_rows - 1, info_style="yellow")
+        elif avail_rows <= 4:
+            up_budget = min(len(upcoming), 1)
+            rec_budget = avail_rows - up_budget
+            _append_capped(upcoming, up_budget, info_style="yellow")
+            _append_capped(recent, rec_budget, info_style="dim")
+        elif avail_rows <= 8:
+            body = avail_rows - 1
+            up_cap = min(2, max(1, body // 3))
+            up_budget = min(len(upcoming), up_cap)
+            rec_budget = max(0, body - up_budget)
+            _append_capped(upcoming, up_budget, info_style="yellow")
+            lines.append(_section_rule("Recent", "bold white"))
+            _append_capped(recent, rec_budget, info_style="dim")
+        else:
+            body = avail_rows - 2
+            up_cap = max(2, int(body * 0.35))
+            up_budget = min(len(upcoming), up_cap)
+            rec_budget = max(0, body - up_budget)
+            if rec_budget < 1 and up_budget > 1:
+                up_budget -= 1
+                rec_budget += 1
+            lines.append(_section_rule(up_title, "bold yellow"))
+            _append_capped(upcoming, up_budget, info_style="yellow")
+            lines.append(_section_rule("Recent", "bold white"))
+            _append_capped(recent, rec_budget, info_style="dim")
+        return header_segs, lines
+
     tree_budget = max(0, pane_rows - header_rows - len(children))
     quotas = _allocate_tree_quotas(
         [len(grandkids_map[idx]) for idx in exp_indices],
@@ -3729,16 +3894,21 @@ def _build_frame_rows(
                                 f"\x1b[{r};4H{_style_str(name_str, cur_name_style, console)}"
                             )
                         if info_str:
+                            cur_info_style = (
+                                "yellow"
+                                if node.meta.get("overview_bucket") == "upcoming"
+                                else ""
+                            )
                             info_col = max(4, left_w - 1 - _display_width(info_str))
                             if info_col > 4:
                                 parts.append(
                                     f"\x1b[{r};{info_col - 1}H\x1b[0m\x1b[K "
-                                    + _style_str(info_str, "", console)
+                                    + _style_str(info_str, cur_info_style, console)
                                 )
                             else:
                                 parts.append(
                                     f"\x1b[{r};{info_col}H\x1b[0m\x1b[K"
-                                    + _style_str(info_str, "", console)
+                                    + _style_str(info_str, cur_info_style, console)
                                 )
                     else:
                         chk_style = (
@@ -3762,16 +3932,21 @@ def _build_frame_rows(
                                 f"\x1b[{r};4H{_style_str(name_str, name_style, console)}"
                             )
                         if info_str:
+                            row_info_style = (
+                                "yellow"
+                                if node.meta.get("overview_bucket") == "upcoming"
+                                else "dim"
+                            )
                             info_col = max(4, left_w - 1 - _display_width(info_str))
                             if info_col > 4:
                                 parts.append(
                                     f"\x1b[{r};{info_col - 1}H\x1b[0m\x1b[K "
-                                    + _style_str(info_str, "dim", console)
+                                    + _style_str(info_str, row_info_style, console)
                                 )
                             else:
                                 parts.append(
                                     f"\x1b[{r};{info_col}H\x1b[0m\x1b[K"
-                                    + _style_str(info_str, "dim", console)
+                                    + _style_str(info_str, row_info_style, console)
                                 )
 
                 # Isolation barrier: wipe left spillover before painting left right-border.
@@ -4557,6 +4732,7 @@ def run_browser(
     output_dir: Path | None = None,
     update_check: Any | None = None,
     copy_config: BrowseCopyConfig | None = None,
+    overview_open_mode: str = "stay",
     startup_error: str | None = None,
 ) -> int:
     """Launch the interactive filesystem browser rooted at *root*."""
@@ -4567,6 +4743,7 @@ def run_browser(
             root=root,
             output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR,
             copy_config=effective_copy_config,
+            overview_open_mode=overview_open_mode,
             loader=None,
         )
         if startup_error:
@@ -4612,6 +4789,7 @@ def run_browser(
             root=root,
             output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR,
             copy_config=effective_copy_config,
+            overview_open_mode=overview_open_mode,
             base_url=str(getattr(client, "base_url", "") or ""),
             loader=active_loader,
         )
