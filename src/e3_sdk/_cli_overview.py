@@ -58,6 +58,7 @@ from e3_sdk.domains.notifications import get_action_events
 from e3_sdk.domains.quizzes import get_course_quizzes
 
 DEFAULT_COMPACT_WINDOW_SECONDS = 24 * 3600
+DEFAULT_GRADE_BATCH_WINDOW_SECONDS = 48 * 3600
 DEFAULT_MAX_DEPTH_DIFF = 2
 DEFAULT_DEPTH_PENALTY = 0.2
 _PERENNIAL_SPAN_SECONDS = 400 * 86400
@@ -861,6 +862,9 @@ def _collect_course_overview_nodes(
                 export_collector=_grade_export,
                 meta={
                     "prefix": title if global_mode else "GRADE",
+                    "overview_course_id": course_id,
+                    "overview_course_title": title,
+                    "overview_grade_record": gitem,
                     "overview_jump": {
                         "domain": "grades",
                         "target_id": canon_id,
@@ -1000,6 +1004,163 @@ def _collect_course_overview_nodes(
     return upcoming, recent
 
 
+def _clone_grade_child(node: VfsNode) -> VfsNode:
+    """Clone a grade node for inside a batch directory without a redundant prefix."""
+    child_meta = dict(node.meta)
+    child_meta.pop("prefix", None)
+    return VfsNode(
+        id=node.id,
+        label=node.label,
+        kind=node.kind,
+        is_dir=node.is_dir,
+        badge=node.badge,
+        size=node.size,
+        timestamp=node.timestamp,
+        rel_path=node.rel_path,
+        downloadable=node.downloadable,
+        children_loader=node.children_loader,
+        preview_loader=node.preview_loader,
+        export_collector=node.export_collector,
+        preload_request=node.preload_request,
+        preload_requests=node.preload_requests,
+        auto_preview_children=node.auto_preview_children,
+        expand_in_tree=node.expand_in_tree,
+        on_clear=node.on_clear,
+        meta=child_meta,
+    )
+
+
+def compact_overview_grade_batches(
+    nodes: Sequence[VfsNode],
+    *,
+    client: MoodleClient,
+    global_mode: bool = False,
+    window_seconds: int = DEFAULT_GRADE_BATCH_WINDOW_SECONDS,
+) -> list[VfsNode]:
+    """Merge contiguous same-course ``grade`` nodes within *window_seconds* (``count >= 2``).
+
+    Preserves strict chronological order: any non-grade node or grade belonging
+    to another course terminates the current run.
+    """
+    out: list[VfsNode] = []
+    run: list[VfsNode] = []
+    run_cid: int | None = None
+    batch_seq = 0
+    id_prefix = "gov" if global_mode else "ov"
+
+    def _emit_batch(batch: list[VfsNode]) -> None:
+        nonlocal batch_seq
+        if len(batch) < 2:
+            out.extend(batch)
+            return
+        head = batch[0]
+        cid = int(head.meta["overview_course_id"])
+        course_title = str(head.meta.get("overview_course_title") or cid)
+        head_ts = head.timestamp
+        if global_mode:
+            batch_label = "Grades"
+            prefix = course_title
+            jump_path = ["courses", f"course:{cid}", f"c:{cid}:grades"]
+        else:
+            names = [n.label for n in batch]
+            if len(names) == 2:
+                batch_label = f"Grades ({names[0]}, {names[1]})"
+            else:
+                batch_label = f"Grades ({names[0]}, {names[1]} +{len(names) - 2})"
+            prefix = "GRADE"
+            jump_path = [f"c:{cid}:grades"]
+
+        child_nodes = [_clone_grade_child(n) for n in batch]
+        records = [
+            n.meta["overview_grade_record"]
+            for n in batch
+            if "overview_grade_record" in n.meta
+        ]
+
+        def _batch_children(_children: list[VfsNode] = child_nodes) -> list[VfsNode]:
+            return list(_children)
+
+        def _batch_export(
+            dest_root: Path,
+            _recs: list[Any] = records,
+            _title: str = course_title,
+        ) -> ExportPlan:
+            return ExportPlan(
+                generated=[
+                    GeneratedFile(
+                        dest_root / "grades.json",
+                        json.dumps(_recs, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                    ),
+                    GeneratedFile(
+                        dest_root / "grades.md",
+                        _grades_to_md(_title, _recs, base_url=client.base_url),
+                    ),
+                ]
+            )
+
+        batch_id = f"{id_prefix}:{cid}:grade_batch:{head_ts or 0}:{len(batch)}:{batch_seq}"
+        batch_seq += 1
+        out.append(
+            VfsNode(
+                id=batch_id,
+                label=batch_label,
+                kind="grade_batch",
+                is_dir=True,
+                badge=f"{len(batch)}g",
+                timestamp=head_ts,
+                rel_path="grades",
+                downloadable=True,
+                auto_preview_children=True,
+                children_loader=_batch_children,
+                export_collector=_batch_export,
+                meta={
+                    "prefix": prefix,
+                    "overview_bucket": str(head.meta.get("overview_bucket") or "recent"),
+                    "overview_jump": {
+                        "domain": "grades",
+                        "target_id": f"c:{cid}:grades",
+                        "path_ids": jump_path,
+                    },
+                },
+            )
+        )
+
+    def _flush_run() -> None:
+        nonlocal run_cid
+        if not run:
+            return
+        batch: list[VfsNode] = [run[0]]
+        anchor_ts = run[0].timestamp or 0
+        for node in run[1:]:
+            node_ts = node.timestamp or 0
+            if abs(anchor_ts - node_ts) <= window_seconds:
+                batch.append(node)
+            else:
+                _emit_batch(batch)
+                batch = [node]
+                anchor_ts = node_ts
+        _emit_batch(batch)
+        run.clear()
+        run_cid = None
+
+    for node in nodes:
+        cid_raw = node.meta.get("overview_course_id") if node.kind == "grade" else None
+        if cid_raw is not None:
+            cid = int(cid_raw)
+            if run_cid is None or run_cid == cid:
+                run_cid = cid
+                run.append(node)
+                continue
+        _flush_run()
+        if cid_raw is not None:
+            run_cid = int(cid_raw)
+            run.append(node)
+        else:
+            out.append(node)
+    _flush_run()
+    return out
+
+
 def build_course_overview_root(
     client: MoodleClient,
     course: ParsedCourse,
@@ -1042,7 +1203,10 @@ def build_course_overview_root(
         )
         upcoming.sort(key=lambda n: (n.timestamp or 0, n.label.lower()))
         recent.sort(key=lambda n: (-(n.timestamp or 0), n.label.lower()))
-        return upcoming + recent
+        return (
+            compact_overview_grade_batches(upcoming, client=client, global_mode=False)
+            + compact_overview_grade_batches(recent, client=client, global_mode=False)
+        )
 
     return VfsNode(
         id=f"c:{course_id}:overview",
@@ -1128,7 +1292,10 @@ def build_global_overview_root(
 
         upcoming.sort(key=lambda n: (n.timestamp or 0, n.label.lower()))
         recent.sort(key=lambda n: (-(n.timestamp or 0), n.label.lower()))
-        return upcoming + recent
+        return (
+            compact_overview_grade_batches(upcoming, client=client, global_mode=True)
+            + compact_overview_grade_batches(recent, client=client, global_mode=True)
+        )
 
     return VfsNode(
         id="overview:global",

@@ -424,20 +424,25 @@ def test_overview_filtering_quiz_grade_and_ordering():
     assert not any(ws == "mod_assign_get_submission_status" for ws, _ in client.calls)
 
     # Ordering: Upcoming ascending ("Due Soon" before "Due Later"), then Recent descending
+    # Adjacent grades within 48h merge into a 2g grade_batch directory
     labels_and_prefixes = [(n.meta.get("prefix"), n.label) for n in items]
     assert labels_and_prefixes[:2] == [("ASSIGN", "Due Soon"), ("ASSIGN", "Due Later")]
     assert labels_and_prefixes[2:] == [
         ("ANNO", "Fresh Announcement"),
-        ("GRADE", "Online HW1"),
-        ("GRADE", "Paper Exam 1"),
+        ("GRADE", "Grades (Online HW1, Paper Exam 1)"),
         ("Q&A", "Question 1"),
         ("QUIZ", "Online HW1"),
         ("FILE", "Week 1"),
         ("ANNO", "Old Pinned"),
     ]
-    # HTML stripped in grade badge, pinned announcement keeps PIN badge
-    hw1_grade = next(n for n in items if n.meta.get("prefix") == "GRADE" and n.label == "Paper Exam 1")
-    assert hw1_grade.badge == "92.00"
+    # Merged grade batch previews children cleanly with HTML stripped in grade badge
+    grade_batch = next(n for n in items if n.kind == "grade_batch")
+    assert grade_batch.badge == "2g"
+    assert grade_batch.auto_preview_children is True
+    batch_kids = grade_batch.load_children()
+    assert [k.label for k in batch_kids] == ["Online HW1", "Paper Exam 1"]
+    assert batch_kids[1].badge == "92.00"
+    assert "prefix" not in batch_kids[1].meta
     pinned = next(n for n in items if n.label == "Old Pinned")
     assert "PIN" in pinned.badge
 
@@ -964,5 +969,79 @@ def test_deferred_dir_preview_and_r_force_preview_and_global_jump():
     assert [f.node.id for f in sync_state.stack] == ["root", "courses", "course:101", "c:101:announcements"]
     assert sync_state.highlighted is not None and sync_state.highlighted.id == "c:101:ann:disc:9"
     assert sync_state.wide_preview is True
+
+
+def test_compact_overview_grade_batches_rules_and_export(tmp_path: Path):
+    from e3_sdk._cli_browser import _format_row_metadata
+    from e3_sdk._cli_overview import compact_overview_grade_batches
+
+    client = _StubOverviewClient({})
+    base = 1_800_000_000
+
+    def _g(cid: int, title: str, gid: str, name: str, score: str, ts: int) -> VfsNode:
+        return VfsNode(
+            id=f"ov:{cid}:grade:{gid}",
+            label=name,
+            kind="grade",
+            badge=score,
+            timestamp=ts,
+            meta={
+                "prefix": title,
+                "overview_course_id": cid,
+                "overview_course_title": title,
+                "overview_bucket": "recent",
+                "overview_grade_record": {
+                    "itemname": name,
+                    "gradeformatted": score,
+                    "rangeformatted": "0-100",
+                    "percentageformatted": f"{score}%",
+                    "weightformatted": "-",
+                    "gradeishidden": False,
+                },
+            },
+        )
+
+    other = VfsNode(id="disc:1", label="Break", kind="discussion", timestamp=base - 7200)
+    nodes = [
+        # Course 101: 3 contiguous grades within 48h -> 1 batch (3g)
+        _g(101, "Networks", "1", "Final", "97.00", base),
+        _g(101, "Networks", "2", "HW 2", "100.00", base - 3600),
+        _g(101, "Networks", "3", "Lab 3", "100.00", base - 48 * 3600),
+        # Course 101: > 48h older single grade -> stays unmerged
+        _g(101, "Networks", "4", "Midterm", "85.00", base - 49 * 3600),
+        # Hard boundary: discussion
+        other,
+        # Course 101 + Course 202 interleaved -> cannot merge across courses
+        _g(101, "Networks", "5", "Lab 1", "100.00", base - 8000),
+        _g(202, "Calculus", "1", "Quiz-1", "70.00", base - 8100),
+        _g(202, "Calculus", "2", "Quiz-2", "80.00", base - 8200),
+    ]
+
+    # Single-course mode: includes first 2 names + remainder count
+    sc = compact_overview_grade_batches(nodes, client=client, global_mode=False)  # type: ignore[arg-type]
+    assert sc[0].kind == "grade_batch"
+    assert sc[0].label == "Grades (Final, HW 2 +1)"
+    assert sc[0].badge == "3g"
+    assert sc[0].meta["prefix"] == "GRADE"
+    assert sc[0].meta["overview_jump"]["path_ids"] == ["c:101:grades"]
+    assert sc[1].kind == "grade" and sc[1].label == "Midterm"
+    assert sc[2].id == "disc:1"
+    assert sc[3].kind == "grade" and sc[3].label == "Lab 1"
+    assert sc[4].kind == "grade_batch" and sc[4].label == "Grades (Quiz-1, Quiz-2)"
+
+    # Global mode: minimal label "Grades" preserves full course prefix; jump starts at courses
+    gl = compact_overview_grade_batches(nodes, client=client, global_mode=True)  # type: ignore[arg-type]
+    assert gl[0].label == "Grades"
+    assert gl[0].meta["prefix"] == "Networks"
+    assert gl[0].meta["overview_jump"]["path_ids"] == ["courses", "course:101", "c:101:grades"]
+    _format_row_metadata(gl[0], avail=40, name_need=16, margin_gap=1)
+
+    # Export collector writes grades.json and grades.md with all 3 records
+    plan = gl[0].export_collector(tmp_path)  # type: ignore[misc]
+    paths = {gf.dest_path.name: gf.content for gf in plan.generated}
+    assert set(paths.keys()) == {"grades.json", "grades.md"}
+    assert "Final" in paths["grades.md"] and "HW 2" in paths["grades.md"] and "Lab 3" in paths["grades.md"]
+    assert '"Final"' in paths["grades.json"]
+
 
 

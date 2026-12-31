@@ -2555,6 +2555,7 @@ _STATUS_BADGE_RULES: dict[str, dict[str, _StatusBadgeRule]] = {
 
 _META_POLICIES: dict[str, _MetaPolicy] = {
     "grade": _MetaPolicy(("badge",), min_name_w=8, max_info_ratio=0.50, preserve_badge=True),
+    "grade_batch": _MetaPolicy(("badge", "date"), min_name_w=10, max_info_ratio=0.45),
     "grade_course": _MetaPolicy(("badge",), min_name_w=8, max_info_ratio=0.50, preserve_badge=True),
     "assignment": _MetaPolicy(("badge", "date"), min_name_w=12, max_info_ratio=0.45, enum_badges=True),
     "quiz": _MetaPolicy(("badge", "date"), min_name_w=12, max_info_ratio=0.45, enum_badges=True),
