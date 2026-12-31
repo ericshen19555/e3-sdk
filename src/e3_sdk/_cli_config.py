@@ -115,11 +115,6 @@ CONFIG_SCHEMA: tuple[ConfigField, ...] = (
         "Open downloaded file/folder in system viewer", env_var="E3_OPEN_ON_DOWNLOAD",
     ),
     ConfigField(
-        "tui.overview_open_mode", "tui", "overview_open_mode", "enum", "stay",
-        "Navigation behavior when opening an item from course overview",
-        choices=("stay", "jump"), env_var="E3_OVERVIEW_OPEN_MODE", comment_hint='"stay" or "jump"',
-    ),
-    ConfigField(
         "tui.overview_include", "tui", "overview_include", "enum_list", list(OVERVIEW_INCLUDE_CHOICES),
         "Item categories included in course overview",
         choices=OVERVIEW_INCLUDE_CHOICES, env_var="E3_OVERVIEW_INCLUDE",
@@ -584,13 +579,13 @@ def _parse_env_enum_list(raw: str, choices: Sequence[str]) -> list[str]:
     return out
 
 
-def resolve_tui_overview_config(
+def resolve_tui_overview_include(
     loaded: LoadedConfig | None = None,
     *,
     toml_values: Mapping[str, Any] | None = None,
     environ: Mapping[str, str] | None = None,
-) -> tuple[str, tuple[str, ...]]:
-    """Resolve ``(overview_open_mode, overview_include)`` respecting ``env > config.toml > default``."""
+) -> tuple[str, ...]:
+    """Resolve ``overview_include`` respecting ``env > config.toml > default``."""
     proc = os.environ if environ is None else environ
     sec: Mapping[str, Any]
     if toml_values is not None:
@@ -599,16 +594,6 @@ def resolve_tui_overview_config(
         sec = loaded.sections.get("tui", {})
     else:
         sec = {}
-
-    open_mode = "stay"
-    raw_toml_mode = sec.get("overview_open_mode")
-    if isinstance(raw_toml_mode, str) and raw_toml_mode in ("stay", "jump"):
-        open_mode = raw_toml_mode
-    env_mode = proc.get("E3_OVERVIEW_OPEN_MODE")
-    if env_mode is not None and env_mode.strip():
-        cand = env_mode.strip().lower()
-        if cand in ("stay", "jump"):
-            open_mode = cand
 
     include_items: list[str] = list(OVERVIEW_INCLUDE_CHOICES)
     raw_toml_inc = sec.get("overview_include")
@@ -632,7 +617,7 @@ def resolve_tui_overview_config(
             if parsed:
                 include_items = parsed
 
-    return (open_mode, tuple(include_items))
+    return tuple(include_items)
 
 
 def resolve_tui_overview_terms(

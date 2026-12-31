@@ -1184,6 +1184,7 @@ class _Frame:
     pre_filter_anchor_id: str | None = None
     pre_filter_cursor: int = 0
     pre_filter_scroll: int = 0
+    highlight_ids: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass
@@ -1207,7 +1208,6 @@ class BrowserState:
     update_notice: str | None = None
     pending_action: str | None = None
     copy_config: BrowseCopyConfig = field(default_factory=BrowseCopyConfig)
-    overview_open_mode: str = "stay"
     pending_copy_confirm: _PendingCopyConfirm | None = None
     base_url: str = ""
     link_mode: str | None = None  # None | "focus" | "list"
@@ -1493,16 +1493,57 @@ class BrowserState:
                 self.pdf_page = 1
                 self._schedule_window_preload(entries)
 
-    def _try_jump_from_overview(self, target: VfsNode) -> bool:
-        jump = target.meta.get("overview_jump")
-        if not isinstance(jump, Mapping):
+    def locate_from_overview(self) -> bool:
+        """Expand the current overview path or highlighted item to its canonical location."""
+        ov_idx: int | None = None
+        for idx in range(len(self.stack) - 1, -1, -1):
+            if self.stack[idx].node.kind == "overview":
+                ov_idx = idx
+                break
+        if ov_idx is None:
             return False
-        raw_path = jump.get("path_ids")
-        if not isinstance(raw_path, Sequence) or isinstance(raw_path, (str, bytes)) or not raw_path:
-            return False
-        path_ids = [str(x) for x in raw_path]
+
+        target = self.highlighted
+        direct_jump = (
+            target.meta.get("overview_jump")
+            if target is not None and isinstance(target.meta.get("overview_jump"), Mapping)
+            else None
+        )
+        if ov_idx == len(self.stack) - 1 or direct_jump is not None:
+            if not isinstance(direct_jump, Mapping):
+                return False
+            raw_path = direct_jump.get("path_ids")
+            if not isinstance(raw_path, Sequence) or isinstance(raw_path, (str, bytes)) or not raw_path:
+                return False
+            path_ids = [str(x) for x in raw_path]
+            anchor_hint = direct_jump.get("anchor")
+            raw_focus_id = direct_jump.get("focus_id")
+            raw_hl = direct_jump.get("highlight_ids")
+        else:
+            entry_node = self.stack[ov_idx + 1].node
+            base_jump = entry_node.meta.get("overview_jump")
+            if not isinstance(base_jump, Mapping):
+                return False
+            raw_base_path = base_jump.get("path_ids")
+            if (
+                not isinstance(raw_base_path, Sequence)
+                or isinstance(raw_base_path, (str, bytes))
+                or not raw_base_path
+            ):
+                return False
+            path_ids = [str(x) for x in raw_base_path] + [
+                frame.node.id for frame in self.stack[ov_idx + 2 :]
+            ]
+            anchor_hint = base_jump.get("anchor")
+            raw_focus_id = target.id if target is not None else None
+            raw_hl = None
+
         anchor_idx: int | None = None
-        if path_ids[0] == "courses" and self.stack and self.stack[0].node.id == "root":
+        if (
+            (anchor_hint == "root" or path_ids[0] in ("courses", "mail:inbox", "calendar"))
+            and self.stack
+            and self.stack[0].node.id == "root"
+        ):
             anchor_idx = 0
         else:
             for idx in range(len(self.stack) - 1, -1, -1):
@@ -1511,6 +1552,7 @@ class BrowserState:
                     break
         if anchor_idx is None:
             return False
+
         try:
             anchor_node = self.stack[anchor_idx].node
             cur_children = anchor_node.load_children()
@@ -1528,7 +1570,8 @@ class BrowserState:
             return False
 
         self.exit_link_mode()
-        self.frame.anchor_id = target.id
+        if target is not None:
+            self.frame.anchor_id = target.id
         self.filtering = False
         self.frame.filter_query = ""
         self.clamp_cursor()
@@ -1551,30 +1594,44 @@ class BrowserState:
                 )
             else:
                 new_stack.append(_Frame(node=node))
+
+        if isinstance(raw_hl, Sequence) and not isinstance(raw_hl, (str, bytes)) and raw_hl:
+            hl_ids = frozenset(str(x) for x in raw_hl)
+        elif not is_dir_dest:
+            hl_ids = frozenset({dest.id})
+        else:
+            hl_ids = frozenset()
+
         self.stack = new_stack
+        self.frame.highlight_ids = hl_ids
         self.preview_scroll = 0
         self.pdf_page = 1
         self._refresh_anchor_id = None
-        if not is_dir_dest:
-            self.frame.anchor_id = dest.id
+        self.wide_preview = False
+
+        focus_id = (
+            str(raw_focus_id)
+            if raw_focus_id
+            else (dest.id if not is_dir_dest else None)
+        )
+        if focus_id is not None:
             entries = self.current_entries()
-            pos = next((i for i, n in enumerate(entries) if n.id == dest.id), 0)
-            self.frame.cursor = pos
-            self.wide_preview = True
+            pos = next((i for i, n in enumerate(entries) if n.id == focus_id), None)
+            if pos is not None:
+                self.frame.anchor_id = focus_id
+                self.frame.cursor = pos
+
         self.clamp_cursor()
-        self.expire_status(on_keypress=True)
+        if len(hl_ids) > 1:
+            self.set_status(f"Located {len(hl_ids)} items in {self.current_node.label}", kind="light")
+        else:
+            self.expire_status(on_keypress=True)
         self._schedule_window_preload()
         return True
 
     def enter(self) -> None:
         target = self.highlighted
         if target is None:
-            return
-        if (
-            self.overview_open_mode == "jump"
-            and self.current_node.kind == "overview"
-            and self._try_jump_from_overview(target)
-        ):
             return
         if target.is_dir and target.children_loader is not None:
             self.exit_link_mode()
@@ -2084,6 +2141,9 @@ class BrowserState:
         if key in ("RIGHT", "l", "ENTER"):
             self.enter()
             return None
+        if key == "L":
+            self.locate_from_overview()
+            return None
         if key in ("LEFT", "h", "BACKSPACE"):
             self.back()
             return None
@@ -2205,6 +2265,7 @@ def _help_text() -> str:
         "Navigation\n"
         "  ↑/↓ or j/k        Move cursor\n"
         "  →/l or Enter      Open folder / toggle wide preview\n"
+        "  L                 Expand overview path to canonical location\n"
         "  ←/h or Backspace  Go to parent folder\n"
         "  g / G             Jump to top / bottom\n"
         "  J/K or PgDn/PgUp  Scroll preview pane\n"
@@ -3911,6 +3972,7 @@ def _build_frame_rows(
                     idx = state.frame.scroll + offset
                     is_cur = idx == state.frame.cursor
                     is_sel = node.id in state.selected
+                    is_hl = node.id in state.frame.highlight_ids
                     chk, name_str, info_str = _format_list_row(
                         node,
                         is_sel=is_sel,
@@ -3921,7 +3983,11 @@ def _build_frame_rows(
                         cur_name_style = (
                             "bold green"
                             if is_sel
-                            else ("bold dim" if not node.downloadable else "bold")
+                            else (
+                                "bold yellow"
+                                if is_hl
+                                else ("bold dim" if not node.downloadable else "bold")
+                            )
                         )
                         parts.append(f"\x1b[{r};3H{_style_str('▎', 'bold cyan', console)}")
                         if chk:
@@ -3942,7 +4008,7 @@ def _build_frame_rows(
                         if info_str:
                             cur_info_style = (
                                 "yellow"
-                                if node.meta.get("overview_bucket") == "upcoming"
+                                if (is_hl or node.meta.get("overview_bucket") == "upcoming")
                                 else ""
                             )
                             info_col = max(4, left_w - 1 - _display_width(info_str))
@@ -3957,6 +4023,8 @@ def _build_frame_rows(
                                     + _style_str(info_str, cur_info_style, console)
                                 )
                     else:
+                        if is_hl:
+                            parts.append(f"\x1b[{r};3H{_style_str('•', 'bold yellow', console)}")
                         chk_style = (
                             "bold green"
                             if is_sel
@@ -3965,7 +4033,11 @@ def _build_frame_rows(
                         name_style = (
                             "green"
                             if is_sel
-                            else ("dim" if not node.downloadable else "")
+                            else (
+                                "yellow"
+                                if is_hl
+                                else ("dim" if not node.downloadable else "")
+                            )
                         )
                         if chk:
                             parts.append(
@@ -3980,7 +4052,7 @@ def _build_frame_rows(
                         if info_str:
                             row_info_style = (
                                 "yellow"
-                                if node.meta.get("overview_bucket") == "upcoming"
+                                if (is_hl or node.meta.get("overview_bucket") == "upcoming")
                                 else "dim"
                             )
                             info_col = max(4, left_w - 1 - _display_width(info_str))
@@ -4778,7 +4850,6 @@ def run_browser(
     output_dir: Path | None = None,
     update_check: Any | None = None,
     copy_config: BrowseCopyConfig | None = None,
-    overview_open_mode: str = "stay",
     startup_error: str | None = None,
 ) -> int:
     """Launch the interactive filesystem browser rooted at *root*."""
@@ -4789,7 +4860,6 @@ def run_browser(
             root=root,
             output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR,
             copy_config=effective_copy_config,
-            overview_open_mode=overview_open_mode,
             loader=None,
         )
         if startup_error:
@@ -4835,7 +4905,6 @@ def run_browser(
             root=root,
             output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR,
             copy_config=effective_copy_config,
-            overview_open_mode=overview_open_mode,
             base_url=str(getattr(client, "base_url", "") or ""),
             loader=active_loader,
         )

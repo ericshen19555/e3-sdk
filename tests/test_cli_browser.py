@@ -330,7 +330,7 @@ def test_cli_tui_dispatch_and_get_headless(monkeypatch, tmp_path: Path, capsys):
     monkeypatch.setattr(
         cli,
         "run_browser",
-        lambda client, root, *, output_dir=None, copy_config=None, overview_open_mode="stay": (
+        lambda client, root, *, output_dir=None, copy_config=None: (
             seen.append((root.label, output_dir)) or 0
         ),
     )

@@ -13,7 +13,7 @@ from e3_sdk._cli_config import (
     load_config_lenient,
     render_default_config_template,
     resolve_effective_entries,
-    resolve_tui_overview_config,
+    resolve_tui_overview_include,
 )
 from e3_sdk._cli_overview import (
     FolderEvent,
@@ -108,43 +108,40 @@ def test_build_course_materials_backfills_folder_timemodified():
 def test_overview_config_validation_env_and_template(tmp_path: Path):
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
-        '[tui]\noverview_open_mode = "jump"\noverview_include = ["Announcements", "bad_type", "grades", "grades"]\n',
+        '[tui]\noverview_include = ["Announcements", "bad_type", "grades", "grades"]\n',
         encoding="utf-8",
     )
     loaded = load_config_lenient(cfg_path)
-    assert loaded.sections["tui"]["overview_open_mode"] == "jump"
+    assert "overview_open_mode" not in loaded.sections.get("tui", {})
     assert loaded.sections["tui"]["overview_include"] == ["announcements", "grades"]
     assert any("bad_type" in issue.message for issue in loaded.issues)
 
-    mode, inc = resolve_tui_overview_config(loaded, environ={})
-    assert mode == "jump"
+    inc = resolve_tui_overview_include(loaded, environ={})
     assert inc == ("announcements", "grades")
 
     # Env overrides TOML
-    mode2, inc2 = resolve_tui_overview_config(
+    inc2 = resolve_tui_overview_include(
         loaded,
-        environ={"E3_OVERVIEW_OPEN_MODE": "stay", "E3_OVERVIEW_INCLUDE": "quizzes,mail"},
+        environ={"E3_OVERVIEW_INCLUDE": "quizzes,mail"},
     )
-    assert mode2 == "stay"
     assert inc2 == ("quizzes", "mail")
 
     # Empty env string clears list
-    _, inc3 = resolve_tui_overview_config(loaded, environ={"E3_OVERVIEW_INCLUDE": ""})
+    inc3 = resolve_tui_overview_include(loaded, environ={"E3_OVERVIEW_INCLUDE": ""})
     assert inc3 == ()
 
     entries = {
         e["key"]: e
         for e in resolve_effective_entries(
             loaded,
-            environ={"E3_OVERVIEW_OPEN_MODE": "stay", "E3_OVERVIEW_INCLUDE": "quizzes"},
+            environ={"E3_OVERVIEW_INCLUDE": "quizzes"},
         )
     }
-    assert entries["tui.overview_open_mode"]["value"] == "stay"
-    assert entries["tui.overview_open_mode"]["source"] == "env (E3_OVERVIEW_OPEN_MODE)"
+    assert "tui.overview_open_mode" not in entries
     assert entries["tui.overview_include"]["value"] == ["quizzes"]
 
     tmpl = render_default_config_template()
-    assert "# overview_open_mode = \"stay\"" in tmpl
+    assert "overview_open_mode" not in tmpl
     for choice in OVERVIEW_INCLUDE_CHOICES:
         assert f'"{choice}"' in tmpl
 
@@ -565,18 +562,18 @@ def test_overview_stay_and_jump_navigation():
     ov_root = VfsNode(id="c:101:overview", label="overview", kind="overview", is_dir=True, children_loader=lambda: [ov_leaf, ov_dir, ov_missing])
     course_node = VfsNode(id="course:101", label="CS101", kind="course", is_dir=True, children_loader=lambda: [ov_root, mat_dir, ann_dir])
 
-    # Stay mode keeps overview in stack
-    st_stay = BrowserState(root=course_node, overview_open_mode="stay")
+    # Enter always stays inside overview
+    st_stay = BrowserState(root=course_node)
     st_stay.enter()  # into overview
     st_stay.move(1)  # ov_dir
     st_stay.enter()
     assert [f.node.id for f in st_stay.stack] == ["course:101", "c:101:overview", "ov:101:mat:20:Lab1:100"]
 
-    # Jump mode for directory replaces overview with canonical chain
-    st_jump = BrowserState(root=course_node, overview_open_mode="jump")
+    # Pressing L on a directory replaces overview with canonical chain
+    st_jump = BrowserState(root=course_node)
     st_jump.enter()  # into overview
     st_jump.move(1)  # ov_dir
-    st_jump.enter()
+    st_jump.handle_key("L")
     assert [f.node.id for f in st_jump.stack] == [
         "course:101",
         "c:101:materials",
@@ -584,21 +581,31 @@ def test_overview_stay_and_jump_navigation():
         "c:101:m:20",
         "c:101:m:20:subdir:Lab1",
     ]
+    assert st_jump.wide_preview is False
     st_jump.back()
     assert st_jump.current_node.id == "c:101:m:20"
 
-    # Jump mode for leaf positions cursor on canonical leaf and toggles wide preview
-    st_leaf = BrowserState(root=course_node, overview_open_mode="jump")
+    # Pressing L on a leaf keeps split-pane, focuses & transiently highlights canonical leaf
+    st_leaf = BrowserState(root=course_node)
     st_leaf.enter()  # into overview
-    st_leaf.enter()  # ov_leaf (cursor 0)
+    st_leaf.handle_key("L")  # ov_leaf (cursor 0)
     assert [f.node.id for f in st_leaf.stack] == ["course:101", "c:101:announcements"]
     assert st_leaf.highlighted is not None and st_leaf.highlighted.id == leaf_canon.id
-    assert st_leaf.wide_preview is True
+    assert st_leaf.wide_preview is False
+    assert st_leaf.frame.highlight_ids == frozenset({leaf_canon.id})
+    assert st_leaf.selected == {}
 
-    # Missing canonical target falls back gracefully to stay
-    st_fb = BrowserState(root=course_node, overview_open_mode="jump")
+    # Pressing L outside any overview path is a quiet no-op
+    before_stack = [f.node.id for f in st_leaf.stack]
+    st_leaf.handle_key("L")
+    assert [f.node.id for f in st_leaf.stack] == before_stack
+
+    # Missing canonical target leaves state in overview without crashing
+    st_fb = BrowserState(root=course_node)
     st_fb.enter()
     st_fb.move(2)  # ov_missing
+    st_fb.handle_key("L")
+    assert [f.node.id for f in st_fb.stack] == ["course:101", "c:101:overview"]
     st_fb.enter()
     assert [f.node.id for f in st_fb.stack] == ["course:101", "c:101:overview", "ov:101:missing"]
 
@@ -934,7 +941,7 @@ def test_deferred_dir_preview_and_r_force_preview_and_global_jump():
     # Async hover triggers ZERO loads on deferred dir
     loader = _AsyncVfsLoader(client=None, preview_debounce=0.01)  # type: ignore[arg-type]
     try:
-        state = BrowserState(root=root, loader=loader, overview_open_mode="jump")
+        state = BrowserState(root=root, loader=loader)
         # Wait for root's async children list so cursor lands on `overview`
         init_deadline = time.monotonic() + 2.0
         while time.monotonic() < init_deadline:
@@ -962,13 +969,14 @@ def test_deferred_dir_preview_and_r_force_preview_and_global_jump():
     finally:
         loader.close()
 
-    # Global jump navigation from e3 > overview/ into courses > course:101 > announcements
-    sync_state = BrowserState(root=root, overview_open_mode="jump")
+    # Global L locate from e3 > overview/ into courses > course:101 > announcements (split-pane)
+    sync_state = BrowserState(root=root)
     sync_state.enter()  # into global overview
-    sync_state.enter()  # jump on Global Notice
+    sync_state.handle_key("L")  # locate Global Notice
     assert [f.node.id for f in sync_state.stack] == ["root", "courses", "course:101", "c:101:announcements"]
     assert sync_state.highlighted is not None and sync_state.highlighted.id == "c:101:ann:disc:9"
-    assert sync_state.wide_preview is True
+    assert sync_state.wide_preview is False
+    assert sync_state.frame.highlight_ids == frozenset({"c:101:ann:disc:9"})
 
 
 def test_compact_overview_grade_batches_rules_and_export(tmp_path: Path):
@@ -990,6 +998,11 @@ def test_compact_overview_grade_batches_rules_and_export(tmp_path: Path):
                 "overview_course_id": cid,
                 "overview_course_title": title,
                 "overview_bucket": "recent",
+                "overview_jump": {
+                    "domain": "grades",
+                    "target_id": f"c:{cid}:grade:{gid}",
+                    "path_ids": [f"c:{cid}:grades", f"c:{cid}:grade:{gid}"],
+                },
                 "overview_grade_record": {
                     "itemname": name,
                     "gradeformatted": score,
@@ -1024,6 +1037,12 @@ def test_compact_overview_grade_batches_rules_and_export(tmp_path: Path):
     assert sc[0].badge == "3g"
     assert sc[0].meta["prefix"] == "GRADE"
     assert sc[0].meta["overview_jump"]["path_ids"] == ["c:101:grades"]
+    assert sc[0].meta["overview_jump"]["focus_id"] == "c:101:grade:1"
+    assert sc[0].meta["overview_jump"]["highlight_ids"] == [
+        "c:101:grade:1",
+        "c:101:grade:2",
+        "c:101:grade:3",
+    ]
     assert sc[1].kind == "grade" and sc[1].label == "Midterm"
     assert sc[2].id == "disc:1"
     assert sc[3].kind == "grade" and sc[3].label == "Lab 1"
@@ -1042,6 +1061,205 @@ def test_compact_overview_grade_batches_rules_and_export(tmp_path: Path):
     assert set(paths.keys()) == {"grades.json", "grades.md"}
     assert "Final" in paths["grades.md"] and "HW 2" in paths["grades.md"] and "Lab 3" in paths["grades.md"]
     assert '"Final"' in paths["grades.json"]
+
+
+def test_locate_from_overview_grade_batch_subtree_and_root_domains():
+    pytest.importorskip("rich")
+    from rich.console import Console
+    from e3_sdk._cli_browser import BrowserState, _build_frame_rows
+
+    # Canonical course grades (with extra sibling to verify split-pane context)
+    g0 = VfsNode(id="c:101:grade:0", label="Midterm", kind="grade", badge="85")
+    g1 = VfsNode(id="c:101:grade:1", label="Final", kind="grade", badge="97")
+    g2 = VfsNode(id="c:101:grade:2", label="HW 2", kind="grade", badge="100")
+    grades_dir = VfsNode(id="c:101:grades", label="grades", kind="dir", is_dir=True, children_loader=lambda: [g0, g1, g2])
+
+    # Canonical materials subtree for in-place expansion
+    pdf_node = VfsNode(id="c:101:f:slides", label="slides.pdf", kind="file", preview_loader=lambda: "pdf")
+    sub_dir = VfsNode(id="c:101:m:20:subdir:Week1", label="Week1", kind="subdir", is_dir=True, children_loader=lambda: [pdf_node])
+    mat_folder = VfsNode(id="c:101:m:20", label="Slides", kind="folder", is_dir=True, children_loader=lambda: [sub_dir])
+    sec_dir = VfsNode(id="c:101:sec:w1", label="Week 1", kind="section", is_dir=True, children_loader=lambda: [mat_folder])
+    mat_dir = VfsNode(id="c:101:materials", label="materials", kind="dir", is_dir=True, children_loader=lambda: [sec_dir])
+
+    course_node = VfsNode(id="course:101", label="CS101", kind="course", is_dir=True, children_loader=lambda: [grades_dir, mat_dir])
+    courses_dir = VfsNode(id="courses", label="courses", kind="dir", is_dir=True, children_loader=lambda: [course_node])
+
+    # Root-anchored mail & calendar canonical targets
+    m0 = VfsNode(id="mail:inbox:0", label="Other Mail", kind="mail", badge="READ")
+    m1 = VfsNode(id="mail:inbox:1", label="Course Notice", kind="mail", badge="UNREAD")
+    mail_dir = VfsNode(id="mail:inbox", label="inbox", kind="dir", is_dir=True, children_loader=lambda: [m0, m1])
+
+    e0 = VfsNode(id="cal:0", label="Other Event", kind="event", badge="DUE")
+    e1 = VfsNode(id="cal:1", label="Lab Demo", kind="event", badge="DUE")
+    cal_dir = VfsNode(id="calendar", label="calendar", kind="dir", is_dir=True, children_loader=lambda: [e0, e1])
+
+    # Overview nodes
+    bg1 = VfsNode(
+        id="gov:101:grade:1",
+        label="Final",
+        kind="grade",
+        badge="97",
+        meta={
+            "overview_jump": {
+                "domain": "grades",
+                "target_id": "c:101:grade:1",
+                "path_ids": ["courses", "course:101", "c:101:grades", "c:101:grade:1"],
+            }
+        },
+    )
+    bg2 = VfsNode(
+        id="gov:101:grade:2",
+        label="HW 2",
+        kind="grade",
+        badge="100",
+        meta={
+            "overview_jump": {
+                "domain": "grades",
+                "target_id": "c:101:grade:2",
+                "path_ids": ["courses", "course:101", "c:101:grades", "c:101:grade:2"],
+            }
+        },
+    )
+    ov_batch = VfsNode(
+        id="gov:101:grade_batch:1:2:0",
+        label="Grades",
+        kind="grade_batch",
+        is_dir=True,
+        badge="2g",
+        children_loader=lambda: [bg1, bg2],
+        meta={
+            "prefix": "CS101",
+            "overview_jump": {
+                "domain": "grades",
+                "target_id": "c:101:grade:1",
+                "path_ids": ["courses", "course:101", "c:101:grades"],
+                "focus_id": "c:101:grade:1",
+                "highlight_ids": ["c:101:grade:1", "c:101:grade:2"],
+            },
+        },
+    )
+    ov_folder = VfsNode(
+        id="gov:101:mat:20::1",
+        label="Slides",
+        kind="folder",
+        is_dir=True,
+        children_loader=lambda: [sub_dir],
+        meta={
+            "prefix": "CS101",
+            "overview_jump": {
+                "domain": "materials",
+                "target_id": "c:101:m:20",
+                "path_ids": ["courses", "course:101", "c:101:materials", "c:101:sec:w1", "c:101:m:20"],
+            },
+        },
+    )
+    ov_mail = VfsNode(
+        id="gov:101:mail:99",
+        label="Course Notice",
+        kind="mail",
+        badge="UNREAD",
+        meta={
+            "prefix": "CS101",
+            "overview_jump": {
+                "domain": "mail",
+                "target_id": "mail:inbox:1",
+                "path_ids": ["mail:inbox", "mail:inbox:1"],
+                "anchor": "root",
+            },
+        },
+    )
+    ov_cal = VfsNode(
+        id="gov:101:cal:88",
+        label="Lab Demo",
+        kind="event",
+        badge="DUE",
+        meta={
+            "prefix": "CS101",
+            "overview_jump": {
+                "domain": "calendar",
+                "target_id": "cal:1",
+                "path_ids": ["calendar", "cal:1"],
+                "anchor": "root",
+            },
+        },
+    )
+    gov = VfsNode(
+        id="overview:global",
+        label="overview",
+        kind="overview",
+        is_dir=True,
+        children_loader=lambda: [ov_batch, ov_folder, ov_mail, ov_cal],
+    )
+    root = VfsNode(id="root", label="e3", kind="dir", is_dir=True, children_loader=lambda: [gov, courses_dir, mail_dir, cal_dir])
+
+    # 1. Enter on grade_batch stays in overview (no special-casing)
+    st_batch = BrowserState(root=root)
+    st_batch.enter()  # into overview
+    st_batch.enter()  # into grade_batch
+    assert [f.node.id for f in st_batch.stack] == ["root", "overview:global", ov_batch.id]
+
+    # Inside grade_batch, pressing L while hovering bg2 focuses c:101:grade:2 in grades/
+    st_batch.move(1)  # bg2
+    st_batch.handle_key("L")
+    assert [f.node.id for f in st_batch.stack] == ["root", "courses", "course:101", "c:101:grades"]
+    assert st_batch.highlighted is not None and st_batch.highlighted.id == "c:101:grade:2"
+    assert st_batch.wide_preview is False
+    assert st_batch.selected == {}
+
+    # 2. Pressing L on grade_batch directly focuses first grade & highlights all batch grades
+    st_hl = BrowserState(root=root)
+    st_hl.enter()  # into overview
+    st_hl.handle_key("L")  # on ov_batch
+    assert [f.node.id for f in st_hl.stack] == ["root", "courses", "course:101", "c:101:grades"]
+    assert st_hl.highlighted is not None and st_hl.highlighted.id == "c:101:grade:1"
+    assert st_hl.frame.highlight_ids == frozenset({"c:101:grade:1", "c:101:grade:2"})
+    assert st_hl.selected == {}
+    assert st_hl.wide_preview is False
+    assert "Located 2 items" in st_hl.status
+
+    # Verify non-cursor highlighted row renders yellow bullet marker `•`
+    console = Console(force_terminal=True, color_system="truecolor", width=100, markup=False, highlight=False)
+    rows, _ = _build_frame_rows(st_hl, console, size=(100, 20))
+    hw_row = next(r for r in rows if "HW 2" in r)
+    assert "•" in hw_row
+    assert "\x1b[1;33m" in hw_row or "\x1b[33m" in hw_row
+
+    # 3. Inside a folder/subdir opened from overview, L expands full breadcrumb keeping cursor on slides.pdf
+    st_sub = BrowserState(root=root)
+    st_sub.enter()  # overview
+    st_sub.move(1)  # ov_folder
+    st_sub.enter()  # Slides
+    st_sub.enter()  # Week1
+    assert st_sub.highlighted is not None and st_sub.highlighted.id == "c:101:f:slides"
+    st_sub.handle_key("L")
+    assert [f.node.id for f in st_sub.stack] == [
+        "root",
+        "courses",
+        "course:101",
+        "c:101:materials",
+        "c:101:sec:w1",
+        "c:101:m:20",
+        "c:101:m:20:subdir:Week1",
+    ]
+    assert st_sub.highlighted is not None and st_sub.highlighted.id == "c:101:f:slides"
+    assert st_sub.wide_preview is False
+
+    # 4. Mail & Calendar in overview jump to root-anchored canonical folders with split-pane
+    st_mail = BrowserState(root=root)
+    st_mail.enter()
+    st_mail.move(2)  # ov_mail
+    st_mail.handle_key("L")
+    assert [f.node.id for f in st_mail.stack] == ["root", "mail:inbox"]
+    assert st_mail.highlighted is not None and st_mail.highlighted.id == "mail:inbox:1"
+    assert st_mail.wide_preview is False
+
+    st_cal = BrowserState(root=root)
+    st_cal.enter()
+    st_cal.move(3)  # ov_cal
+    st_cal.handle_key("L")
+    assert [f.node.id for f in st_cal.stack] == ["root", "calendar"]
+    assert st_cal.highlighted is not None and st_cal.highlighted.id == "cal:1"
+    assert st_cal.wide_preview is False
 
 
 

@@ -937,6 +937,12 @@ def _collect_course_overview_nodes(
                 export_collector=_mail_export,
                 meta={
                     "prefix": title if global_mode else "MAIL",
+                    "overview_jump": {
+                        "domain": "mail",
+                        "target_id": f"mail:inbox:{m_idx}",
+                        "path_ids": ["mail:inbox", f"mail:inbox:{m_idx}"],
+                        "anchor": "root",
+                    },
                     "batch_export": _make_batch_export_meta(
                         kind="mail",
                         group_id="mail:inbox",
@@ -989,6 +995,12 @@ def _collect_course_overview_nodes(
                 export_collector=_cal_export,
                 meta={
                     "prefix": title if global_mode else "EVENT",
+                    "overview_jump": {
+                        "domain": "calendar",
+                        "target_id": f"cal:{ev_idx}",
+                        "path_ids": ["calendar", f"cal:{ev_idx}"],
+                        "anchor": "root",
+                    },
                     "batch_export": _make_batch_export_meta(
                         kind="calendar",
                         group_id="calendar:action",
@@ -1071,6 +1083,12 @@ def compact_overview_grade_batches(
             jump_path = [f"c:{cid}:grades"]
 
         child_nodes = [_clone_grade_child(n) for n in batch]
+        canon_ids = [
+            str(n.meta["overview_jump"]["target_id"])
+            for n in batch
+            if isinstance(n.meta.get("overview_jump"), Mapping)
+            and n.meta["overview_jump"].get("target_id")
+        ]
         records = [
             n.meta["overview_grade_record"]
             for n in batch
@@ -1118,8 +1136,10 @@ def compact_overview_grade_batches(
                     "overview_bucket": str(head.meta.get("overview_bucket") or "recent"),
                     "overview_jump": {
                         "domain": "grades",
-                        "target_id": f"c:{cid}:grades",
+                        "target_id": canon_ids[0] if canon_ids else f"c:{cid}:grades",
                         "path_ids": jump_path,
+                        "focus_id": canon_ids[0] if canon_ids else None,
+                        "highlight_ids": canon_ids,
                     },
                 },
             )
