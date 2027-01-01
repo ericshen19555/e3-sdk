@@ -505,8 +505,10 @@ class _AsyncVfsLoader:
         staging_cache: ClipboardStagingCache | None = None,
         preview_debounce: float = 0.08,
         preload_debounce: float = 0.25,
+        on_dirty: Callable[[], None] | None = None,
     ) -> None:
         self._client = client
+        self._on_dirty = on_dirty
         self._caps: TerminalCapabilities = (
             caps
             if caps is not None
@@ -577,6 +579,14 @@ class _AsyncVfsLoader:
         self._preload_thread.start()
         self._copy_thread.start()
 
+    def _mark_dirty(self) -> None:
+        self._dirty.set()
+        if self._on_dirty is not None:
+            try:
+                self._on_dirty()
+            except Exception:
+                pass
+
     def _run_with_refresh(self, refresh: bool, fn: Callable[[], Any]) -> Any:
         if refresh and self._client is not None and hasattr(self._client, "bypass_cache"):
             with self._client.bypass_cache():
@@ -631,7 +641,7 @@ class _AsyncVfsLoader:
                         self._dir_progress[_node.id] = progress_msg
                     else:
                         self._dir_progress.pop(_node.id, None)
-                    self._dirty.set()
+                    self._mark_dirty()
 
             try:
                 entries = self._run_with_refresh(
@@ -661,7 +671,7 @@ class _AsyncVfsLoader:
                     if node.wants_dir_preview():
                         self._prev_results.pop(node.id, None)
                         self._prev_errors.pop(node.id, None)
-                    self._dirty.set()
+                    self._mark_dirty()
                 self._preload_cond.notify()
 
     def _preview_worker(self) -> None:
@@ -733,7 +743,7 @@ class _AsyncVfsLoader:
                                         self._dir_progress[_dir_target.id] = progress_msg
                                     else:
                                         self._dir_progress.pop(_dir_target.id, None)
-                                self._dirty.set()
+                                self._mark_dirty()
 
                         loaded_entries = list(
                             self._run_with_refresh(
@@ -798,7 +808,7 @@ class _AsyncVfsLoader:
                                 )
                                 self._dir_results[dir_target.id] = loaded_entries
                                 self._dir_errors.pop(dir_target.id, None)
-                    self._dirty.set()
+                    self._mark_dirty()
                 self._preload_cond.notify()
 
     def _preload_worker(self) -> None:
@@ -835,7 +845,7 @@ class _AsyncVfsLoader:
         with self._copy_cond:
             if not self._stopped and self._copy_gen == gen:
                 self._copy_events.append((status, kind, confirm))
-                self._dirty.set()
+                self._mark_dirty()
 
     def _copy_worker(self) -> None:
         self._staging_cache.prune_stale()
@@ -863,7 +873,7 @@ class _AsyncVfsLoader:
                 with self._copy_cond:
                     if self._copy_gen == gen:
                         self._copy_inflight = False
-                        self._dirty.set()
+                        self._mark_dirty()
 
     def _execute_files_copy(
         self,
@@ -1031,7 +1041,7 @@ class _AsyncVfsLoader:
                 dict(prefetched_map) if prefetched_map else {},
             )
             self._copy_cond.notify()
-            self._dirty.set()
+            self._mark_dirty()
 
     def submit_file_copy(
         self,
@@ -1085,7 +1095,7 @@ class _AsyncVfsLoader:
             self._preload_cond.notify()
 
     def notify_revalidated(self) -> None:
-        self._dirty.set()
+        self._mark_dirty()
 
     def get_children_state(self, node: VfsNode) -> tuple[str, list[VfsNode], str | None]:
         if not node.is_dir or node.children_loader is None:
@@ -1121,7 +1131,7 @@ class _AsyncVfsLoader:
                 self._prev_errors.pop(node.id, None)
             self._dir_inflight.add(node.id)
             self._dir_queue.put((node, version, refresh))
-            self._dirty.set()
+            self._mark_dirty()
 
     @staticmethod
     def _can_dir_preview(node: VfsNode) -> bool:
@@ -1225,7 +1235,7 @@ class _AsyncVfsLoader:
                 self._dir_inflight.discard(dir_target.id)
             self._desired_preview = (node, version, refresh, time.monotonic(), force_dir)
             self._prev_cond.notify()
-            self._dirty.set()
+            self._mark_dirty()
 
     def has_active_loads(self) -> bool:
         with self._lock:
@@ -2490,17 +2500,26 @@ class BrowserState:
         return None
 
 
-def _read_key(fd: int, *, timeout: float | None = 0.1) -> str | None:
+def _read_key(fd: int, *, timeout: float | None = 0.1, wake_fd: int | None = None) -> str | None:
     """Read a single key or ANSI escape sequence from a raw POSIX tty fd.
 
-    Returns ``None`` when *timeout* expires or a signal (such as ``SIGWINCH``)
-    interrupts the wait so the caller can redraw after terminal resizes.
+    Returns ``None`` when *timeout* expires, *wake_fd* becomes readable, or a
+    signal (such as ``SIGWINCH``) interrupts the wait so the caller can redraw
+    immediately on background updates or terminal resizes.
     """
+    watch = [fd] if wake_fd is None else [fd, wake_fd]
     try:
-        ready, _, _ = select.select([fd], [], [], timeout)
+        ready, _, _ = select.select(watch, [], [], timeout)
     except InterruptedError:
         return None
-    if not ready:
+    if wake_fd is not None and wake_fd in ready:
+        while True:
+            try:
+                if not os.read(wake_fd, 64):
+                    break
+            except (BlockingIOError, OSError):
+                break
+    if fd not in ready:
         return None
     try:
         raw = os.read(fd, 1)
@@ -5610,16 +5629,31 @@ def run_browser(
     sigwinch_installed = False
     fd: int | None = None
     old_settings: Any = None
+    wake_r: int | None = None
+    wake_w: int | None = None
     try:
         console = Console(markup=False, highlight=False)
         fd = sys.stdin.fileno()
         old_settings = termios.tcgetattr(fd)
+        wake_r, wake_w = os.pipe()
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+
+        def _wake() -> None:
+            if wake_w is None:
+                return
+            try:
+                os.write(wake_w, b"\x01")
+            except OSError:
+                pass
+
         resized = threading.Event()
         if has_sigwinch:
             old_sigwinch = signal.getsignal(signal.SIGWINCH)
 
             def _on_sigwinch(_signum: int, _frame: Any) -> None:
                 resized.set()
+                _wake()
 
             signal.signal(signal.SIGWINCH, _on_sigwinch)
             sigwinch_installed = True
@@ -5628,9 +5662,10 @@ def run_browser(
             client=client,
             caps=caps,
             copy_config=effective_copy_config,
+            on_dirty=_wake,
         )
         loader = active_loader
-        download_mgr = DownloadManager(client)
+        download_mgr = DownloadManager(client, on_dirty=_wake)
         if isinstance(client, CachingMoodleClient):
             prev_allow_stale = bool(client.allow_stale)
             prev_on_revalidate = client.on_revalidate
@@ -5681,13 +5716,14 @@ def run_browser(
             _write_frame("\x1b[?1049h\x1b[?25l\x1b[2J")
             differ.reset()
             kitty_active = False
+            last_spin = time.monotonic()
             try:
                 rows, sz = _build_frame_rows(
                     state, console, size=(last_size.columns, last_size.lines)
                 )
                 _flush(differ.diff(rows, sz, force_full=False))
                 while True:
-                    key = _read_key(fd, timeout=0.08)
+                    key = _read_key(fd, timeout=0.08, wake_fd=wake_r)
                     cur_size = shutil.get_terminal_size((console.size.width, console.size.height))
                     if resized.is_set() or cur_size != last_size:
                         resized.clear()
@@ -5707,9 +5743,13 @@ def run_browser(
                             or download_mgr.has_active()
                             or download_mgr.has_active_planning()
                         )
-                        if active:
+                        now_m = time.monotonic()
+                        spin_ticked = False
+                        if active and now_m - last_spin >= 0.08:
                             state.spinner_tick += 1
-                        if dirty or active:
+                            last_spin = now_m
+                            spin_ticked = True
+                        if dirty or spin_ticked:
                             rows, sz = _build_frame_rows(
                                 state, console, size=(cur_size.columns, cur_size.lines)
                             )
@@ -5800,6 +5840,12 @@ def run_browser(
             download_mgr.close()
         if loader is not None:
             loader.close()
+        for pipe_fd in (wake_r, wake_w):
+            if pipe_fd is not None:
+                try:
+                    os.close(pipe_fd)
+                except OSError:
+                    pass
         if prev_allow_stale is not None and isinstance(client, CachingMoodleClient):
             client.allow_stale = prev_allow_stale
             client.on_revalidate = prev_on_revalidate

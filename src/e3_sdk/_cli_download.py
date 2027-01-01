@@ -483,10 +483,12 @@ class DownloadManager:
         *,
         max_workers: int = 4,
         clock: Callable[[], float] = time.monotonic,
+        on_dirty: Callable[[], None] | None = None,
     ) -> None:
         self.client = client
         self.max_workers = max(1, max_workers)
         self._clock = clock
+        self._on_dirty = on_dirty
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._closed = False
@@ -501,6 +503,11 @@ class DownloadManager:
 
     def _mark_dirty(self) -> None:
         self._dirty = True
+        if self._on_dirty is not None:
+            try:
+                self._on_dirty()
+            except Exception:
+                pass
 
     def start_planning(self, confirm: DownloadConfirmState) -> None:
         """Start background ``collect_export_plan`` for *confirm* (latest-wins)."""

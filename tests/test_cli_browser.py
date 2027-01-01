@@ -4900,3 +4900,32 @@ def test_async_loader_progressive_dir_updates_and_preview_invalidation():
             assert stage1_child.id not in loader._prev_results
     finally:
         loader.close()
+
+
+def test_read_key_wakes_immediately_on_wake_fd():
+    import os
+    import time
+
+    from e3_sdk._cli_browser import _read_key
+
+    r_in, w_in = os.pipe()
+    wake_r, wake_w = os.pipe()
+    try:
+        os.set_blocking(wake_r, False)
+        os.set_blocking(wake_w, False)
+        os.write(wake_w, b"\x01")
+        t0 = time.monotonic()
+        assert _read_key(r_in, timeout=2.0, wake_fd=wake_r) is None
+        assert time.monotonic() - t0 < 0.5
+        # Verify wake pipe was drained
+        try:
+            leftover = os.read(wake_r, 16)
+        except BlockingIOError:
+            leftover = b""
+        assert leftover == b""
+    finally:
+        for fd in (r_in, w_in, wake_r, wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
