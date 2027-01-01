@@ -571,7 +571,7 @@ def test_overview_stay_and_jump_navigation():
     st_stay.enter()
     assert [f.node.id for f in st_stay.stack] == ["course:101", "c:101:overview", "ov:101:mat:20:Lab1:100"]
 
-    # Pressing L on a directory replaces overview with canonical chain
+    # Pressing L on a directory lands in its parent folder, focusing & highlighting the target
     st_jump = BrowserState(root=course_node)
     st_jump.enter()  # into overview
     st_jump.move(1)  # ov_dir
@@ -581,11 +581,18 @@ def test_overview_stay_and_jump_navigation():
         "c:101:materials",
         "c:101:sec:w1",
         "c:101:m:20",
-        "c:101:m:20:subdir:Lab1",
     ]
+    assert st_jump.highlighted is not None and st_jump.highlighted.id == "c:101:m:20:subdir:Lab1"
+    assert st_jump.frame.highlight_ids == frozenset({"c:101:m:20:subdir:Lab1"})
+    assert st_jump.selected == {}
     assert st_jump.wide_preview is False
+    st_jump.enter()
+    assert st_jump.current_node.id == "c:101:m:20:subdir:Lab1"
     st_jump.back()
     assert st_jump.current_node.id == "c:101:m:20"
+    st_jump.back()
+    assert st_jump.current_node.id == "c:101:sec:w1"
+    assert st_jump.highlighted is not None and st_jump.highlighted.id == "c:101:m:20"
 
     # Pressing L on a leaf keeps split-pane, focuses & transiently highlights canonical leaf
     st_leaf = BrowserState(root=course_node)

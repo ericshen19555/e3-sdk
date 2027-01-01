@@ -1850,6 +1850,7 @@ class BrowserState:
             anchor_hint = direct_jump.get("anchor")
             raw_focus_id = direct_jump.get("focus_id")
             raw_hl = direct_jump.get("highlight_ids")
+            enter_dest = "focus_id" in direct_jump
         else:
             entry_node = self.stack[ov_idx + 1].node
             base_jump = entry_node.meta.get("overview_jump")
@@ -1868,6 +1869,7 @@ class BrowserState:
             anchor_hint = base_jump.get("anchor")
             raw_focus_id = target.id if target is not None else None
             raw_hl = None
+            enter_dest = True
 
         anchor_idx: int | None = None
         if (
@@ -1915,9 +1917,9 @@ class BrowserState:
         self._save_cursor_memory(self.frame)
 
         dest = chain[-1]
-        is_dir_dest = dest.is_dir and dest.children_loader is not None
+        land_inside_dest = enter_dest and dest.is_dir and dest.children_loader is not None
         new_stack = list(self.stack[: anchor_idx + 1])
-        push_nodes = chain if is_dir_dest else chain[:-1]
+        push_nodes = chain if land_inside_dest else chain[:-1]
         if push_nodes:
             anchor_frame = _Frame(
                 node=anchor_node,
@@ -1927,6 +1929,13 @@ class BrowserState:
             )
             new_stack[anchor_idx] = anchor_frame
             self._save_cursor_memory(anchor_frame)
+        else:
+            new_stack[anchor_idx] = _Frame(
+                node=anchor_node,
+                cursor=step_positions[0],
+                scroll=0,
+                anchor_id=dest.id,
+            )
         for idx, node in enumerate(push_nodes):
             if idx < len(push_nodes) - 1:
                 parent_frame = _Frame(
@@ -1953,7 +1962,7 @@ class BrowserState:
 
         if isinstance(raw_hl, Sequence) and not isinstance(raw_hl, (str, bytes)) and raw_hl:
             hl_ids = frozenset(str(x) for x in raw_hl)
-        elif not is_dir_dest:
+        elif not land_inside_dest:
             hl_ids = frozenset({dest.id})
         else:
             hl_ids = frozenset()
@@ -1968,7 +1977,7 @@ class BrowserState:
         focus_id = (
             str(raw_focus_id)
             if raw_focus_id
-            else (dest.id if not is_dir_dest else None)
+            else (dest.id if not land_inside_dest else None)
         )
         if focus_id is not None:
             self.frame.anchor_id = focus_id
