@@ -1138,8 +1138,34 @@ def build_confirm_overlay_lines(
     exist_mode = "Skip" if confirm.skip_existing else "Overwrite"
     copy_mode = "On" if confirm.copy_on_download else "Off"
     open_mode = "On" if confirm.open_on_download else "Off"
-    opts_text = f"Options:      [o] Existing: {exist_mode}   [c] Copy: {copy_mode}   [x] Open: {open_mode}"
-    lines.append(truncate_cells(opts_text, inner_w))
+    opts_prefix = "Options:      "
+    opts_rest = f"[o] Existing: {exist_mode}   [c] Copy: {copy_mode}   [x] Open: {open_mode}"
+    opts_plain = opts_prefix + opts_rest
+    if display_width(opts_plain) <= inner_w:
+        exist_st = _THEME.text_muted if confirm.skip_existing else _THEME.status_warning_strong
+        copy_st = _THEME.status_success if confirm.copy_on_download else _THEME.text_muted
+        open_st = _THEME.status_success if confirm.open_on_download else _THEME.text_muted
+        opts_line = (
+            style(opts_prefix, _THEME.status_info_strong)
+            + style("[o]", _THEME.text_muted)
+            + " Existing: "
+            + style(exist_mode, exist_st)
+            + "   "
+            + style("[c]", _THEME.text_muted)
+            + " Copy: "
+            + style(copy_mode, copy_st)
+            + "   "
+            + style("[x]", _THEME.text_muted)
+            + " Open: "
+            + style(open_mode, open_st)
+        )
+    elif inner_w > display_width(opts_prefix):
+        opts_line = style(opts_prefix, _THEME.status_info_strong) + truncate_cells(
+            opts_rest, inner_w - display_width(opts_prefix)
+        )
+    else:
+        opts_line = truncate_cells(opts_plain, inner_w)
+    lines.append(opts_line)
 
     remote_bytes = sum(dl.expected_size for dl in plan.downloads if dl.expected_size)
     existing_count = sum(1 for dl in plan.downloads if would_skip_existing(dl))

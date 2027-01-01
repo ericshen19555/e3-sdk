@@ -4768,3 +4768,20 @@ def test_left_pane_folder_badge_and_prefix_coloring():
     frame = _cli_browser._render_frame(state, console, size=(cols, lines))
     grid = _apply_ansi_to_grid(frame, cols, lines)
     _assert_frame_borders(grid, cols, lines, dual=True)
+
+
+def test_help_overlay_styled_headers_and_keys_within_frame():
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    root = VfsNode(id="r:help", label="root", kind="dir", is_dir=True, children_loader=lambda: [])
+    state = BrowserState(root=root)
+    state.show_help = True
+    cols, lines = 80, 26
+    console = Console(width=cols, height=lines, force_terminal=True, color_system="truecolor")
+    frame = _cli_browser._render_frame(state, console, size=(cols, lines))
+    assert "\x1b[1;36mNavigation\x1b[0m" in frame
+    assert "\x1b[1;36m  g / G\x1b[0m" in frame
+    grid = _apply_ansi_to_grid(frame, cols, lines)
+    _assert_frame_borders(grid, cols, lines, dual=False)

@@ -554,3 +554,57 @@ def test_downloads_overlay_left_right_and_enter_actions(
         assert job.job_id == 1
     finally:
         mgr.close()
+
+
+def test_confirm_overlay_options_styling_and_narrow_width(tmp_path: Path) -> None:
+    confirm = DownloadConfirmState(
+        label="Notes",
+        targets=(),
+        used_selection=False,
+        selected_ids=frozenset(),
+        output_dir=tmp_path,
+        planning=False,
+        skip_existing=False,
+        copy_on_download=True,
+        open_on_download=False,
+        plan=ExportPlan(
+            downloads=[DownloadTask(url="https://x/n.pdf", dest_path=tmp_path / "n.pdf", expected_size=10)]
+        ),
+    )
+    styled_calls: list[tuple[str, str]] = []
+
+    def _rec_style(text: str, st: str) -> str:
+        styled_calls.append((text, st))
+        return f"<{st}>{text}</{st}>"
+
+    _, lines, _ = build_confirm_overlay_lines(confirm, 80, 15, "⠋", style=_rec_style)
+    opts_line = next(ln for ln in lines if "Options:" in ln)
+    assert "<bold cyan>Options:      </bold cyan>" in opts_line
+    assert "<bold yellow>Overwrite</bold yellow>" in opts_line
+    assert "<green>On</green>" in opts_line
+    assert "<dim>Off</dim>" in opts_line
+
+    # Narrow terminal truncates cleanly without crashing
+    _, narrow_lines, _ = build_confirm_overlay_lines(confirm, 30, 15, "⠋", style=_rec_style)
+    assert any("Options:" in ln for ln in narrow_lines)
+
+
+def test_run_download_action_no_markup_leak(tmp_path: Path, monkeypatch) -> None:
+    import io
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_vfs import ExportPlan
+
+    buf = io.StringIO()
+    console = Console(file=buf, markup=False, force_terminal=True, color_system="truecolor")
+    node = VfsNode(id="f1", label="doc.pdf", kind="file", badge="PDF")
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [node])
+    state = BrowserState(root=root, output_dir=tmp_path)
+
+    monkeypatch.setattr(_cli_browser, "_prompt_output_dir", lambda _d: tmp_path)
+    monkeypatch.setattr(_cli_browser, "collect_export_plan", lambda _t, _o: ExportPlan())
+    _cli_browser._run_download_action(client=None, state=state, batch=False, console=console)  # type: ignore[arg-type]
+    output = buf.getvalue()
+    assert "[cyan]" not in output
+    assert "Planning download for doc.pdf..." in output

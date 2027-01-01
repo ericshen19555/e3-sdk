@@ -109,6 +109,7 @@ if HAS_RICH:
     from rich.segment import Segment
     from rich.style import Style
     from rich.syntax import Syntax
+    from rich.text import Text
 
     class _CompactHeading(Heading):
         """Left-aligned compact Markdown heading that avoids oversized H1 boxes."""
@@ -2460,6 +2461,34 @@ def _help_text() -> str:
     )
 
 
+def _render_help_lines(width: int, console: Console) -> list[str]:
+    """Render help overlay lines with styled section headers and keybinding labels."""
+    out: list[str] = []
+    for raw in _help_text().splitlines():
+        if not raw.strip():
+            out.append("")
+            continue
+        if not raw[0].isspace():
+            out.append(_style_str(_truncate_cells(raw, width), _THEME.status_info_strong, console))
+            continue
+        match = re.match(r"^(\s+\S.*?)(\s{2,})(.+)$", raw)
+        if match is None:
+            out.extend(_wrap_visual_lines(raw, width))
+            continue
+        key_part, sep_part, desc_part = match.groups()
+        lead_w = _display_width(key_part) + _display_width(sep_part)
+        if lead_w >= width - 4:
+            out.extend(_wrap_visual_lines(raw, width))
+            continue
+        wrapped_desc = _wrap_visual_lines(desc_part, max(4, width - lead_w))
+        styled_key = _style_str(key_part, _THEME.status_info_strong, console)
+        out.append(styled_key + sep_part + wrapped_desc[0])
+        indent = " " * lead_w
+        for cont in wrapped_desc[1:]:
+            out.append(indent + cont)
+    return out
+
+
 def _should_render_markdown(node: VfsNode, text: str) -> bool:
     """Return True when *text* for *node* should be rendered as Markdown."""
     stripped = text.lstrip()
@@ -3779,7 +3808,7 @@ def _build_frame_rows(
 
     # Body
     if state.show_help:
-        help_lines = _wrap_visual_lines(_help_text(), _content_budget(term_w))[:inner_h]
+        help_lines = _render_help_lines(_content_budget(term_w), console)[:inner_h]
         rows.append(
             f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
             + _box_top_row(
@@ -5034,7 +5063,7 @@ def _run_download_action(
         return
     state.output_dir = out_dir
 
-    console.print(f"[cyan]Planning download for {label}...[/cyan]")
+    console.print(Text(f"Planning download for {label}...", style=_THEME.status_info))
     plan = collect_export_plan(targets, out_dir)
     if not plan.downloads and not plan.generated:
         msg = "Nothing downloadable selected."

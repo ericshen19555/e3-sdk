@@ -244,3 +244,66 @@ def test_default_theme_avoids_white_foregrounds():
         val = str(getattr(DEFAULT_THEME, f.name))
         fg = val.split(" on ", 1)[0]
         assert "white" not in fg.split(), f"{f.name} uses white foreground: {val!r}"
+
+
+def test_render_assignments_and_mail_semantic_coloring(monkeypatch):
+    import io
+    from types import SimpleNamespace
+
+    import pytest
+    from e3_sdk import _cli_ui
+
+    pytest.importorskip("rich")
+    from rich.console import Console
+
+    class TtyBuffer(io.StringIO):
+        def isatty(self):
+            return True
+
+    # Rich TTY mode emits semantic ANSI styles
+    buf = TtyBuffer()
+    monkeypatch.setattr(_cli_ui.sys, "stdout", buf)
+    monkeypatch.setattr(_cli_ui, "HAS_RICH", True)
+    monkeypatch.setattr(
+        _cli_ui,
+        "Console",
+        lambda *args, **kwargs: Console(file=buf, force_terminal=True, color_system="truecolor", width=120),
+    )
+    _cli_ui.render_assignments(
+        [{"state": "LATE", "duedate": 1700000000, "is_late": True, "grade_for_display": "-", "name": "HW1"}],
+        course_id=1,
+        course_name="CS101",
+    )
+    out = buf.getvalue()
+    assert "\x1b[1;31mLATE" in out
+    assert "\x1b[1;31myes" in out
+
+    buf_mail = TtyBuffer()
+    monkeypatch.setattr(_cli_ui.sys, "stdout", buf_mail)
+    monkeypatch.setattr(
+        _cli_ui,
+        "Console",
+        lambda *args, **kwargs: Console(file=buf_mail, force_terminal=True, color_system="truecolor", width=120),
+    )
+    msg = SimpleNamespace(
+        unread=True,
+        course=SimpleNamespace(shortname="CS101"),
+        sender=SimpleNamespace(fullname="Prof"),
+        subject="Hello",
+        attachments=0,
+        time=1700000000,
+    )
+    _cli_ui.render_mail({"folder": "inbox", "messages": [msg]})
+    mail_out = buf_mail.getvalue()
+    assert "\x1b[1;33munread" in mail_out
+
+    # Non-TTY stays plain text without ANSI escapes
+    plain_buf = io.StringIO()
+    monkeypatch.setattr(_cli_ui.sys, "stdout", plain_buf)
+    _cli_ui.render_assignments(
+        [{"state": "LATE", "duedate": 1700000000, "is_late": True, "grade_for_display": "-", "name": "HW1"}],
+        course_id=1,
+        course_name="CS101",
+    )
+    assert "\x1b[" not in plain_buf.getvalue()
+    assert "LATE" in plain_buf.getvalue()

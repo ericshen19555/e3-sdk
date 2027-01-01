@@ -82,13 +82,34 @@ def render_message(
         print(prefix + message, file=stream)
 
 
-def _table(title: str, columns: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
+def _table(title: str, columns: Sequence[str], rows: Sequence[Sequence[str | Text]]) -> None:
     table = Table(title=Text(title), header_style=_THEME.table_header)
     for column in columns:
         table.add_column(column)
     for row in rows:
-        table.add_row(*(Text(str(value)) for value in row))
+        table.add_row(*(value if isinstance(value, Text) else Text(str(value)) for value in row))
     Console().print(table)
+
+
+def _status_text(label: str, style: str | None) -> Text:
+    return Text(label, style=style) if style else Text(label)
+
+
+def _state_style(state: str) -> str | None:
+    key = state.strip().upper()
+    if key == "LATE":
+        return _THEME.status_error_strong
+    if key in ("TODO", "UPCOMING"):
+        return _THEME.status_warning
+    if key in ("GRADED", "SUBMITTED"):
+        return _THEME.status_success
+    if key == "CLOSED":
+        return _THEME.text_muted
+    return None
+
+
+def _bool_style(flag: bool, *, yes_style: str) -> str:
+    return yes_style if flag else _THEME.text_muted
 
 
 def render_sites(sites: Sequence[Any]) -> None:
@@ -127,7 +148,9 @@ def render_mail(result: dict[str, Any]) -> None:
     title += ")"
     if _can_rich_tty():
         _table(title, ("State", "Course", "Sender", "Subject", "Time"), [
-            ("unread" if m.unread else "read", m.course.shortname or "-",
+            (_status_text("unread" if m.unread else "read",
+                          _THEME.status_warning_strong if m.unread else _THEME.text_muted),
+             m.course.shortname or "-",
              m.sender.fullname or "-", m.subject + (f" (attachments: {m.attachments})" if m.attachments else ""),
              _fmt_ts(m.time)) for m in messages
         ])
@@ -366,10 +389,25 @@ def render_assignments(
         ))
     label = course_name or str(course_id)
     if _can_rich_tty():
+        styled_rows: list[tuple[str | Text, ...]] = []
+        for assign in assignments:
+            state_str = str(assign.get("state") or "-")
+            is_late = bool(assign.get("is_late"))
+            due = _fmt_ts(assign.get("duedate"))
+            if assign.get("due_is_midnight"):
+                due += " *"
+            styled_rows.append((
+                _status_text(state_str, _state_style(state_str)),
+                due,
+                _status_text("yes" if is_late else "no",
+                             _bool_style(is_late, yes_style=_THEME.status_error_strong)),
+                str(assign.get("grade_for_display") or "-"),
+                str(assign.get("name") or "-"),
+            ))
         _table(
-            f"Assignments — {label} ({len(rows)})",
+            f"Assignments — {label} ({len(styled_rows)})",
             ("State", "Due", "Late", "Grade", "Name"),
-            rows,
+            styled_rows,
         )
     else:
         for state, due, late, grade, name in rows:
@@ -395,10 +433,14 @@ def render_quizzes(
         ))
     label = course_name or str(course_id)
     if _can_rich_tty():
+        styled_rows: list[tuple[str | Text, ...]] = [
+            (_status_text(state, _state_style(state)), opened, closed, attempts, grade, name)
+            for state, opened, closed, attempts, grade, name in rows
+        ]
         _table(
-            f"Quizzes — {label} ({len(rows)})",
+            f"Quizzes — {label} ({len(styled_rows)})",
             ("State", "Open", "Close", "Attempts", "Grade", "Name"),
-            rows,
+            styled_rows,
         )
     else:
         for state, opened, closed, attempts, grade, name in rows:
@@ -462,7 +504,13 @@ def render_grades_overview(
             str(entry.get("rank") if entry.get("rank") is not None else "-"),
         ))
     if _can_rich_tty():
-        _table(f"Grade Overview ({len(rows)})", ("Course", "Grade", "Graded", "Rank"), rows)
+        styled_rows: list[tuple[str | Text, ...]] = [
+            (course_label, grade,
+             _status_text(graded, _bool_style(graded == "yes", yes_style=_THEME.status_success)),
+             rank)
+            for course_label, grade, graded, rank in rows
+        ]
+        _table(f"Grade Overview ({len(styled_rows)})", ("Course", "Grade", "Graded", "Rank"), styled_rows)
     else:
         for course_label, grade, graded, rank in rows:
             print(f"{course_label:<28} grade={grade:<12} graded={graded:<3} rank={rank}")
@@ -559,10 +607,18 @@ def render_teaching_submissions(
     course_label = course_name or str(bundle.get("course_id"))
     assign_label = assign_name or str(bundle.get("assign_id"))
     if _can_rich_tty():
+        styled_rows: list[tuple[str | Text, ...]] = [
+            (sid, name,
+             _status_text(submitted, _bool_style(submitted == "yes", yes_style=_THEME.status_success)),
+             _status_text(graded, _bool_style(graded == "yes", yes_style=_THEME.status_success)),
+             grade_str,
+             _status_text(outside, _bool_style(outside == "yes", yes_style=_THEME.status_warning)))
+            for sid, name, submitted, graded, grade_str, outside in rows
+        ]
         _table(
-            f"Submissions — {course_label} / {assign_label} ({len(rows)})",
+            f"Submissions — {course_label} / {assign_label} ({len(styled_rows)})",
             ("Student ID", "Name", "Submitted", "Graded", "Grade", "Outside"),
-            rows,
+            styled_rows,
         )
     else:
         for sid, name, submitted, graded, grade_str, outside in rows:
@@ -605,7 +661,7 @@ def run_archive_with_ui(
                 overall.update(course_task, total=int(ev["total"]), description="Syncing courses")
             elif kind == "course_skip":
                 overall.advance(course_task)
-                console.print(f"skip  {ev['course']} (no updates)")
+                console.print(Text(f"skip  {ev['course']} (no updates)", style=_THEME.text_muted))
             elif kind == "course_start":
                 current_course = str(ev["course"])
                 overall.update(course_task, description=current_course)
@@ -613,7 +669,7 @@ def run_archive_with_ui(
                 overall.update(course_task, description=f"{current_course} ({ev['stage']})")
             elif kind == "course_done":
                 overall.advance(course_task)
-                console.print(f"✓  {ev['course']}")
+                console.print(Text("✓  ", style=_THEME.status_success_strong) + Text(str(ev["course"])))
             elif kind == "git_start":
                 overall.update(course_task, description=f"Committing to Git ({ev['count']} batches)")
             elif kind == "download":
