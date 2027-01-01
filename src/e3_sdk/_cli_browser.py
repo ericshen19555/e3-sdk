@@ -2942,6 +2942,91 @@ def _format_row_metadata(
     return " ".join(chosen[f] for f in _CANONICAL_META_ORDER if f in chosen)
 
 
+_STATUS_BADGE_STYLES: dict[str, str] = {
+    "LATE": _THEME.status_error_strong,
+    "OVERDUE": _THEME.status_error_strong,
+    "MISSING": _THEME.status_error_strong,
+    "TODO": _THEME.status_warning,
+    "UPCOMING": _THEME.status_warning,
+    "UNREAD": _THEME.status_warning,
+    "DEADLINE": _THEME.status_warning,
+    "DUE": _THEME.status_warning,
+    "INPROGRESS": _THEME.status_warning,
+    "GRADING": _THEME.status_warning,
+    "GRADINGDUE": _THEME.status_warning,
+    "GRADED": _THEME.status_success,
+    "SUBMITTED": _THEME.status_success,
+    "FINISHED": _THEME.status_success,
+    "CLOSED": _THEME.text_muted,
+    "ABANDONED": _THEME.text_muted,
+    "READ": _THEME.text_muted,
+    "SKIP": _THEME.text_muted,
+}
+
+
+def _status_badge_style(kind: str, raw_badge: str) -> str | None:
+    """Return a semantic style token for known enum status badges (and supervideo SKIP)."""
+    badge_key = raw_badge.strip().upper()
+    if not badge_key:
+        return None
+    policy = _META_POLICIES.get(kind)
+    if (policy is not None and policy.enum_badges) or (kind == "supervideo" and badge_key == "SKIP"):
+        return _STATUS_BADGE_STYLES.get(badge_key)
+    return None
+
+
+def _style_row_metadata(
+    node: VfsNode,
+    info_str: str,
+    base_style: str,
+    console: Console,
+) -> str:
+    """Style row metadata, tinting only a verified leading status badge token."""
+    if not info_str:
+        return ""
+    raw_badge = (node.badge or "").strip().upper()
+    badge_st = _status_badge_style(node.kind, raw_badge)
+    if badge_st is not None:
+        first, sep, rest = info_str.partition(" ")
+        expected: set[str] = {raw_badge}
+        rule = _STATUS_BADGE_RULES.get(node.kind, {}).get(raw_badge)
+        if rule is not None and rule.short:
+            expected.add(rule.short.upper())
+        if first.upper() in expected:
+            effective_badge_st = (
+                base_style
+                if (
+                    base_style == _THEME.item_upcoming_meta
+                    and badge_st != _THEME.status_error_strong
+                )
+                else badge_st
+            )
+            styled_first = _style_str(first, effective_badge_st, console)
+            if sep:
+                return styled_first + _style_str(sep + rest, base_style, console)
+            return styled_first
+    return _style_str(info_str, base_style, console)
+
+
+def _style_name_with_prefix(
+    name_str: str,
+    has_prefix: bool,
+    name_style: str,
+    prefix_style: str,
+    console: Console,
+) -> str:
+    """Tint a leading ``[prefix]`` token separately from the item label when requested."""
+    if has_prefix and name_str.startswith("["):
+        end_idx = name_str.find("] ")
+        if end_idx > 0:
+            bracket_part = name_str[: end_idx + 1]
+            rest = name_str[end_idx + 1 :]
+            return _style_str(bracket_part, prefix_style, console) + _style_str(
+                rest, name_style, console
+            )
+    return _style_str(name_str, name_style, console)
+
+
 def _format_list_row(
     node: VfsNode,
     *,
@@ -3009,15 +3094,17 @@ def _format_preview_list_row(
         if child.is_dir
         else (_THEME.text_disabled if not child.downloadable else _THEME.text_default)
     )
+    use_prefix_style = bool(course_prefix) and child.downloadable
+    prefix_style = _THEME.item_prefix_cursor if child.is_dir else _THEME.item_prefix
     parts: list[str] = []
     if prefix:
         parts.append(_style_str(prefix, _THEME.text_muted, console))
-    parts.append(_style_str(name_str, left_style, console))
+    parts.append(_style_name_with_prefix(name_str, use_prefix_style, left_style, prefix_style, console))
     if info_str:
         left_w = prefix_w + _display_width(name_str)
         pad = max(1, width - left_w - info_w)
         parts.append(" " * pad)
-        parts.append(_style_str(info_str, info_style, console))
+        parts.append(_style_row_metadata(child, info_str, info_style, console))
     return "".join(parts)
 
 
@@ -4226,8 +4313,29 @@ def _build_frame_rows(
                             else (
                                 _THEME.item_highlight_cursor
                                 if is_hl
-                                else (_THEME.text_disabled_cursor if not node.downloadable else _THEME.text_strong)
+                                else (
+                                    _THEME.item_dir_cursor
+                                    if node.is_dir
+                                    else (
+                                        _THEME.text_disabled_cursor
+                                        if not node.downloadable
+                                        else _THEME.text_strong
+                                    )
+                                )
                             )
+                        )
+                        use_prefix_style = (
+                            bool(_node_prefix(node))
+                            and not is_sel
+                            and not is_hl
+                            and node.downloadable
+                        )
+                        styled_name = _style_name_with_prefix(
+                            name_str,
+                            use_prefix_style,
+                            cur_name_style,
+                            _THEME.item_prefix_cursor,
+                            console,
                         )
                         parts.append(f"\x1b[{r};3H{_style_str('▎', _THEME.cursor_browse, console)}")
                         if chk:
@@ -4239,12 +4347,10 @@ def _build_frame_rows(
                             parts.append(
                                 f"\x1b[{r};4H{_style_str(chk, cur_chk_style, console)}"
                                 " "
-                                f"{_style_str(name_str, cur_name_style, console)}"
+                                f"{styled_name}"
                             )
                         else:
-                            parts.append(
-                                f"\x1b[{r};4H{_style_str(name_str, cur_name_style, console)}"
-                            )
+                            parts.append(f"\x1b[{r};4H{styled_name}")
                         if info_str:
                             cur_info_style = (
                                 _THEME.item_upcoming_meta
@@ -4252,15 +4358,14 @@ def _build_frame_rows(
                                 else _THEME.text_default
                             )
                             info_col = max(4, left_w - 1 - _display_width(info_str))
+                            styled_info = _style_row_metadata(node, info_str, cur_info_style, console)
                             if info_col > 4:
                                 parts.append(
-                                    f"\x1b[{r};{info_col - 1}H\x1b[0m\x1b[K "
-                                    + _style_str(info_str, cur_info_style, console)
+                                    f"\x1b[{r};{info_col - 1}H\x1b[0m\x1b[K {styled_info}"
                                 )
                             else:
                                 parts.append(
-                                    f"\x1b[{r};{info_col}H\x1b[0m\x1b[K"
-                                    + _style_str(info_str, cur_info_style, console)
+                                    f"\x1b[{r};{info_col}H\x1b[0m\x1b[K{styled_info}"
                                 )
                     else:
                         if is_hl:
@@ -4276,19 +4381,38 @@ def _build_frame_rows(
                             else (
                                 _THEME.item_highlight
                                 if is_hl
-                                else (_THEME.text_disabled if not node.downloadable else _THEME.text_default)
+                                else (
+                                    _THEME.item_dir
+                                    if node.is_dir
+                                    else (
+                                        _THEME.text_disabled
+                                        if not node.downloadable
+                                        else _THEME.text_default
+                                    )
+                                )
                             )
+                        )
+                        use_prefix_style = (
+                            bool(_node_prefix(node))
+                            and not is_sel
+                            and not is_hl
+                            and node.downloadable
+                        )
+                        styled_name = _style_name_with_prefix(
+                            name_str,
+                            use_prefix_style,
+                            name_style,
+                            _THEME.item_prefix,
+                            console,
                         )
                         if chk:
                             parts.append(
                                 f"\x1b[{r};4H{_style_str(chk, chk_style, console)}"
                                 " "
-                                f"{_style_str(name_str, name_style, console)}"
+                                f"{styled_name}"
                             )
                         else:
-                            parts.append(
-                                f"\x1b[{r};4H{_style_str(name_str, name_style, console)}"
-                            )
+                            parts.append(f"\x1b[{r};4H{styled_name}")
                         if info_str:
                             row_info_style = (
                                 _THEME.item_upcoming_meta
@@ -4296,15 +4420,14 @@ def _build_frame_rows(
                                 else _THEME.text_muted
                             )
                             info_col = max(4, left_w - 1 - _display_width(info_str))
+                            styled_info = _style_row_metadata(node, info_str, row_info_style, console)
                             if info_col > 4:
                                 parts.append(
-                                    f"\x1b[{r};{info_col - 1}H\x1b[0m\x1b[K "
-                                    + _style_str(info_str, row_info_style, console)
+                                    f"\x1b[{r};{info_col - 1}H\x1b[0m\x1b[K {styled_info}"
                                 )
                             else:
                                 parts.append(
-                                    f"\x1b[{r};{info_col}H\x1b[0m\x1b[K"
-                                    + _style_str(info_str, row_info_style, console)
+                                    f"\x1b[{r};{info_col}H\x1b[0m\x1b[K{styled_info}"
                                 )
 
                 # Isolation barrier: wipe left spillover before painting left right-border.

@@ -4673,3 +4673,98 @@ def test_dir_preview_header_links_extracted_and_focusable():
     plain = ansi_re.sub("", "\n".join(rows))
     assert "[1/1] [E3]" in plain
     assert "e3.nycu.edu.tw" in plain
+
+
+def test_left_pane_folder_badge_and_prefix_coloring():
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    dir_node = VfsNode(id="d1", label="Lectures", kind="folder", is_dir=True, badge="3")
+    late_assign = VfsNode(
+        id="a1",
+        label="HW1",
+        kind="assignment",
+        badge="LATE",
+        timestamp=1700000000,
+        meta={"prefix": "CS101"},
+    )
+    graded_assign = VfsNode(
+        id="a2",
+        label="HW2",
+        kind="assignment",
+        badge="GRADED",
+        timestamp=1700000000,
+        meta={"prefix": "CS101"},
+    )
+    todo_assign = VfsNode(
+        id="a3",
+        label="HW3",
+        kind="assignment",
+        badge="TODO",
+        timestamp=1700000000,
+        meta={"overview_bucket": "upcoming"},
+    )
+    unread_mail = VfsNode(
+        id="m1",
+        label="Welcome",
+        kind="mail",
+        badge="UNREAD",
+        timestamp=1700000000,
+    )
+    root = VfsNode(
+        id="r:colors",
+        label="root",
+        kind="dir",
+        is_dir=True,
+        children_loader=lambda: [dir_node, late_assign, graded_assign, todo_assign, unread_mail],
+    )
+    state = BrowserState(root=root)
+    console = Console(width=100, height=20, force_terminal=True, color_system="truecolor")
+
+    def _left_row(rows_list: list[str], needle: str) -> str:
+        # Match left pane only (columns before right pane x=46) so preview markdown does not shadow rows.
+        return next(r for r in rows_list if ";46H" in r and needle in r.split(";46H", 1)[0])
+
+    # Cursor on folder -> bold cyan
+    rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    dir_row_cur = _left_row(rows, "Lectures/")
+    assert "\x1b[1;36mLectures/\x1b[0m" in dir_row_cur
+
+    # Move cursor off folder -> cyan; check semantic badges & [prefix]
+    state.move(1)
+    rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    dir_row = _left_row(rows, "Lectures/")
+    late_row = _left_row(rows, "HW1")
+    graded_row = _left_row(rows, "HW2")
+    todo_row = _left_row(rows, "HW3")
+    mail_row = _left_row(rows, "Welcome")
+    assert "\x1b[36mLectures/\x1b[0m" in dir_row
+    assert "\x1b[1;31mLATE\x1b[0m" in late_row
+    assert "\x1b[1;36m[CS101]\x1b[0m" in late_row  # cursor row prefix
+    assert "\x1b[32mGRADED\x1b[0m" in graded_row
+    assert "\x1b[36m[CS101]\x1b[0m" in graded_row  # non-cursor row prefix
+    assert "\x1b[33mTODO\x1b[0m" in todo_row
+    assert "\x1b[33mUNREAD\x1b[0m" in mail_row
+
+    # Selection green & highlight yellow override folder cyan
+    state.selected[dir_node.id] = dir_node
+    rows_sel, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    dir_row_sel = _left_row(rows_sel, "Lectures/")
+    assert "\x1b[32mLectures/\x1b[0m" in dir_row_sel
+    state.selected.clear()
+    state.frame.highlight_ids = frozenset({dir_node.id})
+    rows_hl, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    dir_row_hl = _left_row(rows_hl, "Lectures/")
+    assert "\x1b[33mLectures/\x1b[0m" in dir_row_hl
+
+    # Tight width where badge is dropped must NOT mis-color the remaining date
+    styled_tight = _cli_browser._style_row_metadata(late_assign, "11-15", "dim", console)
+    assert "\x1b[1;31m" not in styled_tight
+    assert "\x1b[2m11-15\x1b[0m" in styled_tight
+
+    # Grid border alignment stays exact with styled prefixes and badges
+    cols, lines = 100, 20
+    frame = _cli_browser._render_frame(state, console, size=(cols, lines))
+    grid = _apply_ansi_to_grid(frame, cols, lines)
+    _assert_frame_borders(grid, cols, lines, dual=True)
