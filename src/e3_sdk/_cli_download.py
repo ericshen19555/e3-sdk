@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from e3_sdk._cli_theme import DEFAULT_THEME as _THEME
 from e3_sdk._cli_vfs import (
     ExportPlan,
     ExportResult,
@@ -1015,19 +1016,19 @@ def format_download_header_badge(
             total_b = sum(v for v in tb_vals if v is not None)
             done_b = sum(j.bytes_done for j in active)
             pct = int(round(min(1.0, done_b / total_b) * 100))
-            return (f"[↓ {done}/{total} {pct}%]", "bold cyan")
-        return (f"[↓ {done}/{total}]", "bold cyan")
+            return (f"[↓ {done}/{total} {pct}%]", _THEME.status_info_strong)
+        return (f"[↓ {done}/{total}]", _THEME.status_info_strong)
 
     failed = [j for j in jobs if j.status == "failed"]
     if failed:
         err_count = sum(j.failed_files for j in failed) or len(failed)
-        return (f"[↓ {err_count} err]", "bold red")
+        return (f"[↓ {err_count} err]", _THEME.status_error_strong)
 
     if not seen:
         done_jobs = [j for j in jobs if j.status == "done"]
         if done_jobs:
             count = sum(j.done_files for j in done_jobs)
-            return (f"[↓ {count} done]", "bold green")
+            return (f"[↓ {count} done]", _THEME.status_success_strong)
     return None
 
 
@@ -1098,18 +1099,18 @@ def build_confirm_overlay_lines(
                     f"{spinner} Scanning {scan_target}... ({confirm.scanned_count} item(s) found)",
                     inner_w,
                 ),
-                "bold cyan",
+                _THEME.status_info_strong,
             ),
             "",
-            style(truncate_cells(f"Destination: {_shorten_home(confirm.output_dir)}", inner_w), "dim"),
+            style(truncate_cells(f"Destination: {_shorten_home(confirm.output_dir)}", inner_w), _THEME.text_muted),
         ]
         return title, lines[:inner_h], "[Esc] Cancel scan"
 
     if confirm.plan_error:
         lines = [
-            style(truncate_cells(f"Planning failed: {sanitize(confirm.plan_error)}", inner_w), "bold red"),
+            style(truncate_cells(f"Planning failed: {sanitize(confirm.plan_error)}", inner_w), _THEME.status_error_strong),
             "",
-            style("Press Esc to return to browser.", "dim"),
+            style("Press Esc to return to browser.", _THEME.text_muted),
         ]
         return title, lines[:inner_h], "[Esc] Close"
 
@@ -1118,18 +1119,18 @@ def build_confirm_overlay_lines(
 
     if confirm.editing_path:
         path_line = f"Destination: {sanitize(confirm.path_buffer)}_"
-        lines.append(style(truncate_cells(path_line, inner_w), "bold yellow"))
+        lines.append(style(truncate_cells(path_line, inner_w), _THEME.status_warning_strong))
         hint = confirm.path_hint or "Tab to complete directory · Enter to apply · Esc to cancel"
-        lines.append(style(truncate_cells(f"  {sanitize(hint)}", inner_w), "dim"))
+        lines.append(style(truncate_cells(f"  {sanitize(hint)}", inner_w), _THEME.text_muted))
     else:
         dest_disp = sanitize(_shorten_home(confirm.output_dir))
         prefix = "Destination:  "
         suffix = "  [p] edit path"
         if display_width(prefix) + display_width(dest_disp) + display_width(suffix) <= inner_w:
             gap = inner_w - display_width(prefix) - display_width(dest_disp) - display_width(suffix)
-            dest_row = style(prefix, "bold cyan") + dest_disp + (" " * gap) + style(suffix, "dim")
+            dest_row = style(prefix, _THEME.status_info_strong) + dest_disp + (" " * gap) + style(suffix, _THEME.text_muted)
         else:
-            dest_row = style(prefix, "bold cyan") + truncate_cells(
+            dest_row = style(prefix, _THEME.status_info_strong) + truncate_cells(
                 dest_disp, max(4, inner_w - display_width(prefix))
             )
         lines.append(dest_row)
@@ -1157,14 +1158,14 @@ def build_confirm_overlay_lines(
     lines.append(
         style(
             truncate_cells(summary_text, inner_w),
-            "bold yellow" if not confirm.has_work else "white",
+            _THEME.status_warning_strong if not confirm.has_work else _THEME.text_default,
         )
     )
 
-    lines.append(style("─" * max(4, inner_w), "dim"))
+    lines.append(style("─" * max(4, inner_w), _THEME.text_muted))
 
     if not confirm.has_work and not plan.skipped:
-        lines.append(style("Nothing downloadable selected.", "bold yellow"))
+        lines.append(style("Nothing downloadable selected.", _THEME.status_warning_strong))
         return title, lines[:inner_h], "[Esc] Close"
 
     # Build item table rows
@@ -1174,16 +1175,16 @@ def build_confirm_overlay_lines(
         ext = dl.dest_path.suffix.lstrip(".").upper() or "FILE"
         if exists:
             status_lbl = "EXISTS" if confirm.skip_existing else "OVERWRITE"
-            st_style = "dim" if confirm.skip_existing else "bold yellow"
+            st_style = _THEME.text_muted if confirm.skip_existing else _THEME.status_warning_strong
         else:
             status_lbl = "NEW"
-            st_style = "green"
+            st_style = _THEME.status_success
         rows.append((sanitize(dl.dest_path.name), ext[:8], format_bytes(dl.expected_size), status_lbl, st_style))
     for gen in plan.generated:
         g_size = len(gen.content.encode("utf-8"))
-        rows.append((sanitize(gen.dest_path.name), "TEXT", format_bytes(g_size), "GEN", "cyan"))
+        rows.append((sanitize(gen.dest_path.name), "TEXT", format_bytes(g_size), "GEN", _THEME.status_info))
     for item in plan.skipped:
-        rows.append((sanitize(item), "N/A", "--", "SKIP", "dim"))
+        rows.append((sanitize(item), "N/A", "--", "SKIP", _THEME.text_muted))
 
     # Column widths
     status_w = 10
@@ -1198,7 +1199,7 @@ def build_confirm_overlay_lines(
         f"{'Size':>{size_w}}  "
         f"{_pad_to_width('Status', status_w, display_width)}"
     )
-    lines.append(style(truncate_cells(hdr, inner_w), "bold dim"))
+    lines.append(style(truncate_cells(hdr, inner_w), _THEME.text_muted_strong))
 
     list_avail = max(1, inner_h - len(lines))
     max_scroll = max(0, len(rows) - list_avail)
@@ -1214,7 +1215,7 @@ def build_confirm_overlay_lines(
         c_type = _pad_to_width(truncate_cells(ftype, type_w), type_w, display_width)
         c_size = f"{fsize:>{size_w}}"
         c_stat = _pad_to_width(st_lbl, status_w, display_width)
-        line_style = "dim" if st_lbl in ("EXISTS", "SKIP") else ""
+        line_style = _THEME.text_muted if st_lbl in ("EXISTS", "SKIP") else _THEME.text_default
         row_prefix = f"  {c_name} {c_type} {c_size}  "
         rendered = (style(row_prefix, line_style) if line_style else row_prefix) + style(c_stat, st_style)
         lines.append(rendered)
@@ -1222,9 +1223,9 @@ def build_confirm_overlay_lines(
     if reserve_more:
         remaining = len(rows) - (scroll + len(visible))
         if remaining > 0:
-            lines.append(style(f"  … (↑/↓ scroll, {remaining} more)", "dim"))
+            lines.append(style(f"  … (↑/↓ scroll, {remaining} more)", _THEME.text_muted))
         else:
-            lines.append(style(f"  … (↑/↓ scroll, {scroll} above)", "dim"))
+            lines.append(style(f"  … (↑/↓ scroll, {scroll} above)", _THEME.text_muted))
 
     if confirm.editing_path:
         hints = "[Tab] Complete dir · [Enter] Apply · [Esc] Cancel edit"
@@ -1283,9 +1284,9 @@ def build_downloads_overlay_lines(
 
     if not jobs:
         empty_lines = [
-            style("No downloads yet.", "bold"),
+            style("No downloads yet.", _THEME.text_strong),
             "",
-            style("Press d or D on any item or folder to start a background download.", "dim"),
+            style("Press d or D on any item or folder to start a background download.", _THEME.text_muted),
         ]
         return title, empty_lines[:inner_h], "[Esc/t] Close", 0, 0
 
@@ -1299,7 +1300,7 @@ def build_downloads_overlay_lines(
         clean_lbl = sanitize(active_job.label)
         dest_str = sanitize(_shorten_home(active_job.output_dir))
         hdr_line = f"{spinner} Active: {clean_lbl} → {dest_str}"
-        lines.append(style(truncate_cells(hdr_line, inner_w), "bold cyan"))
+        lines.append(style(truncate_cells(hdr_line, inner_w), _THEME.status_info_strong))
         frac = active_job.progress_fraction
         pct = int(round(frac * 100))
         bar_w = max(8, min(24, inner_w - 48))
@@ -1336,7 +1337,7 @@ def build_downloads_overlay_lines(
                 name_budget = max(8, inner_w - display_width(meta) - 4)
                 w_name = _pad_to_width(truncate_cells(sanitize(wf.name), name_budget), name_budget, display_width)
                 lines.append(truncate_cells(f"  {w_name}  {meta}", inner_w))
-        lines.append(style("─" * max(4, inner_w), "dim"))
+        lines.append(style("─" * max(4, inner_w), _THEME.text_muted))
 
     # Section 2: Scrollable Queue & History
     targets = flatten_download_rows(jobs)
@@ -1354,20 +1355,20 @@ def build_downloads_overlay_lines(
         target = targets[row_idx]
         job = job_map[target.job_id]
         is_cur = row_idx == clamped_cursor
-        marker = style("▎", "bold cyan") if is_cur else " "
+        marker = style("▎", _THEME.cursor_browse) if is_cur else " "
 
         if target.file_index is None:
             arrow = "▾" if job.expanded else "▸"
             if job.status == "running":
-                st_sym, st_style = spinner, "bold cyan"
+                st_sym, st_style = spinner, _THEME.status_info_strong
             elif job.status == "queued":
-                st_sym, st_style = "·", "dim"
+                st_sym, st_style = "·", _THEME.text_muted
             elif job.status == "done":
-                st_sym, st_style = "✓", "bold green"
+                st_sym, st_style = "✓", _THEME.status_success_strong
             elif job.status == "cancelled":
-                st_sym, st_style = "⊘", "bold yellow"
+                st_sym, st_style = "⊘", _THEME.status_warning_strong
             else:
-                st_sym, st_style = "✗", "bold red"
+                st_sym, st_style = "✗", _THEME.status_error_strong
             j_meta = f"{job.completed_files}/{job.total_files} · {job.status}"
             if job.failed_files:
                 j_meta += f" ({job.failed_files} err)"
@@ -1375,40 +1376,40 @@ def build_downloads_overlay_lines(
             title_part = f"{arrow} {st_sym} {sanitize(job.label)} → {dest_short}"
             max_title = max(8, inner_w - display_width(j_meta) - 4)
             t_disp = _pad_to_width(truncate_cells(title_part, max_title), max_title, display_width)
-            row_str = f"{marker} {style(t_disp, 'bold' if is_cur else '')}  {style(j_meta, st_style)}"
+            row_str = f"{marker} {style(t_disp, _THEME.text_strong if is_cur else _THEME.text_default)}  {style(j_meta, st_style)}"
             lines.append(row_str)
         else:
             entry = job.files[target.file_index]
             if entry.status == "done":
-                sym, st_style = "✓", "green"
+                sym, st_style = "✓", _THEME.status_success
                 tail = f"{format_bytes(entry.bytes_done)}  done"
             elif entry.status == "downloading":
-                sym, st_style = "↓", "cyan"
+                sym, st_style = "↓", _THEME.status_info
                 if entry.total_bytes and entry.total_bytes > 0:
                     epct = int(round(min(1.0, entry.bytes_done / entry.total_bytes) * 100))
                     tail = f"{epct}%  {format_bytes(entry.bytes_done)}/{format_bytes(entry.total_bytes)}"
                 else:
                     tail = format_bytes(entry.bytes_done)
             elif entry.status == "skipped":
-                sym, st_style = "↷", "dim"
+                sym, st_style = "↷", _THEME.text_muted
                 reason = entry.error or "existing"
                 tail = f"skipped ({reason})"
             elif entry.status == "cancelled":
-                sym, st_style = "⊘", "yellow"
+                sym, st_style = "⊘", _THEME.status_warning
                 tail = "cancelled"
             elif entry.status == "failed":
-                sym, st_style = "✗", "bold red"
+                sym, st_style = "✗", _THEME.status_error_strong
                 err = sanitize(entry.error or "error")
                 tail = f"{err}  [r] retry"
             else:
-                sym, st_style = "·", "dim"
+                sym, st_style = "·", _THEME.text_muted
                 tail = f"{format_bytes(entry.expected_size)}  queued"
 
             max_tail = max(12, inner_w // 2)
             tail_disp = truncate_cells(tail, max_tail)
             name_budget = max(8, inner_w - display_width(tail_disp) - 8)
             n_disp = _pad_to_width(truncate_cells(sanitize(entry.name), name_budget), name_budget, display_width)
-            name_style = "bold" if is_cur else ("dim" if entry.status == "skipped" else "")
+            name_style = _THEME.text_strong if is_cur else (_THEME.text_muted if entry.status == "skipped" else _THEME.text_default)
             lines.append(
                 f"{marker}   {style(sym, st_style)} {style(n_disp, name_style) if name_style else n_disp}  "
                 f"{style(tail_disp, st_style)}"

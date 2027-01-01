@@ -5,6 +5,7 @@ Optional terminal presentation layer for CLI commands and external archive runne
 ## Design Decisions & Trade-offs
 
 - **Optional Rich dependency**: Rich is loaded only when installed and used only on TTY streams; redirected output, machine-readable streams, and installations without the `[cli]` extra fall back to plain text.
+- **Shared semantic theme**: Consumes `DEFAULT_THEME` and `no_color_active()` from `_cli_theme` so color roles and `no-color.org` suppression semantics stay consistent across CLI and TUI output.
 - **Shared status renderer**: `render_message` centralizes success, note, warning, and error formatting so ANSI styling never leaks into non-TTY output while preserving stdout/stderr contracts.
 - **Lazy archive import**: The archive runner is imported only when the archive UI is invoked.
 - **Thread-safe live progress**: Live archive display writes to `stderr`, serializes events emitted concurrently by download workers, resets byte progress on retries, and preserves existing event callbacks.

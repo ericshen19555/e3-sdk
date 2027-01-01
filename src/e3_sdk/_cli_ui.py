@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import os
 import sys
 import threading
 from collections.abc import Sequence
@@ -15,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from e3_sdk.archive.exporter import ArchiveOptions, ArchiveReport
+from e3_sdk._cli_theme import DEFAULT_THEME as _THEME, no_color_active
 from e3_sdk.core.client import MoodleClient
 
 try:
@@ -64,10 +64,10 @@ def render_message(
     """Print a CLI status message, using color only on a Rich-capable TTY."""
     stream = file if file is not None else (sys.stdout if level == "success" else sys.stderr)
     styles = {
-        "success": "bold green",
-        "note": "cyan",
-        "warning": "bold yellow",
-        "error": "bold red",
+        "success": _THEME.status_success_strong,
+        "note": _THEME.status_info,
+        "warning": _THEME.status_warning_strong,
+        "error": _THEME.status_error_strong,
     }
     prefix = f"{level}: "
     if _can_rich_stream(stream):
@@ -76,16 +76,14 @@ def render_message(
             markup=False,
             highlight=False,
             force_terminal=True,
-            color_system=None
-            if "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb"
-            else "standard",
+            color_system=None if no_color_active() else "standard",
         ).print(Text(prefix, style=styles[level]) + Text(message))
     else:
         print(prefix + message, file=stream)
 
 
 def _table(title: str, columns: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
-    table = Table(title=Text(title), header_style="bold cyan")
+    table = Table(title=Text(title), header_style=_THEME.table_header)
     for column in columns:
         table.add_column(column)
     for row in rows:
@@ -203,21 +201,21 @@ def render_discussions(
             for disc in discussions:
                 line = Text()
                 ts = _fmt_date(disc.get("post_time") or disc.get("timestart") or disc.get("created"))
-                line.append(ts, style="yellow")
+                line.append(ts, style=_THEME.status_warning)
                 line.append(" ")
                 if show_course:
                     course = str(disc.get("course_name") or disc.get("course_id") or "-")
-                    line.append(f"[{course}]", style="cyan")
+                    line.append(f"[{course}]", style=_THEME.item_prefix)
                     line.append(" ")
                 if show_forum:
                     forum = str(disc.get("forum_name") or disc.get("forum_type") or "-")
-                    line.append(f"[{forum}]", style="magenta")
+                    line.append(f"[{forum}]", style=_THEME.item_forum)
                     line.append(" ")
                 subject = str(disc.get("subject") or disc.get("name") or "-")
                 line.append(subject)
                 author = _discussion_author(disc)
                 if author and author != "-":
-                    line.append(f" ({author})", style="dim")
+                    line.append(f" ({author})", style=_THEME.text_muted)
                 console.print(line)
         else:
             for disc in discussions:
@@ -287,7 +285,7 @@ def render_discussion_posts(posts: Sequence[dict[str, Any]], *, discussion_id: i
             depth = int(post.get("depth", 0) or 0)
             prefix = "  " * depth
             header = f"{prefix}{_discussion_author(post)} ({_fmt_ts(post.get('created') or post.get('timecreated'))})"
-            console.print(Text(header, style="bold cyan"))
+            console.print(Text(header, style=_THEME.status_info_strong))
             body = _plain_excerpt(str(post.get("message") or ""), limit=2000)
             if body:
                 console.print(Text(f"{prefix}{body}"))
@@ -427,7 +425,7 @@ def render_quiz_review(review: dict[str, Any], *, attempt_id: int) -> None:
         f"grade={grade if grade is not None else '-'}, questions={len(questions)}"
     )
     if _can_rich_tty():
-        Console().print(Panel.fit(Text(summary), title="Quiz Attempt Review", border_style="cyan"))
+        Console().print(Panel.fit(Text(summary), title="Quiz Attempt Review", border_style=_THEME.panel_border))
         rows = []
         for q in questions:
             rows.append((
@@ -641,7 +639,7 @@ def run_archive_with_ui(
 
     ui_options = replace(options, progress_callback=None, event_callback=combined_event)
     console.print(Panel.fit(Text(f"Source: {client.base_url}\nTarget: {options.output_dir}"),
-                            title="e3-sdk Archive Sync", border_style="cyan"))
+                            title="e3-sdk Archive Sync", border_style=_THEME.panel_border))
     with Live(Group(overall, downloads), console=console, refresh_per_second=10):
         return CourseArchiver(client, ui_options).run()
 
@@ -655,13 +653,14 @@ def render_archive_summary(report: ArchiveReport) -> None:
               f"commits={len(report.commits)}")
     else:
         table = Table(show_header=False, box=None, padding=(0, 2))
-        table.add_column("Metric", style="bold cyan")
+        table.add_column("Metric", style=_THEME.table_header)
         table.add_column("Value")
         table.add_row("Courses", f"{report.courses_processed} processed, {report.courses_skipped_unchanged} unchanged")
         table.add_row("Files", f"{report.files_downloaded} downloaded, {report.files_skipped} skipped, "
                       f"{report.files_failed} failed")
         table.add_row("Supervideo", f"{report.supervideos_skipped} skipped (no read-only URL)")
         table.add_row("Git commits", Text(f"{len(report.commits)} " + ", ".join(report.commits[:5])))
-        Console().print(Panel(table, title="Archive Summary", border_style="red" if report.files_failed else "green"))
+        Console().print(Panel(table, title="Archive Summary",
+                              border_style=_THEME.panel_border_err if report.files_failed else _THEME.panel_border_ok))
     for warning in report.warnings:
         render_message(warning, level="warning")

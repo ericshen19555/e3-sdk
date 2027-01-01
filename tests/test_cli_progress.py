@@ -223,3 +223,24 @@ def test_render_message_honors_no_color(monkeypatch):
     _cli_ui.render_message("check permissions", level="warning")
     assert "check permissions" in stream.getvalue()
     assert "\x1b[" not in stream.getvalue()
+
+
+def test_no_color_active_follows_spec():
+    from e3_sdk._cli_theme import no_color_active
+
+    assert no_color_active({}) is False
+    assert no_color_active({"NO_COLOR": ""}) is False
+    assert no_color_active({"NO_COLOR": "1"}) is True
+    assert no_color_active({"TERM": "dumb"}) is True
+    assert no_color_active({"TERM": "xterm-256color"}) is False
+
+
+def test_default_theme_avoids_white_foregrounds():
+    from dataclasses import fields
+
+    from e3_sdk._cli_theme import DEFAULT_THEME
+
+    for f in fields(DEFAULT_THEME):
+        val = str(getattr(DEFAULT_THEME, f.name))
+        fg = val.split(" on ", 1)[0]
+        assert "white" not in fg.split(), f"{f.name} uses white foreground: {val!r}"

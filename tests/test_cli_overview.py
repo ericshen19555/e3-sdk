@@ -490,12 +490,12 @@ def test_adaptive_overview_preview_heights_and_no_plus_one():
     assert len(lines_tall) <= 12
     assert lines_tall[1].startswith("[ASSIGN]")
 
-    # Color mode uses bold yellow for Upcoming rule, bold white for Recent rule, yellow metadata for Upcoming
+    # Color mode uses bold yellow for Upcoming rule, bold for Recent rule, yellow metadata for Upcoming
     color_console = Console(width=70, height=30, force_terminal=True, color_system="truecolor")
     color_lines = _render_dir_preview_lines(ov, upcoming + recent, 70, color_console, OrderedDict(), max_rows=12)
     assert "\x1b[1;33mUpcoming (5)\x1b[0m" in color_lines[0]
     assert "\x1b[33m" in color_lines[1]
-    assert "\x1b[1;37mRecent\x1b[0m" in "\n".join(color_lines)
+    assert "\x1b[1mRecent\x1b[0m" in "\n".join(color_lines)
 
     # Short height (5 <= H <= 8): Recent rule only (no top "Upcoming" header)
     lines_short = _render_dir_preview_lines(ov, upcoming + recent, 70, console, OrderedDict(), max_rows=6)

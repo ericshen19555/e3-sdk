@@ -78,6 +78,7 @@ from e3_sdk._cli_preview import (
     render_pdf_page_png,
 )
 from e3_sdk._cli_prompt import is_subsequence
+from e3_sdk._cli_theme import DEFAULT_THEME as _THEME
 from e3_sdk._cli_ui import HAS_RICH, render_message
 from e3_sdk._cli_vfs import (
     ExportResult,
@@ -114,12 +115,12 @@ if HAS_RICH:
 
         LEVEL_ALIGN = {f"h{i}": "left" for i in range(1, 7)}
         _STYLES: dict[str, str] = {
-            "h1": "bold cyan underline",
-            "h2": "bold cyan",
-            "h3": "bold",
-            "h4": "bold dim",
-            "h5": "dim",
-            "h6": "dim italic",
+            "h1": _THEME.md_h1,
+            "h2": _THEME.md_h2,
+            "h3": _THEME.md_h3,
+            "h4": _THEME.md_h4,
+            "h5": _THEME.md_h5,
+            "h6": _THEME.md_h6,
         }
 
         def __rich_console__(self, console: Console, options: Any) -> Any:
@@ -223,24 +224,24 @@ def _classify_url(url: str, base_url: str = "") -> tuple[str, str, bool]:
     parsed = urlsplit(clean)
     scheme = parsed.scheme.casefold()
     if scheme not in _ALLOWED_LINK_SCHEMES:
-        return ("[BLOCKED]", "bold red", False)
+        return ("[BLOCKED]", _THEME.url_danger, False)
     if scheme == "mailto":
-        return ("[MAIL]", "dim", True)
+        return ("[MAIL]", _THEME.url_mail, True)
     host = parsed.hostname
     if not host:
-        return ("[BLOCKED]", "bold red", False)
+        return ("[BLOCKED]", _THEME.url_danger, False)
     if scheme == "http":
-        return ("[HTTP]", "bold red", True)
+        return ("[HTTP]", _THEME.url_danger, True)
     base_host = (urlsplit(base_url.strip()).hostname or "").casefold() if base_url else ""
     host_cf = host.casefold()
     if base_host and host_cf == base_host:
-        return ("[E3]", "bold green", True)
+        return ("[E3]", _THEME.url_e3, True)
     try:
         ipaddress.ip_address(host)
-        return ("[WARN]", "bold red", True)
+        return ("[WARN]", _THEME.url_danger, True)
     except ValueError:
         pass
-    return ("[EXT]", "bold yellow", True)
+    return ("[EXT]", _THEME.url_ext, True)
 
 
 def _extract_links_from_segment_lines(
@@ -2629,7 +2630,7 @@ def _render_syntax_lines(
     syntax = Syntax(
         clean,
         lexer,
-        theme="ansi_dark",
+        theme=_THEME.syntax_theme,
         word_wrap=True,
         line_numbers=False,
         background_color="default",
@@ -2983,7 +2984,7 @@ def _format_preview_list_row(
     prefix: str,
     width: int,
     console: Console,
-    info_style: str = "dim",
+    info_style: str = _THEME.text_muted,
 ) -> str:
     """Format one single-line right-pane directory entry matching left-pane layout."""
     prefix_w = _display_width(prefix)
@@ -3003,10 +3004,14 @@ def _format_preview_list_row(
     name_budget = max(2, width - prefix_w - info_w - gap_min)
     name_str = _format_name_with_prefix(child.label, course_prefix, name_budget, suffix=suffix)
 
-    left_style = "bold cyan" if child.is_dir else ("dim" if not child.downloadable else "")
+    left_style = (
+        _THEME.item_dir_cursor
+        if child.is_dir
+        else (_THEME.text_disabled if not child.downloadable else _THEME.text_default)
+    )
     parts: list[str] = []
     if prefix:
-        parts.append(_style_str(prefix, "dim", console))
+        parts.append(_style_str(prefix, _THEME.text_muted, console))
     parts.append(_style_str(name_str, left_style, console))
     if info_str:
         left_w = prefix_w + _display_width(name_str)
@@ -3119,11 +3124,11 @@ def _build_dir_preview_content(
             if trimmed_segs:
                 if len(trimmed_segs) > max_header_lines:
                     trimmed_segs = trimmed_segs[: max(1, max_header_lines - 1)] + [
-                        [Segment("…", Style.parse("dim"))]
+                        [Segment("…", Style.parse(_THEME.text_muted))]
                     ]
                 header_segs = trimmed_segs
                 header_rows = len(header_segs) + 1
-                lines.append(_style_str("─" * max(4, width), "dim", console))
+                lines.append(_style_str("─" * max(4, width), _THEME.text_muted, console))
         except Exception:
             hdr_lines = _wrap_visual_lines(header_md, width)
             while hdr_lines and not hdr_lines[-1].strip():
@@ -3131,14 +3136,14 @@ def _build_dir_preview_content(
             if hdr_lines:
                 if len(hdr_lines) > max_header_lines:
                     hdr_lines = hdr_lines[: max(1, max_header_lines - 1)] + [
-                        _style_str("…", "dim", console)
+                        _style_str("…", _THEME.text_muted, console)
                     ]
                 lines.extend(hdr_lines)
-                lines.append(_style_str("─" * max(4, width), "dim", console))
+                lines.append(_style_str("─" * max(4, width), _THEME.text_muted, console))
                 header_rows = len(lines)
 
     if not children:
-        lines.append(_style_str("(empty)", "dim", console))
+        lines.append(_style_str("(empty)", _THEME.text_muted, console))
         return header_segs, lines
 
     grandkids_map: dict[int, list[VfsNode]] = {}
@@ -3160,7 +3165,7 @@ def _build_dir_preview_content(
         recent = [c for c in children if c.meta.get("overview_bucket") != "upcoming"]
         avail_rows = max(1, pane_rows - header_rows)
 
-        def _append_capped(items: Sequence[VfsNode], budget: int, *, info_style: str = "dim") -> None:
+        def _append_capped(items: Sequence[VfsNode], budget: int, *, info_style: str = _THEME.text_muted) -> None:
             if budget <= 0 or not items:
                 return
             if len(items) <= budget:
@@ -3180,7 +3185,7 @@ def _build_dir_preview_content(
                 )
             rem = len(items) - shown_count
             more_txt = _truncate_cells(f"… +{rem} more", width)
-            lines.append(_style_str(more_txt, "dim", console))
+            lines.append(_style_str(more_txt, _THEME.text_muted, console))
 
         def _section_rule(title: str, title_style: str) -> str:
             lead = "── "
@@ -3196,33 +3201,33 @@ def _build_dir_preview_content(
             else:
                 tail = ""
             return (
-                _style_str(lead, "dim", console)
+                _style_str(lead, _THEME.text_muted, console)
                 + _style_str(clean_title, title_style, console)
-                + (_style_str(tail, "dim", console) if tail else "")
+                + (_style_str(tail, _THEME.text_muted, console) if tail else "")
             )
 
         up_title = f"Upcoming ({len(upcoming)})"
         if not upcoming:
-            _append_capped(recent, avail_rows, info_style="dim")
+            _append_capped(recent, avail_rows, info_style=_THEME.text_muted)
         elif not recent:
             if avail_rows <= 4:
-                _append_capped(upcoming, avail_rows, info_style="yellow")
+                _append_capped(upcoming, avail_rows, info_style=_THEME.item_upcoming_meta)
             else:
-                lines.append(_section_rule(up_title, "bold yellow"))
-                _append_capped(upcoming, avail_rows - 1, info_style="yellow")
+                lines.append(_section_rule(up_title, _THEME.status_warning_strong))
+                _append_capped(upcoming, avail_rows - 1, info_style=_THEME.item_upcoming_meta)
         elif avail_rows <= 4:
             up_budget = min(len(upcoming), 1)
             rec_budget = avail_rows - up_budget
-            _append_capped(upcoming, up_budget, info_style="yellow")
-            _append_capped(recent, rec_budget, info_style="dim")
+            _append_capped(upcoming, up_budget, info_style=_THEME.item_upcoming_meta)
+            _append_capped(recent, rec_budget, info_style=_THEME.text_muted)
         elif avail_rows <= 8:
             body = avail_rows - 1
             up_cap = min(2, max(1, body // 3))
             up_budget = min(len(upcoming), up_cap)
             rec_budget = max(0, body - up_budget)
-            _append_capped(upcoming, up_budget, info_style="yellow")
-            lines.append(_section_rule("Recent", "bold white"))
-            _append_capped(recent, rec_budget, info_style="dim")
+            _append_capped(upcoming, up_budget, info_style=_THEME.item_upcoming_meta)
+            lines.append(_section_rule("Recent", _THEME.text_strong))
+            _append_capped(recent, rec_budget, info_style=_THEME.text_muted)
         else:
             body = avail_rows - 2
             up_cap = max(2, int(body * 0.35))
@@ -3231,10 +3236,10 @@ def _build_dir_preview_content(
             if rec_budget < 1 and up_budget > 1:
                 up_budget -= 1
                 rec_budget += 1
-            lines.append(_section_rule(up_title, "bold yellow"))
-            _append_capped(upcoming, up_budget, info_style="yellow")
-            lines.append(_section_rule("Recent", "bold white"))
-            _append_capped(recent, rec_budget, info_style="dim")
+            lines.append(_section_rule(up_title, _THEME.status_warning_strong))
+            _append_capped(upcoming, up_budget, info_style=_THEME.item_upcoming_meta)
+            lines.append(_section_rule("Recent", _THEME.text_strong))
+            _append_capped(recent, rec_budget, info_style=_THEME.text_muted)
         return header_segs, lines
 
     tree_budget = max(0, pane_rows - header_rows - len(children))
@@ -3266,7 +3271,7 @@ def _build_dir_preview_content(
             more_txt = _truncate_cells(
                 f"└─ … +{len(grandkids) - quota} more", width
             )
-            lines.append(_style_str(more_txt, "dim", console))
+            lines.append(_style_str(more_txt, _THEME.text_muted, console))
     return header_segs, lines
 
 
@@ -3359,9 +3364,9 @@ def _render_segment_line_with_links(
         return _render_segment_line(segments, console)
 
     color_sys = _console_color_system(console)
-    focus_style = Style.parse("bold black on cyan") if color_sys is not None else None
-    hint_focus_style = Style.parse("bold black on yellow") if color_sys is not None else None
-    hint_style = Style.parse("bold black on white") if color_sys is not None else None
+    focus_style = Style.parse(_THEME.link_focus) if color_sys is not None else None
+    hint_focus_style = Style.parse(_THEME.link_hint_focus) if color_sys is not None else None
+    hint_style = Style.parse(_THEME.link_hint) if color_sys is not None else None
 
     out: list[str] = []
     col = 0
@@ -3418,18 +3423,18 @@ def _format_url_for_footer(url: str, max_w: int, console: Console) -> str:
         base_w = _display_width(prefix) + _display_width(netloc)
         if base_w + _display_width(rest) <= max_w:
             return (
-                _style_str(prefix, "dim", console)
-                + _style_str(netloc, "bold white", console)
+                _style_str(prefix, _THEME.text_muted, console)
+                + _style_str(netloc, _THEME.text_strong, console)
                 + rest
             )
         if base_w >= max_w:
             clipped = _truncate_cells(prefix + netloc, max_w)
-            return _style_str(clipped, "bold white", console)
+            return _style_str(clipped, _THEME.text_strong, console)
         rem_w = max_w - base_w
         if rem_w <= 1:
             return (
-                _style_str(prefix, "dim", console)
-                + _style_str(netloc, "bold white", console)
+                _style_str(prefix, _THEME.text_muted, console)
+                + _style_str(netloc, _THEME.text_strong, console)
                 + ("…" if rem_w == 1 else "")
             )
         tail_budget = rem_w - 1
@@ -3444,9 +3449,9 @@ def _format_url_for_footer(url: str, max_w: int, console: Console) -> str:
             used += gw
         tail = "".join(reversed(rev_parts))
         return (
-            _style_str(prefix, "dim", console)
-            + _style_str(netloc, "bold white", console)
-            + _style_str("…", "dim", console)
+            _style_str(prefix, _THEME.text_muted, console)
+            + _style_str(netloc, _THEME.text_strong, console)
+            + _style_str("…", _THEME.text_muted, console)
             + tail
         )
     return _truncate_cells(clean, max_w)
@@ -3456,7 +3461,7 @@ def _format_link_footer_bar(state: BrowserState, max_w: int, console: Console) -
     """Render the inline Link URL Bar inside the footer without modal confirmation dialogs."""
     lnk = state.focused_link()
     if lnk is None:
-        return _style_str(_truncate_cells("No links in preview.", max_w), "dim", console)
+        return _style_str(_truncate_cells("No links in preview.", max_w), _THEME.text_muted, console)
     if state.link_mode == "list":
         idx = state.link_list_cursor + 1
         total = len(state._unique_links)
@@ -3471,7 +3476,7 @@ def _format_link_footer_bar(state: BrowserState, max_w: int, console: Console) -
     counter = f"[{idx}/{total}] "
     badge, badge_style, _allowed = _classify_url(lnk.url, state.base_url)
     lead = (
-        _style_str(counter, "bold cyan", console)
+        _style_str(counter, _THEME.status_info_strong, console)
         + _style_str(badge, badge_style, console)
         + " "
     )
@@ -3486,7 +3491,7 @@ def _format_link_footer_bar(state: BrowserState, max_w: int, console: Console) -
     url_budget = max(0, max_w - lead_w - _display_width(controls))
     url_part = _format_url_for_footer(lnk.url, url_budget, console)
     if controls:
-        return lead + url_part + _style_str(controls, "dim", console)
+        return lead + url_part + _style_str(controls, _THEME.text_muted, console)
     return lead + url_part
 
 
@@ -3500,7 +3505,7 @@ def _render_unique_links_lines(
     items = state._unique_links
     total = len(items)
     if total == 0:
-        return ([_style_str("(no links)", "dim", console)], 0, 0)
+        return ([_style_str("(no links)", _THEME.text_muted, console)], 0, 0)
     state.link_list_cursor = max(0, min(state.link_list_cursor, total - 1))
     max_scroll = max(0, total - inner_h)
     if state.link_list_cursor < state.link_list_scroll:
@@ -3514,7 +3519,7 @@ def _render_unique_links_lines(
     for offset, u in enumerate(window):
         idx = state.link_list_scroll + offset
         is_cur = idx == state.link_list_cursor
-        marker = _style_str("▎ ", "bold yellow", console) if is_cur else "  "
+        marker = _style_str("▎ ", _THEME.cursor_link, console) if is_cur else "  "
         num = f"{idx + 1}. "
         badge, badge_style, _allowed = _classify_url(u.url, state.base_url)
         count_txt = f" ×{u.count}" if u.count > 1 else ""
@@ -3531,7 +3536,7 @@ def _render_unique_links_lines(
             lbl_str = _truncate_cells(u.label, lbl_budget)
             url_str = _format_url_for_footer(u.url, url_budget, console) if is_cur else _truncate_cells(u.url, url_budget)
             body = (
-                _style_str(lbl_str, "bold" if is_cur else "", console)
+                _style_str(lbl_str, _THEME.text_strong if is_cur else _THEME.text_default, console)
                 + sep
                 + _style_str(badge, badge_style, console)
                 + " "
@@ -3540,8 +3545,8 @@ def _render_unique_links_lines(
         else:
             url_str = _format_url_for_footer(u.url, avail, console) if is_cur else _truncate_cells(u.url, avail)
             body = _style_str(badge, badge_style, console) + " " + url_str
-        num_str = _style_str(num, "bold yellow" if is_cur else "dim", console)
-        tail = _style_str(count_txt, "dim", console) if count_txt else ""
+        num_str = _style_str(num, _THEME.cursor_link if is_cur else _THEME.text_muted, console)
+        tail = _style_str(count_txt, _THEME.text_muted, console) if count_txt else ""
         visible.append(marker + num_str + body + tail)
     return visible, total, max_scroll
 
@@ -3645,31 +3650,31 @@ def _build_frame_rows(
     dl_jobs: list[DownloadJob] = state.download_manager.snapshot() if state.download_manager is not None else []
     header_suffix_items: list[tuple[str, str]] = []
     if state.link_mode == "list":
-        header_suffix_items.append(("[LINKS:LIST]", "bold yellow"))
+        header_suffix_items.append(("[LINKS:LIST]", _THEME.status_warning_strong))
     elif state.link_mode == "focus":
-        header_suffix_items.append(("[LINKS]", "bold yellow"))
+        header_suffix_items.append(("[LINKS]", _THEME.status_warning_strong))
     if state.frame.filter_query or state.filtering:
         clean_filter = _sanitize_terminal_text(state.frame.filter_query, multiline=False)
-        header_suffix_items.append((f"[/{clean_filter}{'_' if state.filtering else ''}]", "bold yellow"))
+        header_suffix_items.append((f"[/{clean_filter}{'_' if state.filtering else ''}]", _THEME.status_warning_strong))
     if sel_count:
-        header_suffix_items.append((f"[{sel_count} selected]", "bold green"))
+        header_suffix_items.append((f"[{sel_count} selected]", _THEME.status_success_strong))
     dl_badge = format_download_header_badge(dl_jobs, seen=state._downloads_badge_seen)
     if dl_badge is not None:
         header_suffix_items.append(dl_badge)
     if state.update_notice and term_w >= _DUAL_PANE_MIN_WIDTH:
-        header_suffix_items.append((_sanitize_terminal_text(state.update_notice, multiline=False), "bold yellow"))
+        header_suffix_items.append((_sanitize_terminal_text(state.update_notice, multiline=False), _THEME.status_warning_strong))
     header_suffix = "  ".join(text for text, _ in header_suffix_items)
     header_inner_w = _content_budget(term_w)
     suffix_reserve = (_display_width(header_suffix) + 2) if header_suffix else 0
     crumbs_budget = max(4, header_inner_w - _display_width(header_prefix) - suffix_reserve)
     crumbs_str = _truncate_cells(state.breadcrumbs, crumbs_budget)
 
-    rows.append("\x1b[1;1H\x1b[0m\x1b[2K" + _box_top_row(1, 1, term_w, "cyan", None, console))
+    rows.append("\x1b[1;1H\x1b[0m\x1b[2K" + _box_top_row(1, 1, term_w, _THEME.border_primary, None, console))
     header_row = [
         "\x1b[2;1H\x1b[0m\x1b[2K",
-        f"\x1b[2;1H{_style_str('│', 'cyan', console)}",
-        f"\x1b[2;3H{_style_str(header_prefix, 'bold cyan', console)}",
-        _style_str(crumbs_str, "bold white", console),
+        f"\x1b[2;1H{_style_str('│', _THEME.border_primary, console)}",
+        f"\x1b[2;3H{_style_str(header_prefix, _THEME.status_info_strong, console)}",
+        _style_str(crumbs_str, _THEME.text_strong, console),
     ]
     if header_suffix_items:
         suffix_col = max(3, term_w - 1 - _display_width(header_suffix))
@@ -3677,9 +3682,9 @@ def _build_frame_rows(
         header_row.append(
             f"\x1b[2;{suffix_col}H\x1b[0m\x1b[K{styled_suffix}"
         )
-    header_row.append(f"\x1b[2;{term_w}H\x1b[0m\x1b[K{_style_str('│', 'cyan', console)}\x1b[0m")
+    header_row.append(f"\x1b[2;{term_w}H\x1b[0m\x1b[K{_style_str('│', _THEME.border_primary, console)}\x1b[0m")
     rows.append("".join(header_row))
-    rows.append("\x1b[3;1H\x1b[0m\x1b[2K" + _box_bottom_row(3, 1, term_w, "cyan", console))
+    rows.append("\x1b[3;1H\x1b[0m\x1b[2K" + _box_bottom_row(3, 1, term_w, _THEME.border_primary, console))
 
     body_top_row = header_h + 1
     body_bot_row = body_top_row + body_h - 1
@@ -3694,7 +3699,7 @@ def _build_frame_rows(
                 body_top_row,
                 1,
                 term_w,
-                "magenta",
+                _THEME.border_help,
                 "Keybindings (press any key to close)",
                 console,
             )
@@ -3704,13 +3709,13 @@ def _build_frame_rows(
             text_line = help_lines[offset] if offset < len(help_lines) else ""
             rows.append(
                 f"\x1b[{r};1H\x1b[0m\x1b[2K"
-                f"\x1b[{r};1H{_style_str('│', 'magenta', console)}"
+                f"\x1b[{r};1H{_style_str('│', _THEME.border_help, console)}"
                 f"\x1b[{r};3H{text_line}"
-                f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', 'magenta', console)}\x1b[0m"
+                f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', _THEME.border_help, console)}\x1b[0m"
             )
         rows.append(
             f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
-            + _box_bottom_row(body_bot_row, 1, term_w, "magenta", console)
+            + _box_bottom_row(body_bot_row, 1, term_w, _THEME.border_help, console)
         )
     elif state.download_confirm is not None:
         ov_title, ov_lines, ov_hints = build_confirm_overlay_lines(
@@ -3724,7 +3729,7 @@ def _build_frame_rows(
             style=lambda t, st: _style_str(t, st, console) if st else t,
         )
         state._download_overlay_hints = ov_hints
-        border_col = "yellow" if state.download_confirm.editing_path else "cyan"
+        border_col = _THEME.border_active_mode if state.download_confirm.editing_path else _THEME.border_primary
         rows.append(
             f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
             + _box_top_row(body_top_row, 1, term_w, border_col, ov_title, console)
@@ -3758,7 +3763,7 @@ def _build_frame_rows(
         state.downloads_cursor = new_cur
         state.downloads_scroll = new_scroll
         state._download_overlay_hints = ov_hints
-        border_col = "cyan"
+        border_col = _THEME.border_primary
         rows.append(
             f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
             + _box_top_row(body_top_row, 1, term_w, border_col, ov_title, console)
@@ -3791,7 +3796,7 @@ def _build_frame_rows(
             total_lines = 0
             max_scroll = 0
             title_badge = ""
-            preview_border = "yellow" if state.link_mode is not None else "blue"
+            preview_border = _THEME.border_active_mode if state.link_mode is not None else _THEME.border_secondary
             extracted_links: list[_PreviewLink] = []
             seg_lines_for_render: list[list[Any]] | None = None
             text_lines_for_render: list[str] | None = None
@@ -4163,7 +4168,7 @@ def _build_frame_rows(
             right_x = left_w + 1
             top_row = (
                 f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
-                + _box_top_row(body_top_row, 1, left_w, "cyan", list_title_raw, console)
+                + _box_top_row(body_top_row, 1, left_w, _THEME.border_primary, list_title_raw, console)
             )
             if right_w > 0:
                 top_row += _box_top_row(
@@ -4176,7 +4181,7 @@ def _build_frame_rows(
             if state.current_error:
                 left_special = (
                     _truncate_cells(f"Error: {state.current_error}", left_msg_w),
-                    "bold red",
+                    _THEME.status_error_strong,
                 )
             elif loading_entries:
                 left_special = (
@@ -4184,19 +4189,19 @@ def _build_frame_rows(
                         f"{state.spinner_char()} Loading {state.current_node.label}...",
                         left_msg_w,
                     ),
-                    "bold cyan",
+                    _THEME.status_info_strong,
                 )
             elif not entries:
                 left_special = (
                     "(no matches)" if state.frame.filter_query else "(empty)",
-                    "dim",
+                    _THEME.text_muted,
                 )
 
             for offset in range(inner_h):
                 r = body_top_row + 1 + offset
                 parts = [
                     f"\x1b[{r};1H\x1b[0m\x1b[2K",
-                    f"\x1b[{r};1H{_style_str('│', 'cyan', console)}",
+                    f"\x1b[{r};1H{_style_str('│', _THEME.border_primary, console)}",
                 ]
                 if left_special is not None:
                     if offset == 0:
@@ -4216,20 +4221,20 @@ def _build_frame_rows(
                     )
                     if is_cur:
                         cur_name_style = (
-                            "bold green"
+                            _THEME.item_selected_cursor
                             if is_sel
                             else (
-                                "bold yellow"
+                                _THEME.item_highlight_cursor
                                 if is_hl
-                                else ("bold dim" if not node.downloadable else "bold")
+                                else (_THEME.text_disabled_cursor if not node.downloadable else _THEME.text_strong)
                             )
                         )
-                        parts.append(f"\x1b[{r};3H{_style_str('▎', 'bold cyan', console)}")
+                        parts.append(f"\x1b[{r};3H{_style_str('▎', _THEME.cursor_browse, console)}")
                         if chk:
                             cur_chk_style = (
-                                "bold green"
+                                _THEME.item_selected_cursor
                                 if is_sel
-                                else ("bold dim" if not node.downloadable else "bold cyan")
+                                else (_THEME.text_disabled_cursor if not node.downloadable else _THEME.cursor_browse)
                             )
                             parts.append(
                                 f"\x1b[{r};4H{_style_str(chk, cur_chk_style, console)}"
@@ -4242,9 +4247,9 @@ def _build_frame_rows(
                             )
                         if info_str:
                             cur_info_style = (
-                                "yellow"
+                                _THEME.item_upcoming_meta
                                 if (is_hl or node.meta.get("overview_bucket") == "upcoming")
-                                else ""
+                                else _THEME.text_default
                             )
                             info_col = max(4, left_w - 1 - _display_width(info_str))
                             if info_col > 4:
@@ -4259,19 +4264,19 @@ def _build_frame_rows(
                                 )
                     else:
                         if is_hl:
-                            parts.append(f"\x1b[{r};3H{_style_str('•', 'bold yellow', console)}")
+                            parts.append(f"\x1b[{r};3H{_style_str('•', _THEME.highlight_marker, console)}")
                         chk_style = (
-                            "bold green"
+                            _THEME.item_selected_cursor
                             if is_sel
-                            else ("dim" if not node.downloadable else "")
+                            else (_THEME.text_disabled if not node.downloadable else _THEME.text_default)
                         )
                         name_style = (
-                            "green"
+                            _THEME.item_selected
                             if is_sel
                             else (
-                                "yellow"
+                                _THEME.item_highlight
                                 if is_hl
-                                else ("dim" if not node.downloadable else "")
+                                else (_THEME.text_disabled if not node.downloadable else _THEME.text_default)
                             )
                         )
                         if chk:
@@ -4286,9 +4291,9 @@ def _build_frame_rows(
                             )
                         if info_str:
                             row_info_style = (
-                                "yellow"
+                                _THEME.item_upcoming_meta
                                 if (is_hl or node.meta.get("overview_bucket") == "upcoming")
-                                else "dim"
+                                else _THEME.text_muted
                             )
                             info_col = max(4, left_w - 1 - _display_width(info_str))
                             if info_col > 4:
@@ -4303,7 +4308,7 @@ def _build_frame_rows(
                                 )
 
                 # Isolation barrier: wipe left spillover before painting left right-border.
-                parts.append(f"\x1b[{r};{left_w}H\x1b[0m\x1b[K{_style_str('│', 'cyan', console)}")
+                parts.append(f"\x1b[{r};{left_w}H\x1b[0m\x1b[K{_style_str('│', _THEME.border_primary, console)}")
                 if right_w > 0:
                     parts.append(f"\x1b[{r};{right_x}H{_style_str('│', preview_border, console)}")
                     p_line = rendered_preview[offset] if rendered_preview and offset < len(rendered_preview) else ""
@@ -4317,7 +4322,7 @@ def _build_frame_rows(
 
             bot_row = (
                 f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
-                + _box_bottom_row(body_bot_row, 1, left_w, "cyan", console)
+                + _box_bottom_row(body_bot_row, 1, left_w, _THEME.border_primary, console)
             )
             if right_w > 0:
                 bot_row += _box_bottom_row(body_bot_row, right_x, right_w, preview_border, console)
@@ -4332,18 +4337,18 @@ def _build_frame_rows(
     state.expire_status(on_keypress=False)
     if state.pending_quit_confirm:
         prompt = "Active download(s) still running — quit and cancel? [y/N]"
-        footer_text = _style_str(_truncate_cells(prompt, footer_inner_w), "bold yellow", console)
+        footer_text = _style_str(_truncate_cells(prompt, footer_inner_w), _THEME.status_warning_strong, console)
     elif state.pending_copy_confirm is not None:
         names = ", ".join(state.pending_copy_confirm.evict_names[:3])
         if len(state.pending_copy_confirm.evict_names) > 3:
             names += f" +{len(state.pending_copy_confirm.evict_names) - 3}"
         prompt = f"Evict recent clipboard file(s) ({names})? [y/N] (tune E3_COPY_CACHE_MB)"
-        footer_text = _style_str(_truncate_cells(prompt, footer_inner_w), "bold yellow", console)
+        footer_text = _style_str(_truncate_cells(prompt, footer_inner_w), _THEME.status_warning_strong, console)
     elif state.download_confirm is not None or state.show_downloads:
         hints = state._download_overlay_hints
-        footer_text = _style_str(_truncate_cells(hints, footer_inner_w), "dim", console)
+        footer_text = _style_str(_truncate_cells(hints, footer_inner_w), _THEME.text_muted, console)
     elif state.status:
-        status_style = "bold red" if state.status_level == "error" else "bold yellow"
+        status_style = _THEME.status_error_strong if state.status_level == "error" else _THEME.status_warning_strong
         footer_text = _style_str(
             _truncate_cells(state.status, footer_inner_w), status_style, console
         )
@@ -4357,23 +4362,23 @@ def _build_frame_rows(
             truncate_cells=_truncate_cells,
         )
         if dl_bar is not None:
-            footer_text = _style_str(dl_bar, "cyan", console)
+            footer_text = _style_str(dl_bar, _THEME.status_info, console)
         else:
             hints = "↑/↓ move · → open · ← back · f links · u list · Space sel · y/Y copy · d dl · t tasks · / filter · ? help · q quit"
-            footer_text = _style_str(_truncate_cells(hints, footer_inner_w), "dim", console)
+            footer_text = _style_str(_truncate_cells(hints, footer_inner_w), _THEME.text_muted, console)
     rows.append(
         f"\x1b[{footer_top};1H\x1b[0m\x1b[2K"
-        + _box_top_row(footer_top, 1, term_w, "dim", None, console)
+        + _box_top_row(footer_top, 1, term_w, _THEME.border_muted, None, console)
     )
     rows.append(
         f"\x1b[{footer_mid};1H\x1b[0m\x1b[2K"
-        f"\x1b[{footer_mid};1H{_style_str('│', 'dim', console)}"
+        f"\x1b[{footer_mid};1H{_style_str('│', _THEME.border_muted, console)}"
         f"\x1b[{footer_mid};3H{footer_text}"
-        f"\x1b[{footer_mid};{term_w}H\x1b[0m\x1b[K{_style_str('│', 'dim', console)}\x1b[0m"
+        f"\x1b[{footer_mid};{term_w}H\x1b[0m\x1b[K{_style_str('│', _THEME.border_muted, console)}\x1b[0m"
     )
     rows.append(
         f"\x1b[{footer_bot};1H\x1b[0m\x1b[2K"
-        + _box_bottom_row(footer_bot, 1, term_w, "dim", console)
+        + _box_bottom_row(footer_bot, 1, term_w, _THEME.border_muted, console)
     )
     return rows, (term_w, term_h)
 
