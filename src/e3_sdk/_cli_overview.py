@@ -1340,7 +1340,7 @@ def build_course_overview_root(
         page_cache.clear()
 
     def _load_entries_progressive(
-        on_progress: Callable[[list[VfsNode], str | None], None] | None,
+        on_progress: Callable[[list[VfsNode] | None, str | None], None] | None,
     ) -> list[VfsNode]:
         if not enabled:
             return []
@@ -1412,7 +1412,7 @@ def build_global_overview_root(
     page_cache = _ClosureCache()
 
     def _load_entries_progressive(
-        on_progress: Callable[[list[VfsNode], str | None], None] | None,
+        on_progress: Callable[[list[VfsNode] | None, str | None], None] | None,
     ) -> list[VfsNode]:
         if not enabled:
             return []
@@ -1496,6 +1496,8 @@ def build_global_overview_root(
         with ThreadPoolExecutor(
             max_workers=min(_OVERVIEW_MAX_WORKERS, total_courses)
         ) as pool:
+            if on_progress is not None:
+                on_progress(None, f"Loading overview (0/{total_courses} courses)...")
             futures = [pool.submit(_load_one_course, course) for course in selected]
             for fut in as_completed(futures):
                 course, c_up, c_rec, raw_assigns = fut.result()
@@ -1506,17 +1508,16 @@ def build_global_overview_root(
                 done_courses += 1
                 if on_progress is not None:
                     if done_courses < total_courses:
-                        msg: str | None = f"Loading overview ({done_courses}/{total_courses} courses)..."
+                        on_progress(
+                            None, f"Loading overview ({done_courses}/{total_courses} courses)..."
+                        )
                     elif courses_with_assigns:
-                        msg = "Syncing assignment statuses..."
-                    else:
-                        msg = None
-                    on_progress(
-                        _assemble_overview_nodes(
-                            all_upcoming, all_recent, client=client, global_mode=True
-                        ),
-                        msg,
-                    )
+                        on_progress(
+                            _assemble_overview_nodes(
+                                all_upcoming, all_recent, client=client, global_mode=True
+                            ),
+                            "Syncing assignment statuses...",
+                        )
 
         if courses_with_assigns:
             total_hydrate = len(courses_with_assigns)

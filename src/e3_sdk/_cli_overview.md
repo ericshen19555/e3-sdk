@@ -11,7 +11,7 @@ Chronological per-course `overview/` timeline builder and two-stage folder compa
 ## Design Decisions & Trade-offs
 
 - **Two-stage concurrent loading**:
-  - **Stage 1**: Global overview pre-warms `get_site_info()` and shared `mail`/`calendar` once, then loads each selected course concurrently via `ThreadPoolExecutor(max_workers=4)` (propagating thread-local `bypass_cache()` into worker threads) and emits progressive snapshots via `progressive_children_loader` as each course finishes.
+  - **Stage 1**: Global overview pre-warms `get_site_info()` and shared `mail`/`calendar` once, then loads each selected course concurrently via `ThreadPoolExecutor(max_workers=4)` (propagating thread-local `bypass_cache()` into worker threads). While courses are still loading, it emits progress-only updates (`None` entries) so the item count and cursor position never jump; once all courses finish, it publishes the complete Stage 1 list once.
   - **Stage 2**: Concurrently per course, `_hydrate_course_assignments` batch-fetches `mod_assign_get_submission_status` in chunks of 20, re-normalizes assignments (updating `effective_duedate` extensions and bucket placement), and emits updated snapshots until all courses finish.
 - **Two-stage folder compaction**:
   - **Stage 1 (`cluster_folder_item_events`)**: Groups file `timemodified` timestamps by `(cmid, subdir_parts)` and greedily clusters descending timestamps within a 24-hour window (`anchor - ts <= 86400`). Modifications more than 24 hours apart remain distinct events so multi-day upload history is preserved.

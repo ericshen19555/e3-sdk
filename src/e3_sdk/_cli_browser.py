@@ -610,7 +610,7 @@ class _AsyncVfsLoader:
             node, version, refresh = item
 
             def _on_progress(
-                partial_entries: list[VfsNode],
+                partial_entries: list[VfsNode] | None,
                 progress_msg: str | None,
                 _node: VfsNode = node,
                 _version: int = version,
@@ -618,18 +618,19 @@ class _AsyncVfsLoader:
                 with self._lock:
                     if self._stopped or self._dir_versions.get(_node.id, 0) != _version:
                         return
-                    self._invalidate_replaced_child_previews(
-                        self._dir_results.get(_node.id), partial_entries
-                    )
-                    self._dir_results[_node.id] = list(partial_entries)
-                    self._dir_errors.pop(_node.id, None)
+                    if partial_entries is not None:
+                        self._invalidate_replaced_child_previews(
+                            self._dir_results.get(_node.id), partial_entries
+                        )
+                        self._dir_results[_node.id] = list(partial_entries)
+                        self._dir_errors.pop(_node.id, None)
+                        if _node.wants_dir_preview():
+                            self._prev_results.pop(_node.id, None)
+                            self._prev_errors.pop(_node.id, None)
                     if progress_msg:
                         self._dir_progress[_node.id] = progress_msg
                     else:
                         self._dir_progress.pop(_node.id, None)
-                    if _node.wants_dir_preview():
-                        self._prev_results.pop(_node.id, None)
-                        self._prev_errors.pop(_node.id, None)
                     self._dirty.set()
 
             try:
@@ -700,28 +701,34 @@ class _AsyncVfsLoader:
                     else:
 
                         def _on_preview_progress(
-                            partial_entries: list[VfsNode],
+                            partial_entries: list[VfsNode] | None,
                             progress_msg: str | None,
                             _node: VfsNode = node,
                             _dir_target: VfsNode = dir_target,
                             _version: int = version,
                             _dir_version: int = dir_version,
                         ) -> None:
-                            text_snap = format_dir_preview(_node, partial_entries)
+                            text_snap = (
+                                format_dir_preview(_node, partial_entries)
+                                if partial_entries is not None
+                                else None
+                            )
                             with self._lock:
                                 if self._stopped or self._prev_versions.get(_node.id, 0) != _version:
                                     return
-                                self._prev_results[_node.id] = text_snap
-                                self._prev_errors.pop(_node.id, None)
+                                if text_snap is not None:
+                                    self._prev_results[_node.id] = text_snap
+                                    self._prev_errors.pop(_node.id, None)
                                 if (
                                     self._dir_versions.get(_dir_target.id, 0) == _dir_version
                                     and _dir_target.id not in self._dir_inflight
                                 ):
-                                    self._invalidate_replaced_child_previews(
-                                        self._dir_results.get(_dir_target.id), partial_entries
-                                    )
-                                    self._dir_results[_dir_target.id] = list(partial_entries)
-                                    self._dir_errors.pop(_dir_target.id, None)
+                                    if partial_entries is not None:
+                                        self._invalidate_replaced_child_previews(
+                                            self._dir_results.get(_dir_target.id), partial_entries
+                                        )
+                                        self._dir_results[_dir_target.id] = list(partial_entries)
+                                        self._dir_errors.pop(_dir_target.id, None)
                                     if progress_msg:
                                         self._dir_progress[_dir_target.id] = progress_msg
                                     else:
@@ -2048,7 +2055,9 @@ class BrowserState:
         if self.loader is not None:
             status, payload = self.loader.get_preview_state(target)
             if status == "loading":
-                return f"{target.default_preview()}\n\n{self.spinner_char()} Loading preview..."
+                prog = self.current_dir_progress()
+                msg = prog if prog else "Loading preview..."
+                return f"{target.default_preview()}\n\n{self.spinner_char()} {msg}"
             self._clear_completed_refresh_status()
             return payload
         dir_target = target.preview_dir_target()

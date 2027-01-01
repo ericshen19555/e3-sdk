@@ -4815,6 +4815,8 @@ def test_async_loader_progressive_dir_updates_and_preview_invalidation():
 
     from e3_sdk._cli_browser import _AsyncVfsLoader
 
+    release_stage1 = threading.Event()
+    loading_prog_emitted = threading.Event()
     release = threading.Event()
     stage1_emitted = threading.Event()
 
@@ -4834,6 +4836,9 @@ def test_async_loader_progressive_dir_updates_and_preview_invalidation():
     )
 
     def _prog(on_progress):
+        on_progress(None, "Loading overview (1/2 courses)...")
+        loading_prog_emitted.set()
+        release_stage1.wait(timeout=2.0)
         on_progress([stage1_child], "Syncing assignment statuses...")
         stage1_emitted.set()
         release.wait(timeout=2.0)
@@ -4852,6 +4857,14 @@ def test_async_loader_progressive_dir_updates_and_preview_invalidation():
     try:
         status, _, _ = loader.get_children_state(root)
         assert status == "loading"
+        assert loading_prog_emitted.wait(timeout=2.0)
+        status, items, err = loader.get_children_state(root)
+        assert status == "loading"
+        assert items == []
+        assert err is None
+        assert loader.get_dir_progress(root) == "Loading overview (1/2 courses)..."
+
+        release_stage1.set()
         assert stage1_emitted.wait(timeout=2.0)
 
         status, items, err = loader.get_children_state(root)

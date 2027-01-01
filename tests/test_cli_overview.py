@@ -1193,15 +1193,26 @@ def test_global_overview_concurrent_per_course_progressive_and_hydration():
         }
     )
 
-    progress_msgs: list[str | None] = []
+    progress_events: list[tuple[list[Any] | None, str | None]] = []
     gov = build_global_overview_root(client, max_terms=1, now=now)  # type: ignore[arg-type]
     final_items = gov.load_children(
-        on_progress=lambda _nodes, msg: progress_msgs.append(msg)
+        on_progress=lambda nodes, msg: progress_events.append((nodes, msg))
     )
 
-    assert "Loading overview (1/2 courses)..." in progress_msgs
-    assert "Syncing assignment statuses..." in progress_msgs
-    assert any(m and m.startswith("Syncing assignment statuses (1/2") for m in progress_msgs)
+    by_msg = {msg: nodes for nodes, msg in progress_events}
+    assert "Loading overview (0/2 courses)..." in by_msg
+    assert "Loading overview (1/2 courses)..." in by_msg
+    assert by_msg["Loading overview (0/2 courses)..."] is None
+    assert by_msg["Loading overview (1/2 courses)..."] is None
+    assert "Syncing assignment statuses..." in by_msg
+    stage1_nodes = by_msg["Syncing assignment statuses..."]
+    assert stage1_nodes is not None
+    assert len(stage1_nodes) == 2
+    assert {n.label: n.badge for n in stage1_nodes} == {
+        "Algo HW1": "PAST_DUE",
+        "Net HW1": "PAST_DUE",
+    }
+    assert any(m and m.startswith("Syncing assignment statuses (1/2") for _, m in progress_events)
     badges = {n.label: n.badge for n in final_items}
     assert badges == {"Algo HW1": "SUBMITTED", "Net HW1": "LATE"}
 

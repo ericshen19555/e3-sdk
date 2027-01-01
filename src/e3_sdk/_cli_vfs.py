@@ -233,7 +233,7 @@ class VfsNode:
     downloadable: bool = True
     children_loader: Callable[[], list[VfsNode]] | None = None
     progressive_children_loader: (
-        Callable[[Callable[[list[VfsNode], str | None], None]], list[VfsNode]] | None
+        Callable[[Callable[[list[VfsNode] | None, str | None], None]], list[VfsNode]] | None
     ) = None
     preview_loader: Callable[[], str] | None = None
     export_collector: Callable[[Path], ExportPlan] | None = None
@@ -269,7 +269,7 @@ class VfsNode:
         self,
         *,
         refresh: bool = False,
-        on_progress: Callable[[list[VfsNode], str | None], None] | None = None,
+        on_progress: Callable[[list[VfsNode] | None, str | None], None] | None = None,
     ) -> list[VfsNode]:
         if not self.is_dir or self.children_loader is None:
             return []
