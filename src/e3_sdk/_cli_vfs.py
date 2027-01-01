@@ -1356,6 +1356,12 @@ def _assignment_node(client: MoodleClient, course_id: int, assign: dict[str, Any
     state = str(assign.get("state") or "-")
 
     def _build_md(*, dest_dir: Path | None = None, tasks: list[DownloadTask] | None = None) -> str:
+        is_late = assign.get("is_late")
+        late_line = (
+            "- Late: `unknown (submission status not fetched)`"
+            if is_late is None
+            else f"- Late: `{is_late}`"
+        )
         lines = [
             f"# {name}",
             "",
@@ -1363,7 +1369,7 @@ def _assignment_node(client: MoodleClient, course_id: int, assign: dict[str, Any
             f"- Open: {_fmt_ts(assign.get('allowsubmissionsfromdate'))}",
             f"- Due: {_fmt_ts(due_ts)}" + (" *(00:00 midnight convention)*" if assign.get("due_is_midnight") else ""),
             f"- Cutoff: {_fmt_ts(assign.get('cutoffdate'))}",
-            f"- Late: `{assign.get('is_late', False)}`",
+            late_line,
         ]
         grading_status = str(assign.get("grading_status") or "").strip()
         if grading_status and (
@@ -2298,11 +2304,12 @@ def build_teaching_submissions_root(
                     gstr = str(grade_val.get("grade") or "-") if grade_val.get("is_graded") else "-"
                 else:
                     gstr = str(grade_val) if grade_val is not None else "-"
+                is_graded = bool(_p.get("is_graded") if "is_graded" in _p else _p.get("graded"))
                 lines = [
                     f"# {_d}",
                     "",
                     f"- Submitted: {'yes' if _p.get('submitted') else 'no'}",
-                    f"- Graded: {'yes' if _p.get('graded') else 'no'}",
+                    f"- Graded: {'yes' if is_graded else 'no'}",
                     f"- Grade: {gstr}",
                 ]
                 for field_name, heading in (("online_text", "Online Text"), ("feedback_comment", "Feedback")):
@@ -2314,6 +2321,8 @@ def build_teaching_submissions_root(
                         lines.extend(["", f"## {heading}", ""])
                         for f in files:
                             lines.append(f"- {f.get('filename') or '-'} ({_fmt_size(f.get('filesize'))})")
+                if not fetch_statuses:
+                    lines.extend(["", "_Note: Submission files, online text, and feedback were not fetched._"])
                 return "\n".join(lines)
 
             def _sub_export(dest_root: Path, _p: dict[str, Any] = p) -> ExportPlan:

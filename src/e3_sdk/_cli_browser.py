@@ -2769,6 +2769,8 @@ _STATUS_BADGE_RULES: dict[str, dict[str, _StatusBadgeRule]] = {
         "CLOSED": _StatusBadgeRule("CLSD", ("badge", "date")),
         "TODO": _StatusBadgeRule("TODO", ("date", "badge")),
         "UPCOMING": _StatusBadgeRule("UPCM", ("date", "badge")),
+        "OPEN": _StatusBadgeRule("OPEN", ("date", "badge")),
+        "PAST_DUE": _StatusBadgeRule("PAST", ("date", "badge")),
     },
     "quiz": {
         "GRADED": _StatusBadgeRule("GRD", ("badge", "date")),
@@ -2986,7 +2988,9 @@ _STATUS_BADGE_STYLES: dict[str, str] = {
     "GRADED": _THEME.status_success,
     "SUBMITTED": _THEME.status_success,
     "FINISHED": _THEME.status_success,
+    "OPEN": _THEME.status_info,
     "CLOSED": _THEME.text_muted,
+    "PAST_DUE": _THEME.text_muted,
     "ABANDONED": _THEME.text_muted,
     "READ": _THEME.text_muted,
     "SKIP": _THEME.text_muted,

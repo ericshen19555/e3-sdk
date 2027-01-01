@@ -4,7 +4,7 @@ Chronological per-course `overview/` timeline builder and two-stage folder compa
 
 ## Read-Only Boundary
 
-- Never invokes write WS functions or per-assignment `mod_assign_get_submission_status` (passes `include_status=False` to avoid O(N) network calls when hovering over courses).
+- Never invokes write WS functions or per-assignment `mod_assign_get_submission_status` (passes `include_status=False` to avoid O(N) network calls when hovering over courses). Assignments therefore show neutral time-based states (`UPCOMING`/`OPEN`/`PAST_DUE`/`CLOSED`) instead of assuming unsubmitted work is `TODO`/`LATE`.
 - Never calls `get_user_course_roles` so course previews preserve deferred role loading.
 - Mail entries reuse header-only index records without opening message bodies.
 

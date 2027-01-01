@@ -491,3 +491,74 @@ def test_assignment_grade_only_past_due_and_marking_workflow() -> None:
     norm_rel = normalize_assignment(wf_raw, wf_released, now=1000)
     assert norm_rel["graded"] is True
     assert norm_rel["state"] == "graded"
+
+
+def test_assignment_neutral_states_without_status() -> None:
+    file_cfg = [{"subtype": "assignsubmission", "plugin": "file", "name": "enabled", "value": "1"}]
+    upcoming = {
+        "id": 1,
+        "name": "Future",
+        "allowsubmissionsfromdate": 2000,
+        "duedate": 3000,
+        "configs": file_cfg,
+    }
+    assert compute_task_state(upcoming, None, now=1000) == "upcoming"
+    norm_up = normalize_assignment(upcoming, None, now=1000)
+    assert norm_up["state"] == "upcoming"
+    assert norm_up["is_late"] is None
+
+    open_future = {
+        "id": 2,
+        "name": "Open Due",
+        "allowsubmissionsfromdate": 500,
+        "duedate": 2000,
+        "configs": file_cfg,
+    }
+    assert compute_task_state(open_future, None, now=1000) == "open"
+    norm_open = normalize_assignment(open_future, None, now=1000)
+    assert norm_open["state"] == "open"
+    assert norm_open["is_late"] is None
+
+    open_no_due = {
+        "id": 3,
+        "name": "Open No Due",
+        "allowsubmissionsfromdate": 500,
+        "duedate": 0,
+        "configs": file_cfg,
+    }
+    assert compute_task_state(open_no_due, None, now=1000) == "open"
+    norm_no_due = normalize_assignment(open_no_due, None, now=1000)
+    assert norm_no_due["state"] == "open"
+    assert norm_no_due["is_late"] is False
+
+    past_due = {
+        "id": 4,
+        "name": "Past Due",
+        "allowsubmissionsfromdate": 100,
+        "duedate": 500,
+        "cutoffdate": 0,
+        "configs": file_cfg,
+    }
+    assert compute_task_state(past_due, None, now=1000) == "past_due"
+    norm_past = normalize_assignment(past_due, None, now=1000)
+    assert norm_past["state"] == "past_due"
+    assert norm_past["is_late"] is None
+
+    closed_cutoff = {
+        "id": 5,
+        "name": "Closed Cutoff",
+        "allowsubmissionsfromdate": 100,
+        "duedate": 500,
+        "cutoffdate": 800,
+        "configs": file_cfg,
+    }
+    assert compute_task_state(closed_cutoff, None, now=1000) == "closed"
+    norm_closed = normalize_assignment(closed_cutoff, None, now=1000)
+    assert norm_closed["state"] == "closed"
+    assert norm_closed["is_late"] is None
+
+    grade_only = {"id": 6, "name": "Grade Only", "nosubmissions": 1, "duedate": 500}
+    assert compute_task_state(grade_only, None, now=1000) == "closed"
+    norm_go = normalize_assignment(grade_only, None, now=1000)
+    assert norm_go["state"] == "closed"
+    assert norm_go["is_late"] is False

@@ -3309,6 +3309,28 @@ def test_vfs_builder_preload_hints_and_course_preview(monkeypatch):
     sub_light = build_teaching_submissions_root(client, 42, 7, fetch_statuses=False)  # type: ignore[arg-type]
     assert sub_light.auto_preview_children is True
 
+    monkeypatch.setattr(
+        _cli_vfs,
+        "get_assignment_teaching_bundle",
+        lambda _c, _cid, _aid, *, fetch_statuses=False: {
+            "participants": [
+                {
+                    "id": 10,
+                    "student_id": "1140002",
+                    "display_name": "Bob",
+                    "submitted": True,
+                    "is_graded": True,
+                    "grade": 88,
+                }
+            ]
+        },
+    )
+    light_children = sub_light.load_children()
+    assert len(light_children) == 1
+    light_preview = light_children[0].load_preview()
+    assert "Graded: yes" in light_preview
+    assert "Submission files, online text, and feedback were not fetched." in light_preview
+
     course = ParsedCourse(
         id=42,
         shortname="CS101",

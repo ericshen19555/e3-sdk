@@ -101,9 +101,11 @@ def _state_style(state: str) -> str | None:
         return _THEME.status_error_strong
     if key in ("TODO", "UPCOMING"):
         return _THEME.status_warning
+    if key == "OPEN":
+        return _THEME.status_info
     if key in ("GRADED", "SUBMITTED"):
         return _THEME.status_success
-    if key == "CLOSED":
+    if key in ("CLOSED", "PAST_DUE"):
         return _THEME.text_muted
     return None
 
@@ -380,10 +382,12 @@ def render_assignments(
         due = _fmt_ts(assign.get("duedate"))
         if assign.get("due_is_midnight"):
             due += " *"
+        is_late_val = assign.get("is_late")
+        late_str = "-" if is_late_val is None else ("yes" if is_late_val else "no")
         rows.append((
             str(assign.get("state") or "-"),
             due,
-            "yes" if assign.get("is_late") else "no",
+            late_str,
             str(assign.get("grade_for_display") or "-"),
             str(assign.get("name") or "-"),
         ))
@@ -392,15 +396,22 @@ def render_assignments(
         styled_rows: list[tuple[str | Text, ...]] = []
         for assign in assignments:
             state_str = str(assign.get("state") or "-")
-            is_late = bool(assign.get("is_late"))
+            is_late_val = assign.get("is_late")
+            if is_late_val is None:
+                late_text = _status_text("-", _THEME.text_muted)
+            else:
+                is_late = bool(is_late_val)
+                late_text = _status_text(
+                    "yes" if is_late else "no",
+                    _bool_style(is_late, yes_style=_THEME.status_error_strong),
+                )
             due = _fmt_ts(assign.get("duedate"))
             if assign.get("due_is_midnight"):
                 due += " *"
             styled_rows.append((
                 _status_text(state_str, _state_style(state_str)),
                 due,
-                _status_text("yes" if is_late else "no",
-                             _bool_style(is_late, yes_style=_THEME.status_error_strong)),
+                late_text,
                 str(assign.get("grade_for_display") or "-"),
                 str(assign.get("name") or "-"),
             ))
@@ -596,11 +607,12 @@ def render_teaching_submissions(
             grade_str = str(grade_val.get("grade") or "-") if grade_val.get("is_graded") else "-"
         else:
             grade_str = str(grade_val) if grade_val is not None else "-"
+        is_graded = bool(p.get("is_graded") if "is_graded" in p else p.get("graded"))
         rows.append((
             str(p.get("student_id") or "-"),
             str(p.get("display_name") or p.get("fullname") or "-"),
             "yes" if p.get("submitted") else "no",
-            "yes" if p.get("graded") else "no",
+            "yes" if is_graded else "no",
             grade_str,
             "yes" if p.get("outside_table") else "no",
         ))

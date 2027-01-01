@@ -551,3 +551,50 @@ def test_rich_tables_hide_internal_ids_and_show_names(monkeypatch, capsys):
     assert "User ID" not in out
     assert "777" not in out
     assert "1140001" in out
+
+
+def test_render_assignments_unknown_late_and_teaching_is_graded(monkeypatch, capsys):
+    from e3_sdk import _cli_ui
+
+    monkeypatch.setattr(_cli_ui, "_can_rich_tty", lambda **kw: False)
+    _cli_ui.render_assignments(
+        [
+            {
+                "id": 9,
+                "name": "HW Unknown",
+                "state": "past_due",
+                "duedate": 1700000000,
+                "due_is_midnight": False,
+                "is_late": None,
+                "grade_for_display": None,
+            }
+        ],
+        course_id=42,
+        course_name="Algorithms",
+    )
+    out = capsys.readouterr().out
+    assert "past_due" in out
+    assert "late=-" in out
+    assert "late=no" not in out
+
+    _cli_ui.render_teaching_submissions(
+        {
+            "course_id": 42,
+            "assign_id": 5,
+            "participants": [
+                {
+                    "id": 777,
+                    "student_id": "1140001",
+                    "display_name": "Alice",
+                    "submitted": True,
+                    "is_graded": True,
+                    "grade": 95,
+                    "outside_table": False,
+                }
+            ],
+        },
+        course_name="Algorithms",
+        assign_name="Lab 1",
+    )
+    out = capsys.readouterr().out
+    assert "graded=yes" in out

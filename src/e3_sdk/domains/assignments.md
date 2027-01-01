@@ -15,12 +15,12 @@ Removes `useSubmitAssignment`, draft uploads, `mod_assign_save_submission`, and 
 ## Design Decisions & Trade-offs
 
 - **Headless normalization**: Drops React Query hooks and localized UI labels; batches per-assignment submission status lookups via `call_many_safe`.
-- **Derived state flags**: Computes `is_grade_only`, `due_is_midnight`, `is_late`, `online_text`, `feedback`, `grade_for_display`, and `editpdf_files` locally instead of relying on missing or misleading Moodle fields.
+- **Derived state flags**: Computes `is_grade_only`, `due_is_midnight`, `is_late`, `online_text`, `feedback`, `grade_for_display`, and `editpdf_files` locally instead of relying on missing or misleading Moodle fields. When `status is None` (e.g., `include_status=False`), `compute_task_state` returns neutral time-based states (`upcoming`/`open`/`past_due`/`closed`) instead of assuming unsubmitted work is `todo`/`late`, and `is_late` is `None` (except `False` when `is_grade_only` or no due date is set).
 
 ## Moodle 4.5 / NYCU E3 Quirks
 
 - NYCU E3 sets `submissiondrafts=0` on assignments, so `cansubmit` is always `false`; always check `can_edit` (`lastattempt.canedit`).
-- Moodle returns no late flag; `is_late` compares `effective_duedate` (including `extensionduedate`) against `submission.timemodified` for submitted work, or against `now` for unsubmitted work.
+- Moodle returns no late flag; when submission status is fetched, `is_late` compares `effective_duedate` (including `extensionduedate`) against `submission.timemodified` for submitted work, or against `now` for unsubmitted work. Without submission status (`status is None`), `is_late` stays `None` (unless `is_grade_only` or no due date, where it is `False`).
 - Most assignments have `cutoffdate=0`, leaving late submissions open indefinitely.
 - Some assignments exist solely as grade items (`nosubmissions=1` or comments plugin only) and are flagged `is_grade_only=True`.
 - `filetypeslist` mixes Moodle group names (`document`, `archive`, `presentation`) with raw extensions; `expand_filetypes` normalizes both.

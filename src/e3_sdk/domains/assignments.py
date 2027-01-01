@@ -269,16 +269,21 @@ def compute_task_state(
     *,
     now: float | None = None,
 ) -> str:
-    """Compute assignment lifecycle state: upcoming/todo/late/closed/submitted/graded."""
+    """Compute assignment lifecycle state.
+
+    With submission status: ``upcoming``/``todo``/``late``/``closed``/``submitted``/``graded``.
+    Without status (``status is None``): neutral time-based ``upcoming``/``open``/``past_due``/``closed``.
+    """
     current_ts = time.time() if now is None else now
     lastattempt = (status or {}).get("lastattempt") or {}
     sub = _active_submission(status)
 
-    feedback, _, _ = _extract_feedback(status)
-    if _is_effectively_graded(raw_assign, status, feedback):
-        return "graded"
-    if sub and sub.get("status") == "submitted":
-        return "submitted"
+    if status is not None:
+        feedback, _, _ = _extract_feedback(status)
+        if _is_effectively_graded(raw_assign, status, feedback):
+            return "graded"
+        if sub and sub.get("status") == "submitted":
+            return "submitted"
 
     allow_from = int(raw_assign.get("allowsubmissionsfromdate") or 0)
     if allow_from and allow_from > current_ts:
@@ -288,7 +293,7 @@ def compute_task_state(
     extension = int(lastattempt.get("extensionduedate") or 0)
     effective_due = max(duedate, extension)
     if not effective_due or effective_due > current_ts:
-        return "todo"
+        return "open" if status is None else "todo"
 
     rules = extract_assign_rules(raw_assign)
     is_grade_only = bool(raw_assign.get("nosubmissions")) or (
@@ -300,7 +305,7 @@ def compute_task_state(
     cutoff = int(raw_assign.get("cutoffdate") or 0)
     if cutoff and cutoff < current_ts:
         return "closed"
-    return "late"
+    return "past_due" if status is None else "late"
 
 
 def normalize_assignment(
@@ -326,15 +331,15 @@ def normalize_assignment(
     effective_duedate = max(duedate, extension)
 
     # Moodle provides no late flag: compare submission.timemodified against due date.
-    if effective_duedate > 0:
-        if sub_status == "submitted" and sub_timemodified:
-            is_late = sub_timemodified > effective_duedate
-        elif is_grade_only:
-            is_late = False
-        else:
-            is_late = current_ts > effective_duedate
-    else:
+    is_late: bool | None
+    if effective_duedate <= 0 or is_grade_only:
         is_late = False
+    elif status is None:
+        is_late = None
+    elif sub_status == "submitted" and sub_timemodified:
+        is_late = sub_timemodified > effective_duedate
+    else:
+        is_late = current_ts > effective_duedate
 
     feedback, grade_for_display, editpdf_files = _extract_feedback(status)
     feedback_files = _merge_feedback_files(feedback, editpdf_files)

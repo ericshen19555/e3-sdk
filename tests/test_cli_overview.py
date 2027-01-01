@@ -890,7 +890,7 @@ def test_global_overview_prefixes_badges_and_ordering():
 
     items = gov.load_children()
     assert [(n.label, n.meta.get("prefix"), n.badge) for n in items] == [
-        ("Lab 5", "Networks", "TODO"),
+        ("Lab 5", "Networks", "OPEN"),
         ("Unread Alert", "Networks", "UNREAD"),
         ("Exam Note", "Networks", "ANNO PIN"),
         ("Question", "Networks", "Q&A 3r"),
@@ -902,6 +902,61 @@ def test_global_overview_prefixes_badges_and_ordering():
     # Jump path starts with ["courses", "course:101", ...]
     exam = next(n for n in items if n.label == "Exam Note")
     assert exam.meta["overview_jump"]["path_ids"][:2] == ["courses", "course:101"]
+
+
+def test_overview_past_due_assignment_uses_neutral_badge_and_unknown_late():
+    from e3_sdk._cli_browser import _format_row_metadata
+
+    now = 1_700_000_000
+    client = _StubOverviewClient(
+        {
+            "core_course_get_contents": [],
+            "mod_folder_get_folders_by_courses": {"folders": []},
+            "mod_forum_get_forums_by_courses": [],
+            "mod_assign_get_assignments": {
+                "courses": [
+                    {
+                        "id": 101,
+                        "assignments": [
+                            {
+                                "id": 499,
+                                "cmid": 499,
+                                "name": "Old HW",
+                                "duedate": now - 3600,
+                                "allowsubmissionsfromdate": now - 7200,
+                                "cutoffdate": 0,
+                                "timemodified": now - 7200,
+                                "configs": [
+                                    {
+                                        "subtype": "assignsubmission",
+                                        "plugin": "file",
+                                        "name": "enabled",
+                                        "value": "1",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            },
+            "mod_quiz_get_quizzes_by_courses": {"quizzes": []},
+            "gradereport_user_get_grade_items": {"usergrades": []},
+            "local_dcpcmail_get_index": {"messages": []},
+            "core_calendar_get_action_events_by_timesort": {"events": []},
+        }
+    )
+
+    ov = build_course_overview_root(client, _make_course(), now=now)  # type: ignore[arg-type]
+    items = ov.load_children()
+    assert len(items) == 1
+    hw = items[0]
+    assert hw.badge == "PAST_DUE"
+    assert hw.badge != "LATE"
+    _format_row_metadata(hw, avail=40, name_need=15, margin_gap=1)
+    preview = hw.load_preview()
+    assert "State: `past_due`" in preview
+    assert "Late: `unknown (submission status not fetched)`" in preview
+    assert "Late: `True`" not in preview
 
 
 def test_deferred_dir_preview_and_r_force_preview_and_global_jump():
