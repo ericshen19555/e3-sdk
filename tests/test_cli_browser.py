@@ -1718,12 +1718,13 @@ def test_bare_e3_pty_smoke(tmp_path: Path):
         text = ansi_re.sub("", b"".join(chunks).decode("utf-8", errors="replace"))
         return rc, text
 
-    # 1. Real TTY dispatch enters main() -> is_no_input(args) -> _cmd_open -> run_with_client
+    # 1. Real TTY dispatch enters main() -> is_no_input(args) -> _cmd_open -> onboarding
     rc, out = _run_in_pty({"E3_SITE": "ccu", "E3_TOKEN": ""})
-    assert rc == 1
+    assert rc == 0
     assert "Traceback" not in out
     assert "TypeError" not in out
-    assert "run 'e3 sso' to refresh" in out
+    assert "e3 sso --site ccu" in out
+    assert "e3 -h" in out
 
     # 2. Real TTY with E3_NO_INPUT=1 falls back to printing help cleanly
     rc, out = _run_in_pty({"E3_NO_INPUT": "1"})

@@ -41,6 +41,10 @@ _SECRET_KEYS: tuple[str, ...] = ("E3_PASSWORD", "E3_TOKEN", "E3_PRIVATE_TOKEN")
 _RETRYABLE_ERRORCODES: frozenset[str] = frozenset({"notloggedin"})
 
 
+class NotLoggedInError(E3Error):
+    """Raised when no saved or explicit credentials are available."""
+
+
 @dataclass(frozen=True)
 class CliEnvConfig:
     """Resolved CLI site, credential, and env-file configuration."""
@@ -550,7 +554,7 @@ def run_with_client(args: argparse.Namespace, fn: Callable[[MoodleClient], _T]) 
                 return _invoke_with_cache(args, config, refreshed, fn)
 
     if config.sso_only:
-        raise E3Error(_sso_hint_message(config, "No E3_TOKEN available."))
+        raise NotLoggedInError(_sso_hint_message(config, "No E3_TOKEN available."))
 
     if config.auto_relogin_allowed:
         with _login_and_persist(config, reason="no cached E3_TOKEN") as client:
@@ -574,4 +578,7 @@ def run_with_client(args: argparse.Namespace, fn: Callable[[MoodleClient], _T]) 
         ) as client:
             return _invoke_with_cache(args, config, client, fn)
 
-    raise E3Error("Provide --token / E3_TOKEN or --username / E3_USERNAME (+ E3_PASSWORD).")
+    raise NotLoggedInError(
+        "Not logged in. Run 'e3 login' (or 'e3 sso' for SSO-only sites), "
+        "or pass --token / set E3_TOKEN."
+    )

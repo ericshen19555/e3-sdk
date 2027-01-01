@@ -228,3 +228,91 @@ def test_cli_and_browser_import_without_termios():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def _no_creds_tty(monkeypatch, tmp_path):
+    for key in list(os.environ):
+        if key.startswith("E3_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("E3_NO_UPDATE_CHECK", "1")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+
+
+def test_bare_e3_onboarding_decline_exits_zero_without_error(tmp_path, monkeypatch, capsys):
+    _no_creds_tty(monkeypatch, tmp_path)
+    monkeypatch.setattr("builtins.input", lambda *a: "n")
+    assert cli.main([]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "e3 login" in captured.err
+    assert "e3 -h" in captured.err
+    assert "error:" not in captured.err.lower()
+    assert not (tmp_path / ".config/e3-sdk/env").exists()
+
+
+def test_bare_e3_onboarding_accept_signs_in_and_opens_tui(tmp_path, monkeypatch, capsys):
+    _no_creds_tty(monkeypatch, tmp_path)
+    _fake_login(monkeypatch)
+    answers = iter(["", "alice", "n"])
+    monkeypatch.setattr("builtins.input", lambda *a: next(answers))
+    monkeypatch.setattr("getpass.getpass", lambda *a, **kw: "typed_pw")
+    monkeypatch.setattr(cli, "build_workspace_root", lambda *a, **kw: object())
+    launched = []
+
+    def fake_run_browser(client, root, **kw):
+        launched.append((client, root, kw))
+        return 0
+
+    monkeypatch.setattr(cli, "run_browser", fake_run_browser)
+    assert cli.main([]) == 0
+    env_file = tmp_path / ".config/e3-sdk/env"
+    assert env_file.exists()
+    content = env_file.read_text(encoding="utf-8")
+    assert "E3_TOKEN=test-token" in content
+    assert "E3_PASSWORD" not in content
+    assert len(launched) == 1
+    captured = capsys.readouterr()
+    assert "e3 login" in captured.err
+    assert "e3 -h" in captured.err
+
+
+def test_open_sso_only_onboarding_exits_zero_without_prompting(tmp_path, monkeypatch, capsys):
+    _no_creds_tty(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda *a: (_ for _ in ()).throw(AssertionError("must not prompt for SSO-only site")),
+    )
+    assert cli.main(["open", "--site", "ccu"]) == 0
+    captured = capsys.readouterr()
+    assert "e3 sso --site ccu" in captured.err
+    assert "e3 -h" in captured.err
+    assert "error:" not in captured.err.lower()
+
+
+def test_open_no_env_file_without_credentials_errors(tmp_path, monkeypatch, capsys):
+    _no_creds_tty(monkeypatch, tmp_path)
+    assert cli.main(["open", "--no-env-file"]) == 1
+    err = capsys.readouterr().err
+    assert "Not logged in. Run 'e3 login'" in err
+
+
+def test_get_courses_without_credentials_errors_with_login_hint(tmp_path, monkeypatch, capsys):
+    _no_creds_tty(monkeypatch, tmp_path)
+    assert cli.main(["get", "courses"]) == 1
+    err = capsys.readouterr().err
+    assert "Not logged in. Run 'e3 login'" in err
+
+
+def test_bare_e3_non_tty_prints_help_and_exits_zero(tmp_path, monkeypatch, capsys):
+    for key in list(os.environ):
+        if key.startswith("E3_"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: False)
+    assert cli.main([]) == 0
+    captured = capsys.readouterr()
+    assert "usage: e3" in captured.out
+    assert captured.err == ""

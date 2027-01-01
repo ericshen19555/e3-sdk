@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from e3_sdk import _cli_env
-from e3_sdk._cli_env import resolve_config, run_with_client, save_login_token
+from e3_sdk._cli_env import NotLoggedInError, resolve_config, run_with_client, save_login_token
 from e3_sdk._cli_prompt import is_interactive, is_no_input, resolve_course_id, resolve_item
 from e3_sdk._cli_vfs import (
     build_course_root,
@@ -47,6 +47,7 @@ from e3_sdk._cli_ui import (
     render_mail,
     render_materials,
     render_message,
+    render_onboarding,
     render_quiz_review,
     render_quizzes,
     render_roster,
@@ -118,6 +119,54 @@ def run_browser(
     return _run_browser(client, root, **kwargs)
 
 
+def _handle_open_onboarding(
+    args: argparse.Namespace,
+    config: _cli_env.CliEnvConfig,
+    run_fn: Any,
+) -> int:
+    render_onboarding(
+        site_label=config.site_id or config.base_url,
+        sso_only=config.sso_only,
+    )
+    if config.sso_only:
+        return 0
+    try:
+        print("Sign in now to open the TUI? [Y/n] ", end="", file=sys.stderr, flush=True)
+        answer = input("").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        return 0
+    if answer not in {"", "y", "yes"}:
+        return 0
+    try:
+        print(f"Username ({config.base_url}): ", end="", file=sys.stderr, flush=True)
+        username = input("").strip()
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        return 0
+    if not username:
+        return 0
+    try:
+        password = getpass.getpass(f"Password for {username}: ")
+    except (EOFError, KeyboardInterrupt):
+        print(file=sys.stderr)
+        return 0
+    with MoodleClient.login(config.base_url, username, password, read_only=True) as client:
+        assert client.token is not None
+        saved_path = save_login_token(
+            args,
+            config,
+            client.token,
+            private_token=client.private_token,
+        )
+        render_message(
+            f"Login successful for {config.site_id or config.base_url}. Saved token to {saved_path}.",
+            level="success",
+        )
+        _cli_env.offer_password_save(config, username, password, interactive=True)
+    return run_with_client(args, run_fn)
+
+
 def _cmd_open(args: argparse.Namespace) -> int:
     from e3_sdk._cli_clipboard import load_browse_copy_config
     from e3_sdk._cli_config import (
@@ -177,6 +226,14 @@ def _cmd_open(args: argparse.Namespace) -> int:
 
     try:
         return run_with_client(args, _run)
+    except NotLoggedInError:
+        if not entered_browser:
+            config = resolve_config(args)
+            if config.env_enabled and not config.explicit_token:
+                return _handle_open_onboarding(args, config, _run)
+        if not entered_browser and loaded.issues:
+            render_message(format_config_error(loaded), level="error")
+        raise
     except E3Error:
         if not entered_browser and loaded.issues:
             render_message(format_config_error(loaded), level="error")

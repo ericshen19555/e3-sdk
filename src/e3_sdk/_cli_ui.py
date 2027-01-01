@@ -82,6 +82,52 @@ def render_message(
         print(prefix + message, file=stream)
 
 
+def render_onboarding(
+    *,
+    site_label: str,
+    sso_only: bool = False,
+    file: Any | None = None,
+) -> None:
+    """Display a friendly first-run guide for both TUI and CLI users."""
+    stream = file if file is not None else sys.stderr
+    header = f"No saved credentials found for {site_label}."
+    if sso_only:
+        sign_in_line = f"Sign in:  e3 sso --site {site_label}"
+    else:
+        sign_in_line = (
+            "Sign in:  e3 login   (or 'e3 sso --site <id>' for SSO-only sites; 'e3 sites' to list)"
+        )
+    tui_line = "TUI:      e3         (opens the interactive browser once signed in)"
+    cli_line = "CLI:      e3 -h      (list all headless commands: get, archive, config, ws, ...)"
+
+    if _can_rich_stream(stream):
+        body = Text()
+        body.append(header, style=_THEME.text_strong)
+        body.append("\n\n")
+        for label, rest in (
+            ("Sign in:  ", sign_in_line[len("Sign in:  "):]),
+            ("TUI:      ", tui_line[len("TUI:      "):]),
+            ("CLI:      ", cli_line[len("CLI:      "):]),
+        ):
+            body.append(label, style=_THEME.status_info)
+            body.append(rest)
+            if label != "CLI:      ":
+                body.append("\n")
+        Console(
+            file=stream,
+            markup=False,
+            highlight=False,
+            force_terminal=True,
+            color_system=None if no_color_active() else "standard",
+        ).print(Panel.fit(body, title="Welcome to e3", border_style=_THEME.panel_border))
+    else:
+        print(header, file=stream)
+        print(file=stream)
+        print(sign_in_line, file=stream)
+        print(tui_line, file=stream)
+        print(cli_line, file=stream)
+
+
 def _table(title: str, columns: Sequence[str], rows: Sequence[Sequence[str | Text]]) -> None:
     table = Table(title=Text(title), header_style=_THEME.table_header)
     for column in columns:

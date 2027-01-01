@@ -9,6 +9,7 @@ CLI-only env file loading, atomic `E3_TOKEN` persistence, and automatic relogin 
 - **No shell expansion**: `parse_env_text` parses `KEY=VALUE` literally without shell expansion. `E3_PASSWORD` is preserved verbatim (no quote or special-character stripping); other keys strip surrounding whitespace and one matching quote pair.
 - **Atomic private writes**: Updates reject `\n` and `\r` in keys and values with `E3Error` before touching disk, then write via same-directory `tempfile.mkstemp`, `chmod 0600`, and `os.replace` while preserving comments, blank lines, and untouched key order. On POSIX, `_ensure_private_parent` applies mode `0700` when creating a new parent directory or when writing to the managed config directory (`~/.config/e3-sdk`), without chmodding pre-existing custom parent directories.
 - **Permission warning**: On POSIX, emits a Rich-aware `stderr` warning when `E3_PASSWORD`, `E3_TOKEN`, and/or `E3_PRIVATE_TOKEN` is present in a file with group/other access (`mode & 0o077 != 0`).
+- **Missing-credential error**: Raises `NotLoggedInError` (subclass of `E3Error`) when no credentials are available so interactive TUI entry points (`e3` / `e3 open`) can offer first-run onboarding while headless commands report an actionable `e3 login` / `e3 sso` message.
 - **`E3_PRIVATE_TOKEN` preservation**: Saves `E3_PRIVATE_TOKEN` when login/SSO/relogin responses include a non-empty `privatetoken`, without overwriting an existing saved value when Moodle omits `privatetoken` on token reuse.
 
 ## Safety Invariants
