@@ -23,5 +23,5 @@ High-level, strictly read-only course archiver orchestrating downloads, Markdown
 - Material downloads pass Moodle modification timestamps when available to refresh changed files even when file sizes match.
 - Course and site announcements paginate across all pages and include expired discussions for historical archives.
 - Course discussion headings display cleaned author names, falling back to `Unknown` when unavailable.
-- Site announcement attachments and embedded files are downloaded and linked locally.
+- Site announcement attachments and embedded files are downloaded and linked locally. Forum/site-news attachment export falls back from `fileurl` to `url` so unnormalized `mod_forum_get_discussion_posts` payloads are still archived.
 - Teacher archives include submission files, online text, and feedback under each assignment's `teaching/submissions` directory when available. Embedded assets from a participant's `online_text` and `feedback_comment` share a single deduplication set under `assets/` so identical basenames do not race or overwrite each other during concurrent downloads (since `_run_downloads()` disables downloader-level deduplication).

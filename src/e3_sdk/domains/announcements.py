@@ -295,6 +295,17 @@ def _normalize_posts_response(
     raw_posts = list(res.get("posts", [])) if isinstance(res, dict) else []
     roots = reconstruct_threads(raw_posts)
     for node in flatten_thread(roots):
+        raw_atts = node.get("attachments")
+        if isinstance(raw_atts, list):
+            normalized_atts: list[Any] = []
+            for att in raw_atts:
+                if isinstance(att, dict) and not att.get("fileurl") and att.get("url"):
+                    copied = dict(att)
+                    copied["fileurl"] = str(att["url"])
+                    normalized_atts.append(copied)
+                else:
+                    normalized_atts.append(att)
+            node["attachments"] = normalized_atts
         node["internal_links"] = extract_internal_links(
             str(node.get("message") or ""),
             base_url=base_url,

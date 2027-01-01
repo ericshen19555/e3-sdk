@@ -21,4 +21,5 @@ Read-only forum discovery, course announcements, site news, internal link extrac
 - Forum read-tracking is disabled on E3 (`istracked=false`, `unreadpostscount=null`), so this SDK never calls mark-read endpoints.
 - Site news uses `forumid=1` and contains posts with `timeend` display windows; expired posts are dropped when `filter_expired=True`.
 - `mod_forum_get_discussion_posts` returns posts newest-first with the root post last.
+- `mod_forum_get_discussion_posts` attachment dicts expose `"url"` without `"fileurl"` (unlike `mod_forum_get_forum_discussions`, which exposes `"fileurl"`). `_normalize_posts_response` shallow-copies those attachment dicts to populate `"fileurl"` without mutating raw payloads.
 - Post HTML frequently links to internal E3 URLs (`/mod/forum/view.php?f=`, `/mod/forum/discuss.php?d=`, `/mod/folder/view.php?id=`, `/blocks/dcpc_news/news/news_view.php?d=`), which `extract_internal_links` surfaces structurally.

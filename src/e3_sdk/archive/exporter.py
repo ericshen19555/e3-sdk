@@ -478,8 +478,8 @@ class CourseArchiver:
                     if attachments:
                         lines.append("**Attachments:**")
                         for att in attachments:
-                            att_name = str(att.get("filename") or _url_basename(str(att.get("fileurl") or "")))
-                            att_url = str(att.get("fileurl") or "")
+                            att_url = str(att.get("fileurl") or att.get("url") or "")
+                            att_name = str(att.get("filename") or _url_basename(att_url))
                             if not att_url:
                                 continue
                             unique = deduplicate_filename(sanitize_filename(att_name), used_assets)
@@ -791,7 +791,7 @@ class CourseArchiver:
                         msg_html, assets_dir, sn_dir, tasks, used_assets
                     ), ""])
                 for attachment in post.get("attachments") or []:
-                    url = str(attachment.get("fileurl") or "")
+                    url = str(attachment.get("fileurl") or attachment.get("url") or "")
                     if not url:
                         continue
                     name = str(attachment.get("filename") or _url_basename(url))
