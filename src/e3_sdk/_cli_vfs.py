@@ -968,7 +968,12 @@ def _material_item_node(
                 out.append(_material_file_node(mf, prefix=prefix))
         return out
 
-    is_dir = has_children and (item.modname == "folder" or len(item.files) + len(item.intro_files) > 1)
+    is_dir = has_children and (
+        item.modname == "folder"
+        or len(item.files) + len(item.intro_files) > 1
+        or bool(item.intro_files)
+    )
+    is_rich_dir = is_dir and item.modname in ("page", "url", "label")
     item_meta: dict[str, Any] = {}
     if item.modname == "url":
         item_web_url = _http_url_or_none(item.url) or _http_url_or_none(item.href)
@@ -976,7 +981,7 @@ def _material_item_node(
         item_web_url = _http_url_or_none(item.href)
     if item_web_url:
         item_meta["web_url"] = item_web_url
-    if is_dir:
+    if is_dir and not is_rich_dir:
         header_parts: list[str] = []
         if item.description:
             desc_md = html_to_markdown(item.description, base_url=client.base_url).strip()
@@ -1007,9 +1012,9 @@ def _material_item_node(
         timestamp=item.timemodified or None,
         rel_path=item_rel,
         children_loader=_children if has_children else None,
-        preview_loader=None if is_dir else _preview_item,
+        preview_loader=_preview_item if (not is_dir or is_rich_dir) else None,
         export_collector=_export_item,
-        expand_in_tree=is_dir,
+        expand_in_tree=is_dir and not is_rich_dir,
         preload_request=(
             ("mod_page_get_pages_by_courses", {"courseids": [course_id]})
             if item.modname == "page"
@@ -1161,8 +1166,8 @@ def _discussion_to_md(
         if attachments:
             lines.append("**Attachments:**")
             for att in attachments:
-                att_name = str(att.get("filename") or _url_basename(str(att.get("fileurl") or "")))
-                att_url = str(att.get("fileurl") or "")
+                att_url = str(att.get("fileurl") or att.get("url") or "")
+                att_name = str(att.get("filename") or _url_basename(att_url))
                 if tasks is not None and assets_dir is not None and md_dir is not None and att_url:
                     unique = deduplicate_filename(sanitize_filename(att_name), used_assets)
                     dest = assets_dir / unique
@@ -1173,6 +1178,44 @@ def _discussion_to_md(
                     lines.append(f"- {att_name} ({_fmt_size(att.get('filesize'))})")
             lines.append("")
     return "\n".join(lines).rstrip() + "\n"
+
+
+def _disc_has_known_attachments(disc: Mapping[str, Any]) -> bool:
+    if disc.get("attachments"):
+        return True
+    att_flag = disc.get("attachment")
+    if isinstance(att_flag, bool):
+        if att_flag:
+            return True
+    elif att_flag is not None and str(att_flag).strip() not in ("", "0", "false", "False"):
+        return True
+    raw_posts = disc.get("posts")
+    if raw_posts:
+        for post in flatten_thread(raw_posts):
+            if isinstance(post, Mapping) and post.get("attachments"):
+                return True
+    return False
+
+
+def _discussion_attachment_entries(
+    disc: Mapping[str, Any],
+    posts: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    flat = flatten_thread(posts) if posts else []
+    if not flat and disc.get("attachments"):
+        flat = [dict(disc)]
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for post in flat:
+        for att in post.get("attachments") or []:
+            if not isinstance(att, Mapping):
+                continue
+            url = str(att.get("fileurl") or att.get("url") or "").strip()
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            out.append(dict(att))
+    return out
 
 
 def _discussion_node(client: MoodleClient, disc: dict[str, Any], *, prefix: str, show_course: bool = False) -> VfsNode:
@@ -1210,6 +1253,67 @@ def _discussion_node(client: MoodleClient, disc: dict[str, Any], *, prefix: str,
         md = _discussion_to_md(client, disc, posts, md_dir=dest_root, assets_dir=assets_dir, tasks=tasks)
         return ExportPlan(downloads=tasks, generated=[GeneratedFile(md_path, md)])
 
+    has_attachments = _disc_has_known_attachments(disc)
+
+    def _children() -> list[VfsNode]:
+        posts = _get_posts()
+        entries = _discussion_attachment_entries(disc, posts)
+        out: list[VfsNode] = []
+        used_names: set[str] = set()
+        for idx, att in enumerate(entries):
+            furl = str(att.get("fileurl") or att.get("url") or "").strip()
+            if not furl:
+                continue
+            fname = str(att.get("filename") or _url_basename(furl))
+            unique = deduplicate_filename(sanitize_filename(fname), used_names)
+            fsize = int(att.get("filesize") or 0) or None
+            fts = int(att.get("timemodified") or 0) or None
+
+            def _dl_one(
+                dest_root: Path,
+                _url: str = furl,
+                _unique: str = unique,
+                _size: int | None = fsize,
+                _ts: int | None = fts,
+            ) -> ExportPlan:
+                return ExportPlan(
+                    downloads=[
+                        DownloadTask(
+                            url=_url,
+                            dest_path=dest_root / _unique,
+                            expected_size=_size,
+                            modified_time=_ts,
+                        )
+                    ]
+                )
+
+            def _file_preview(_n: str = fname, _s: int | None = fsize) -> str:
+                return f"# {_n}\n\n- Category: `ATTACH`\n- Size: {_fmt_size(_s)}\n\nPress `d` to download."
+
+            out.append(
+                VfsNode(
+                    id=f"{prefix}:disc:{disc_id}:att:{idx}:{unique}",
+                    label=fname,
+                    kind="file",
+                    is_dir=False,
+                    badge="ATTACH",
+                    size=fsize,
+                    timestamp=fts,
+                    rel_path=unique,
+                    preview_loader=_file_preview,
+                    export_collector=_dl_one,
+                    meta={
+                        "remote_file": {
+                            "url": furl,
+                            "filename": fname,
+                            "size": fsize,
+                            "mimetype": str(att.get("mimetype") or ""),
+                        }
+                    },
+                )
+            )
+        return out
+
     preload_req: tuple[str, dict[str, Any]] | None = (
         (
             "mod_forum_get_discussion_posts",
@@ -1232,10 +1336,11 @@ def _discussion_node(client: MoodleClient, disc: dict[str, Any], *, prefix: str,
         id=f"{prefix}:disc:{disc_id}",
         label=label,
         kind="discussion",
-        is_dir=False,
+        is_dir=has_attachments,
         badge=_author_name(disc),
         timestamp=ts,
         rel_path=_safe_segment(f"{disc_id}_{subject}", f"disc_{disc_id}") + ".md",
+        children_loader=_children if has_attachments else None,
         preview_loader=_preview,
         export_collector=_export,
         preload_request=preload_req,
@@ -2484,14 +2589,92 @@ def build_teaching_submissions_root(
             def _sub_export(dest_root: Path, _p: dict[str, Any] = p) -> ExportPlan:
                 return _participant_export(_p, dest_root)
 
+            file_entries: list[tuple[str, str, dict[str, Any]]] = []
+            for field_name, folder, tag in (
+                ("submitted_files", "files", "SUBMIT"),
+                ("feedback_files", "feedback", "FEEDBACK"),
+            ):
+                for entry in p.get(field_name) or []:
+                    if isinstance(entry, dict) and (entry.get("fileurl") or entry.get("url")):
+                        file_entries.append((folder, tag, entry))
+
+            def _sub_children(
+                _entries: list[tuple[str, str, dict[str, Any]]] = file_entries,
+                _idx: int = idx,
+            ) -> list[VfsNode]:
+                out: list[VfsNode] = []
+                used_by_folder: dict[str, set[str]] = {}
+                for fidx, (folder, tag, f) in enumerate(_entries):
+                    furl = str(f.get("fileurl") or f.get("url") or "").strip()
+                    fname = str(f.get("filename") or _url_basename(furl))
+                    used = used_by_folder.setdefault(folder, set())
+                    unique = deduplicate_filename(sanitize_filename(fname), used)
+                    fsize = int(f.get("filesize") or 0) or None
+                    fts = int(f.get("timemodified") or 0) or None
+
+                    def _dl_one(
+                        dest_root: Path,
+                        _url: str = furl,
+                        _folder: str = folder,
+                        _unique: str = unique,
+                        _size: int | None = fsize,
+                        _ts: int | None = fts,
+                    ) -> ExportPlan:
+                        return ExportPlan(
+                            downloads=[
+                                DownloadTask(
+                                    url=_url,
+                                    dest_path=dest_root / _folder / _unique,
+                                    expected_size=_size,
+                                    modified_time=_ts,
+                                )
+                            ]
+                        )
+
+                    def _file_preview(
+                        _n: str = fname,
+                        _t: str = tag,
+                        _s: int | None = fsize,
+                        _fd: str = folder,
+                    ) -> str:
+                        return (
+                            f"# {_n}\n\n- Category: `{_t}` (`{_fd}/`)\n"
+                            f"- Size: {_fmt_size(_s)}\n\nPress `d` to download."
+                        )
+
+                    out.append(
+                        VfsNode(
+                            id=f"c:{course_id}:a:{assign_id}:sub:{_idx}:{folder}:{fidx}:{unique}",
+                            label=fname,
+                            kind="file",
+                            is_dir=False,
+                            badge=tag,
+                            size=fsize,
+                            timestamp=fts,
+                            rel_path=f"{folder}/{unique}",
+                            preview_loader=_file_preview,
+                            export_collector=_dl_one,
+                            meta={
+                                "remote_file": {
+                                    "url": furl,
+                                    "filename": fname,
+                                    "size": fsize,
+                                    "mimetype": str(f.get("mimetype") or ""),
+                                }
+                            },
+                        )
+                    )
+                return out
+
             nodes.append(
                 VfsNode(
                     id=f"c:{course_id}:a:{assign_id}:sub:{idx}",
                     label=display,
                     kind="submission",
-                    is_dir=False,
+                    is_dir=bool(file_entries),
                     badge=status,
                     rel_path=_safe_segment(folder_name(p)),
+                    children_loader=_sub_children if file_entries else None,
                     preview_loader=_preview,
                     export_collector=_sub_export,
                     meta={"web_url": grading_web_url} if grading_web_url else {},
