@@ -5025,3 +5025,258 @@ def test_locate_from_overview_preserves_anchor_id_when_dest_loading():
     finally:
         release.set()
         loader.close()
+
+
+def test_vfs_web_url_mapping_and_no_token_leakage():
+    from e3_sdk import _cli_vfs
+    from e3_sdk.core.client import MoodleClient
+    from e3_sdk.domains.courses import ParsedCourse
+    from e3_sdk.domains.materials import CourseMaterials, MaterialFile, MaterialItem
+
+    base = "https://e3p.nycu.edu.tw"
+    client = MoodleClient(base_url=base, token="SECRET_TOKEN_XYZ")
+
+    root = _cli_vfs.build_workspace_root(client)
+    assert root.meta["web_url"] == f"{base}/my/"
+
+    course = ParsedCourse(
+        id=42,
+        shortname="1141.CS101",
+        fullname="Intro to CS",
+        term="1141",
+        code="CS101",
+        title_zh="計算機概論",
+        title_en="Intro to CS",
+        display_title="計算機概論",
+        category="CS",
+        is_ict=False,
+        is_test_zone=False,
+        archive_path="1141/CS101_Intro",
+    )
+    cnode = _cli_vfs.build_course_root(client, course)
+    assert cnode.meta["web_url"] == f"{base}/course/view.php?id=42"
+
+    # Materials: section (#section-N), resource, url, supervideo, file/subdir omit web_url.
+    mf = MaterialFile(
+        key="k1",
+        filename="slides.pdf",
+        filepath="/week1/",
+        url=f"{base}/webservice/pluginfile.php/99/mod_folder/content/0/slides.pdf?token=SECRET_TOKEN_XYZ",
+        size=1234,
+        ext="pdf",
+        kind="pdf",
+        is_video=False,
+        server_mimetype="application/pdf",
+        timemodified=1700000000,
+    )
+    folder_item = MaterialItem(
+        cmid=101,
+        instance=1,
+        modname="folder",
+        kind="folder",
+        title="Lecture Slides",
+        section_id=7,
+        section_name="Week 3",
+        visible=True,
+        description="",
+        afterlink="",
+        url=None,
+        href=f"{base}/mod/folder/view.php?id=101",
+        files=[mf],
+        intro_files=[],
+        dates={},
+        raw_dates=[],
+        timemodified=1700000000,
+    )
+    url_item = MaterialItem(
+        cmid=102,
+        instance=2,
+        modname="url",
+        kind="url",
+        title="External Ref",
+        section_id=7,
+        section_name="Week 3",
+        visible=True,
+        description="",
+        afterlink="",
+        url="https://example.org/docs",
+        href=f"{base}/mod/url/view.php?id=102",
+        files=[],
+        intro_files=[],
+        dates={},
+        raw_dates=[],
+        timemodified=1700000000,
+    )
+    sv_item = MaterialItem(
+        cmid=103,
+        instance=3,
+        modname="supervideo",
+        kind="supervideo",
+        title="Video 1",
+        section_id=7,
+        section_name="Week 3",
+        visible=True,
+        description="",
+        afterlink="",
+        url=None,
+        href=None,
+        files=[],
+        intro_files=[],
+        dates={},
+        raw_dates=[],
+        timemodified=1700000000,
+        skipped_reason="supervideo unsupported",
+    )
+    mat = CourseMaterials(
+        course_id=42,
+        sections=[{"id": 7, "section": 3, "name": "Week 3"}],
+        items=[folder_item, url_item, sv_item],
+        folders=[folder_item],
+        resources=[],
+        urls=[url_item],
+        pages=[],
+        labels=[],
+        supervideo_items=[sv_item],
+    )
+    mroot = _cli_vfs.build_materials_root(client, 42, materials=mat)
+    assert mroot.meta["web_url"] == f"{base}/course/view.php?id=42"
+    sec_node = mroot.load_children()[0]
+    assert sec_node.meta["web_url"] == f"{base}/course/view.php?id=42#section-3"
+    folder_node, url_node, sv_node = sec_node.load_children()
+    assert folder_node.meta["web_url"] == f"{base}/mod/folder/view.php?id=101"
+    assert url_node.meta["web_url"] == "https://example.org/docs"
+    assert sv_node.meta["web_url"] == f"{base}/mod/supervideo/view.php?id=103"
+    subdir_node = folder_node.load_children()[0]
+    assert subdir_node.kind == "subdir"
+    assert "web_url" not in subdir_node.meta
+    file_node = subdir_node.load_children()[0]
+    assert file_node.kind == "file"
+    assert "web_url" not in file_node.meta
+
+    # Discussion, assignment (with file + teaching_submissions), quiz/attempt.
+    disc = _cli_vfs._discussion_node(client, {"discussion": 55, "subject": "Hello"}, prefix="c:42:ann")
+    assert disc.meta["web_url"] == f"{base}/mod/forum/discuss.php?d=55"
+    disc_ext = _cli_vfs._discussion_node(
+        client, {"discussion": 56, "subject": "News", "url": f"{base}/blocks/dcpc_news/news/news_view.php?d=56"}, prefix="site_news"
+    )
+    assert disc_ext.meta["web_url"] == f"{base}/blocks/dcpc_news/news/news_view.php?d=56"
+
+    assign = _cli_vfs._assignment_node(
+        client,
+        42,
+        {
+            "id": 9,
+            "cmid": 901,
+            "name": "HW1",
+            "state": "todo",
+            "intro_attachments": [
+                {"filename": "spec.pdf", "fileurl": f"{base}/webservice/pluginfile.php/1/spec.pdf?token=SECRET", "filesize": 100}
+            ],
+        },
+        is_staff=True,
+    )
+    assert assign.meta["web_url"] == f"{base}/mod/assign/view.php?id=901"
+    a_children = assign.load_children()
+    assert "web_url" not in a_children[0].meta  # attachment file node omits web_url
+    assert a_children[1].meta["web_url"] == f"{base}/mod/assign/view.php?id=901&action=grading"
+
+    quiz = _cli_vfs._quiz_node(
+        client,
+        42,
+        {
+            "id": 12,
+            "coursemodule": 1201,
+            "name": "Quiz 1",
+            "state": "closed",
+            "attempts_list": [{"id": 777, "attempt": 1, "state": "finished"}],
+        },
+    )
+    assert quiz.meta["web_url"] == f"{base}/mod/quiz/view.php?id=1201"
+    assert quiz.load_children()[0].meta["web_url"] == f"{base}/mod/quiz/review.php?attempt=777"
+
+    # Grades, roster, calendar, mail, teaching submissions without cmid.
+    g_root = _cli_vfs.build_course_grades_root(client, 42)
+    assert g_root.meta["web_url"] == f"{base}/grade/report/user/index.php?id=42"
+    g_ov = _cli_vfs.build_grades_overview_root(client)
+    assert g_ov.meta["web_url"] == f"{base}/grade/report/overview/index.php"
+    r_root = _cli_vfs.build_roster_root(client, 42)
+    assert r_root.meta["web_url"] == f"{base}/user/index.php?id=42"
+    cal_root = _cli_vfs.build_calendar_root(client)
+    assert cal_root.meta["web_url"] == f"{base}/calendar/view.php?view=upcoming"
+    mail_root = _cli_vfs.build_mail_root(client)
+    assert mail_root.meta["web_url"] == f"{base}/local/dcpcmail/view.php?t=inbox&c=1"
+    unknown_mail = _cli_vfs.build_mail_root(MoodleClient(base_url="https://unknown.example", token="t"))
+    assert "web_url" not in unknown_mail.meta
+    t_no_cmid = _cli_vfs.build_teaching_submissions_root(client, 42, 9)
+    assert "web_url" not in t_no_cmid.meta
+
+
+def test_open_in_browser_key_fallback_and_plain_mode(monkeypatch, capsys):
+    from e3_sdk import _cli_browser
+
+    base = "https://e3.nycu.edu.tw"
+    file_leaf = VfsNode(id="f1", label="spec.pdf", kind="file")
+    meta_leaf = VfsNode(id="m1", label="course.json", kind="meta")
+    assign_dir = VfsNode(
+        id="a1",
+        label="HW1",
+        kind="assignment",
+        is_dir=True,
+        children_loader=lambda: [file_leaf, meta_leaf],
+        meta={"web_url": f"{base}/mod/assign/view.php?id=901"},
+    )
+    bad_leaf = VfsNode(id="bad", label="Bad", kind="url", meta={"web_url": "javascript:alert(1)"})
+    root = VfsNode(
+        id="root",
+        label="e3",
+        kind="dir",
+        is_dir=True,
+        children_loader=lambda: [assign_dir, bad_leaf],
+    )
+    state = BrowserState(root=root, base_url=base)
+
+    # Normal mode binds lowercase `o` and leaves uppercase `O` unbound.
+    assert state.handle_key("o") == "open_in_browser"
+    assert state.handle_key("O") is None
+
+    # Help text documents `o`.
+    assert "Open current item in browser" in _cli_browser._help_text()
+
+    # No web_url anywhere on stack.
+    empty_state = BrowserState(
+        root=VfsNode(id="empty_root", label="empty", kind="dir", is_dir=True, children_loader=lambda: []),
+        base_url=base,
+    )
+    assert empty_state.resolve_browser_url() == (None, "No browser URL for this item.")
+    _cli_browser._run_open_browser_action(empty_state, opener=lambda _u: (True, "should not run"))
+    assert "No browser URL" in empty_state.status
+
+    # Enter assignment -> highlight file_leaf -> falls back to assignment web_url.
+    state.enter()
+    assert state.highlighted is file_leaf
+    assert state.resolve_browser_url() == (f"{base}/mod/assign/view.php?id=901", None)
+    opened: list[str] = []
+    _cli_browser._run_open_browser_action(state, opener=lambda u: (opened.append(u) or True, "Opened in browser."))
+    assert opened == [f"{base}/mod/assign/view.php?id=901"]
+    assert state.status == "Opened in browser."
+    assert state.status_kind == "light"
+
+    # Blocked scheme rejected with sticky error status.
+    state.back()
+    state.move(1)
+    assert state.highlighted is bad_leaf
+    _cli_browser._run_open_browser_action(state, opener=lambda _u: (True, "never"))
+    assert state.status_kind == "sticky"
+    assert state.status_level == "error"
+    assert "Blocked" in state.status
+
+    # Plain browser `o#` opens the selected node's resolved URL.
+    plain_opened: list[str] = []
+    monkeypatch.setattr(_cli_browser, "open_url", lambda u: (plain_opened.append(u) or True, f"Opened {u}"))
+    inputs = iter(["o1", "q"])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(inputs))
+    pstate = BrowserState(root=root, base_url=base)
+    assert _cli_browser._run_plain_browser(object(), pstate) == 0  # type: ignore[arg-type]
+    assert plain_opened == [f"{base}/mod/assign/view.php?id=901"]
+    assert f"Opened {base}/mod/assign/view.php?id=901" in capsys.readouterr().out
+

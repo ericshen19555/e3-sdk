@@ -39,10 +39,13 @@ from e3_sdk._cli_vfs import (
     _discussion_node,
     _fmt_ts,
     _grades_to_md,
+    _http_url_or_none,
     _mail_to_md,
     _make_batch_export_meta,
     _material_item_node,
     _quiz_node,
+    _safe_mail_web_url,
+    _site_url,
     _safe_rel_subpath,
     _safe_segment,
 )
@@ -994,6 +997,7 @@ def _collect_course_overview_nodes(
                 export_collector=_grade_export,
                 meta={
                     "prefix": title if global_mode else "GRADE",
+                    "web_url": _site_url(client, f"grade/report/user/index.php?id={course_id}"),
                     "overview_course_id": course_id,
                     "overview_course_title": title,
                     "overview_grade_record": gitem,
@@ -1058,6 +1062,33 @@ def _collect_course_overview_nodes(
                 )
 
             mail_badge = "UNREAD" if unread else ("MAIL" if global_mode else "READ")
+            mail_id_raw = msg_dict.get("id")
+            mail_id: int | None = None
+            if mail_id_raw is not None:
+                try:
+                    mail_id = int(mail_id_raw)
+                except (TypeError, ValueError):
+                    mail_id = None
+            mail_ov_meta: dict[str, Any] = {
+                "prefix": title if global_mode else "MAIL",
+                "overview_jump": {
+                    "domain": "mail",
+                    "target_id": f"mail:inbox:{m_idx}",
+                    "path_ids": ["mail:inbox", f"mail:inbox:{m_idx}"],
+                    "anchor": "root",
+                },
+                "batch_export": _make_batch_export_meta(
+                    kind="mail",
+                    group_id="mail:inbox",
+                    title="inbox",
+                    stem="inbox",
+                    record=msg_dict,
+                    to_md=lambda recs: _mail_to_md("inbox", recs),
+                ),
+            }
+            mail_ov_url = _safe_mail_web_url(client.base_url, mail_id)
+            if mail_ov_url:
+                mail_ov_meta["web_url"] = mail_ov_url
             ov_node = VfsNode(
                 id=f"{id_prefix}:{course_id}:mail:{msg_dict.get('id') or m_idx}",
                 label=subject,
@@ -1067,23 +1098,7 @@ def _collect_course_overview_nodes(
                 timestamp=ts,
                 preview_loader=_mail_preview,
                 export_collector=_mail_export,
-                meta={
-                    "prefix": title if global_mode else "MAIL",
-                    "overview_jump": {
-                        "domain": "mail",
-                        "target_id": f"mail:inbox:{m_idx}",
-                        "path_ids": ["mail:inbox", f"mail:inbox:{m_idx}"],
-                        "anchor": "root",
-                    },
-                    "batch_export": _make_batch_export_meta(
-                        kind="mail",
-                        group_id="mail:inbox",
-                        title="inbox",
-                        stem="inbox",
-                        record=msg_dict,
-                        to_md=lambda recs: _mail_to_md("inbox", recs),
-                    ),
-                },
+                meta=mail_ov_meta,
             )
             _append_node(ov_node, ts)
 
@@ -1127,6 +1142,10 @@ def _collect_course_overview_nodes(
                 export_collector=_cal_export,
                 meta={
                     "prefix": title if global_mode else "EVENT",
+                    "web_url": (
+                        _http_url_or_none(ev.get("url"))
+                        or _site_url(client, "calendar/view.php?view=upcoming")
+                    ),
                     "overview_jump": {
                         "domain": "calendar",
                         "target_id": f"cal:{ev_idx}",
@@ -1265,6 +1284,7 @@ def compact_overview_grade_batches(
                 export_collector=_batch_export,
                 meta={
                     "prefix": prefix,
+                    "web_url": _site_url(client, f"grade/report/user/index.php?id={cid}"),
                     "overview_bucket": str(head.meta.get("overview_bucket") or "recent"),
                     "overview_jump": {
                         "domain": "grades",

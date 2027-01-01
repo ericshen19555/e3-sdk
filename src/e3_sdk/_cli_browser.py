@@ -2139,6 +2139,21 @@ class BrowserState:
             self.link_cursor = matched
             self._link_scroll_needed = True
 
+    def resolve_browser_url(self) -> tuple[str | None, str | None]:
+        """Resolve the Moodle browser URL for the highlighted node or nearest ancestor."""
+        candidates: list[VfsNode] = []
+        if self.highlighted is not None:
+            candidates.append(self.highlighted)
+        for frame in reversed(self.stack):
+            candidates.append(frame.node)
+        for node in candidates:
+            raw = node.meta.get("web_url")
+            if isinstance(raw, str):
+                cleaned = raw.strip()
+                if cleaned:
+                    return (cleaned, None)
+        return (None, "No browser URL for this item.")
+
     def current_preview_payload(self) -> PreviewPayload | None:
         if self.loader is None or not hasattr(self.loader, "get_preview_payload"):
             return None
@@ -2589,6 +2604,8 @@ class BrowserState:
             return "copy_default"
         if key == "Y":
             return "copy_reverse"
+        if key == "o":
+            return "open_in_browser"
         if key == "d":
             return "download_current"
         if key == "D":
@@ -2677,6 +2694,7 @@ def _help_text() -> str:
         "  m                 Toggle raw / formatted preview\n"
         "  f                 Focus preview links (1-9 jump, Enter/o open, y copy)\n"
         "  u                 Unique links list view\n"
+        "  o                 Open current item in browser\n"
         "  [ / ]             Previous / next PDF page\n"
         "\n"
         "Search & Selection\n"
@@ -4766,7 +4784,7 @@ def _build_frame_rows(
         if dl_bar is not None:
             footer_text = _style_str(dl_bar, _THEME.status_info, console)
         else:
-            hints = "↑/↓ move · → open · ← back · f links · u list · Space sel · y/Y copy · d dl · t tasks · / filter · ? help · q quit"
+            hints = "↑/↓ · →/← · o web · f/u links · Space sel · y/Y copy · d dl · t tasks · / filter · ? help · q quit"
             footer_text = _style_str(_truncate_cells(hints, footer_inner_w), _THEME.text_muted, console)
     rows.append(
         f"\x1b[{footer_top};1H\x1b[0m\x1b[2K"
@@ -5214,6 +5232,25 @@ def _run_copy_action(
     _run_copy_text_action(state, write_tty=write_tty)
 
 
+def _run_open_browser_action(
+    state: BrowserState,
+    *,
+    opener: Callable[[str], tuple[bool, str]] | None = None,
+) -> None:
+    """Resolve, validate, and open the current node's browser URL via *opener*."""
+    url, err = state.resolve_browser_url()
+    if url is None:
+        state.set_status(err or "No browser URL for this item.", kind="light")
+        return
+    badge, _style, allowed = _classify_url(url, state.base_url)
+    if not allowed:
+        state.set_status(f"Blocked {badge} URL: {url}", kind="sticky", level="error")
+        return
+    effective_opener = open_url if opener is None else opener
+    ok, msg = effective_opener(url)
+    state.set_status(msg, kind="light", level="normal" if ok else "error")
+
+
 def _run_open_link_action(
     state: BrowserState,
     *,
@@ -5413,7 +5450,7 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
             print(f"  ({state.status})")
             state.clear_status()
         try:
-            cmd = input("cmd (# open, s# sel, a all, c clear, p# preview, y/y# copy, d/d# dl, D batch, b back, q quit): ").strip()
+            cmd = input("cmd (# open, s# sel, a all, c clear, p# preview, o/o# browser, y/y# copy, d/d# dl, D batch, b back, q quit): ").strip()
         except (EOFError, KeyboardInterrupt):
             return 0
         if not cmd or cmd in ("q", "quit", "exit"):
@@ -5424,6 +5461,11 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
             state.select_all_toggle()
         elif cmd == "c":
             state.clear_selection()
+        elif cmd == "o":
+            _run_open_browser_action(state)
+            if state.status:
+                print(state.status)
+                state.clear_status()
         elif cmd == "y":
             if not state.selected:
                 print("Nothing selected; use y# to copy a single item.")
@@ -5468,13 +5510,20 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
                     state.stack.append(_Frame(node=node))
                 else:
                     print("\n" + node.load_preview())
-        elif len(cmd) > 1 and cmd[0] in ("s", "p", "y", "d") and cmd[1:].isdigit():
+        elif len(cmd) > 1 and cmd[0] in ("s", "p", "o", "y", "d") and cmd[1:].isdigit():
             idx = int(cmd[1:]) - 1
             if not (0 <= idx < len(entries)):
                 continue
             node = entries[idx]
             if cmd[0] == "p":
                 print("\n" + node.load_preview())
+            elif cmd[0] == "o":
+                state.frame.cursor = idx
+                state.frame.anchor_id = node.id
+                _run_open_browser_action(state)
+                if state.status:
+                    print(state.status)
+                    state.clear_status()
             elif cmd[0] == "y":
                 try:
                     text = node.load_preview()
@@ -5862,6 +5911,9 @@ def run_browser(
                         action = None
                     elif action == "open_focused_link":
                         _run_open_link_action(state)
+                        action = None
+                    elif action == "open_in_browser":
+                        _run_open_browser_action(state)
                         action = None
                     elif action == "copy_focused_link":
                         _run_copy_link_action(state, write_tty=_write_frame)

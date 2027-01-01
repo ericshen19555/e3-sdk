@@ -33,6 +33,7 @@ from e3_sdk.archive.paths import build_archive_path
 from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import DownloadCancelledError, E3Error
 from e3_sdk.core.files import deduplicate_filename, sanitize_filename
+from e3_sdk.core.site import join_site_url
 from e3_sdk.domains.announcements import (
     clean_author,
     flatten_thread,
@@ -49,7 +50,7 @@ from e3_sdk.domains.courses import (
     parse_course,
 )
 from e3_sdk.domains.grades import get_course_grade_items, get_overview_grades
-from e3_sdk.domains.mail import list_mail
+from e3_sdk.domains.mail import list_mail, mail_url
 from e3_sdk.domains.materials import (
     CourseMaterials,
     MaterialFile,
@@ -114,6 +115,32 @@ def _md_autolink(url: str) -> str:
     ):
         return f"<{cleaned}>"
     return cleaned
+
+
+def _site_url(client: MoodleClient, path: str) -> str:
+    """Build an absolute E3 web URL relative to *client.base_url*."""
+    return join_site_url(client.base_url, path)
+
+
+def _http_url_or_none(raw: Any) -> str | None:
+    """Return *raw* stripped when it is a non-empty ``http://`` or ``https://`` URL."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    return cleaned if cleaned.startswith(("http://", "https://")) else None
+
+
+def _safe_mail_web_url(
+    base_url: str,
+    message_id: int | None = None,
+    *,
+    plugin: str | None = None,
+) -> str | None:
+    """Return the internal mail web URL, or ``None`` if the mail plugin is undetectable."""
+    try:
+        return mail_url(base_url, message_id, plugin=plugin)
+    except ValueError:
+        return None
 
 
 def _author_name(item: dict[str, Any]) -> str:
@@ -767,7 +794,10 @@ def _material_item_node(
             rel_path=item_rel,
             downloadable=False,
             preview_loader=_sv_preview,
-            meta={"skipped_reason": item.skipped_reason},
+            meta={
+                "skipped_reason": item.skipped_reason,
+                "web_url": item.href or _site_url(client, f"mod/supervideo/view.php?id={item.cmid}"),
+            },
         )
 
     def _get_page_body() -> dict[str, Any] | None:
@@ -940,6 +970,12 @@ def _material_item_node(
 
     is_dir = has_children and (item.modname == "folder" or len(item.files) + len(item.intro_files) > 1)
     item_meta: dict[str, Any] = {}
+    if item.modname == "url":
+        item_web_url = _http_url_or_none(item.url) or _http_url_or_none(item.href)
+    else:
+        item_web_url = _http_url_or_none(item.href)
+    if item_web_url:
+        item_meta["web_url"] = item_web_url
     if is_dir:
         header_parts: list[str] = []
         if item.description:
@@ -1001,6 +1037,17 @@ def build_materials_root(
 
     def _load() -> list[VfsNode]:
         mat = state_cache.get_or_load("materials", lambda: get_course_materials(client, course_id))
+        section_nums: dict[int, int] = {}
+        for sec_raw in mat.sections:
+            if not isinstance(sec_raw, Mapping):
+                continue
+            sid_raw = sec_raw.get("id")
+            snum_raw = sec_raw.get("section")
+            if sid_raw is not None and snum_raw is not None:
+                try:
+                    section_nums[int(sid_raw)] = int(snum_raw)
+                except (TypeError, ValueError):
+                    pass
         sections: dict[str, list[MaterialItem]] = {}
         order: list[str] = []
         for item in mat.items:
@@ -1018,6 +1065,15 @@ def build_materials_root(
                 _material_item_node(client, course_id, item, page_cache=page_cache)
                 for item in sec_items
             ]
+            sec_num = next(
+                (section_nums[it.section_id] for it in sec_items if it.section_id in section_nums),
+                None,
+            )
+            sec_web_url = (
+                _site_url(client, f"course/view.php?id={course_id}#section-{sec_num}")
+                if sec_num is not None
+                else _site_url(client, f"course/view.php?id={course_id}")
+            )
 
             def _sec_children(_items: list[VfsNode] = item_nodes) -> list[VfsNode]:
                 return list(_items)
@@ -1032,6 +1088,7 @@ def build_materials_root(
                     rel_path=sec_rel,
                     children_loader=_sec_children,
                     expand_in_tree=True,
+                    meta={"web_url": sec_web_url},
                 )
             )
         return nodes
@@ -1049,6 +1106,7 @@ def build_materials_root(
             ("mod_folder_get_folders_by_courses", {"courseids": [int(course_id)]}),
         ),
         on_clear=_clear,
+        meta={"web_url": _site_url(client, f"course/view.php?id={course_id}")},
     )
 
 
@@ -1161,6 +1219,15 @@ def _discussion_node(client: MoodleClient, disc: dict[str, Any], *, prefix: str,
         else None
     )
 
+    disc_meta: dict[str, Any] = {}
+    if course_prefix:
+        disc_meta["prefix"] = course_prefix
+    disc_web_url = _http_url_or_none(disc.get("url"))
+    if not disc_web_url and disc_id:
+        disc_web_url = _site_url(client, f"mod/forum/discuss.php?d={disc_id}")
+    if disc_web_url:
+        disc_meta["web_url"] = disc_web_url
+
     return VfsNode(
         id=f"{prefix}:disc:{disc_id}",
         label=label,
@@ -1173,7 +1240,7 @@ def _discussion_node(client: MoodleClient, disc: dict[str, Any], *, prefix: str,
         export_collector=_export,
         preload_request=preload_req,
         on_clear=posts_cache.clear,
-        meta={"prefix": course_prefix} if course_prefix else {},
+        meta=disc_meta,
     )
 
 
@@ -1223,6 +1290,18 @@ def build_announcements_root(
         for fname, items in by_forum.items():
             frel = _safe_segment(fname, "forum")
             dnodes = [_discussion_node(client, d, prefix=f"c:{course_id}:f:{frel}") for d in items]
+            first_fid = 0
+            if items:
+                raw_fid = items[0].get("forum_id") or items[0].get("forum") or 0
+                try:
+                    first_fid = int(raw_fid)
+                except (TypeError, ValueError):
+                    first_fid = 0
+            forum_web_url = (
+                _site_url(client, f"mod/forum/view.php?f={first_fid}")
+                if first_fid > 0
+                else _site_url(client, f"course/view.php?id={course_id}")
+            )
 
             def _forum_children(_ds: list[VfsNode] = dnodes) -> list[VfsNode]:
                 return list(_ds)
@@ -1237,6 +1316,7 @@ def build_announcements_root(
                     rel_path=frel,
                     children_loader=_forum_children,
                     expand_in_tree=True,
+                    meta={"web_url": forum_web_url},
                 )
             )
         return nodes
@@ -1253,6 +1333,11 @@ def build_announcements_root(
             ("mod_forum_get_forums_by_courses", {"courseids": [int(course_id)]})
             if course_id is not None
             else None
+        ),
+        meta=(
+            {"web_url": _site_url(client, f"course/view.php?id={course_id}")}
+            if course_id is not None
+            else {}
         ),
     )
 
@@ -1457,6 +1542,13 @@ def _assignment_node(client: MoodleClient, course_id: int, assign: dict[str, Any
 
     file_entries = _assignment_file_entries(assign)
 
+    assign_cmid = int(assign.get("cmid") or 0) or None
+    assign_web_url = (
+        _site_url(client, f"mod/assign/view.php?id={assign_cmid}")
+        if assign_cmid
+        else _site_url(client, f"course/view.php?id={course_id}")
+    )
+
     def _children() -> list[VfsNode]:
         out: list[VfsNode] = []
         for folder, tag, f in file_entries:
@@ -1494,7 +1586,15 @@ def _assignment_node(client: MoodleClient, course_id: int, assign: dict[str, Any
                 )
             )
         if is_staff and aid:
-            out.append(build_teaching_submissions_root(client, course_id, aid, label="teaching_submissions"))
+            out.append(
+                build_teaching_submissions_root(
+                    client,
+                    course_id,
+                    aid,
+                    cmid=assign_cmid,
+                    label="teaching_submissions",
+                )
+            )
         return out
 
     has_children = bool(file_entries) or (is_staff and bool(aid))
@@ -1509,6 +1609,7 @@ def _assignment_node(client: MoodleClient, course_id: int, assign: dict[str, Any
         children_loader=_children if has_children else None,
         preview_loader=lambda: _build_md(),
         export_collector=_export,
+        meta={"web_url": assign_web_url},
     )
 
 
@@ -1535,6 +1636,7 @@ def build_assignments_root(
         rel_path="assignments",
         children_loader=_load,
         preload_request=("mod_assign_get_assignments", {"courseids": [int(course_id)]}),
+        meta={"web_url": _site_url(client, f"course/view.php?id={course_id}")},
     )
 
 
@@ -1630,6 +1732,11 @@ def _quiz_node(client: MoodleClient, course_id: int, quiz: dict[str, Any]) -> Vf
                 else None
             ),
             on_clear=review_cache.clear,
+            meta=(
+                {"web_url": _site_url(client, f"mod/quiz/review.php?attempt={att_id}")}
+                if att_id
+                else {}
+            ),
         )
 
     def _export_quiz(dest_root: Path) -> ExportPlan:
@@ -1638,6 +1745,13 @@ def _quiz_node(client: MoodleClient, course_id: int, quiz: dict[str, Any]) -> Vf
         for att in attempts:
             plan.merge(_attempt_node(att).export_collector(q_dir))  # type: ignore[misc]
         return plan
+
+    quiz_cmid = int(quiz.get("coursemodule") or 0) or None
+    quiz_web_url = (
+        _site_url(client, f"mod/quiz/view.php?id={quiz_cmid}")
+        if quiz_cmid
+        else _site_url(client, f"course/view.php?id={course_id}")
+    )
 
     return VfsNode(
         id=f"c:{course_id}:q:{qid}",
@@ -1650,6 +1764,7 @@ def _quiz_node(client: MoodleClient, course_id: int, quiz: dict[str, Any]) -> Vf
         children_loader=(lambda: [_attempt_node(a) for a in attempts]) if attempts else None,
         preview_loader=_quiz_md,
         export_collector=_export_quiz,
+        meta={"web_url": quiz_web_url},
     )
 
 
@@ -1669,6 +1784,7 @@ def build_quizzes_root(client: MoodleClient, course_id: int, *, label: str = "qu
         rel_path="quizzes",
         children_loader=_load,
         preload_request=("mod_quiz_get_quizzes_by_courses", {"courseids": [int(course_id)]}),
+        meta={"web_url": _site_url(client, f"course/view.php?id={course_id}")},
     )
 
 
@@ -1840,6 +1956,7 @@ def build_course_grades_root(
                     preview_loader=_preview,
                     export_collector=_grade_export,
                     meta={
+                        "web_url": _site_url(client, f"grade/report/user/index.php?id={course_id}"),
                         "batch_export": _make_batch_export_meta(
                             kind="grades",
                             group_id=f"c:{course_id}:grades",
@@ -1847,7 +1964,7 @@ def build_course_grades_root(
                             stem="grades",
                             record=item,
                             to_md=lambda recs: _grades_to_md(title, recs, base_url=client.base_url),
-                        )
+                        ),
                     },
                 )
             )
@@ -1873,6 +1990,7 @@ def build_course_grades_root(
         children_loader=_load,
         export_collector=_export,
         on_clear=cache.clear,
+        meta={"web_url": _site_url(client, f"grade/report/user/index.php?id={course_id}")},
     )
 
 
@@ -1923,6 +2041,7 @@ def build_grades_overview_root(
         rel_path="grades",
         children_loader=_load,
         preload_request=("gradereport_overview_get_course_grades", {}),
+        meta={"web_url": _site_url(client, "grade/report/overview/index.php")},
     )
 
 
@@ -1985,6 +2104,26 @@ def build_mail_root(
                     ]
                 )
 
+            msg_id_raw = msg_dict.get("id")
+            msg_id: int | None = None
+            if msg_id_raw is not None:
+                try:
+                    msg_id = int(msg_id_raw)
+                except (TypeError, ValueError):
+                    msg_id = None
+            msg_meta: dict[str, Any] = {
+                "batch_export": _make_batch_export_meta(
+                    kind="mail",
+                    group_id=f"mail:{folder}",
+                    title=label,
+                    stem=stem,
+                    record=msg_dict,
+                    to_md=lambda recs: _mail_to_md(label, recs),
+                )
+            }
+            msg_web_url = _safe_mail_web_url(client.base_url, msg_id, plugin=plugin)
+            if msg_web_url:
+                msg_meta["web_url"] = msg_web_url
             nodes.append(
                 VfsNode(
                     id=f"mail:{folder}:{idx}",
@@ -1996,16 +2135,7 @@ def build_mail_root(
                     downloadable=True,
                     preview_loader=_preview,
                     export_collector=_mail_export,
-                    meta={
-                        "batch_export": _make_batch_export_meta(
-                            kind="mail",
-                            group_id=f"mail:{folder}",
-                            title=label,
-                            stem=stem,
-                            record=msg_dict,
-                            to_md=lambda recs: _mail_to_md(label, recs),
-                        )
-                    },
+                    meta=msg_meta,
                 )
             )
         return nodes
@@ -2027,6 +2157,7 @@ def build_mail_root(
             ]
         )
 
+    mail_root_url = _safe_mail_web_url(client.base_url, plugin=plugin)
     return VfsNode(
         id=f"mail:{folder}",
         label=label,
@@ -2037,6 +2168,7 @@ def build_mail_root(
         children_loader=_load,
         export_collector=_export,
         on_clear=cache.clear,
+        meta={"web_url": mail_root_url} if mail_root_url else {},
     )
 
 
@@ -2094,6 +2226,10 @@ def build_calendar_root(
                 )
 
             cal_meta: dict[str, Any] = {
+                "web_url": (
+                    _http_url_or_none(ev.get("url"))
+                    or _site_url(client, "calendar/view.php?view=upcoming")
+                ),
                 "batch_export": _make_batch_export_meta(
                     kind="calendar",
                     group_id="calendar",
@@ -2101,7 +2237,7 @@ def build_calendar_root(
                     stem="calendar",
                     record=ev,
                     to_md=lambda recs: _calendar_to_md(label, recs, base_url=client.base_url),
-                )
+                ),
             }
             if cname != "-":
                 cal_meta["prefix"] = cname
@@ -2146,6 +2282,7 @@ def build_calendar_root(
         children_loader=_load,
         export_collector=_export,
         on_clear=cache.clear,
+        meta={"web_url": _site_url(client, "calendar/view.php?view=upcoming")},
     )
 
 
@@ -2192,6 +2329,7 @@ def build_roster_root(client: MoodleClient, course_id: int, *, label: str = "ros
                     preview_loader=_roster_preview,
                     export_collector=_roster_export,
                     meta={
+                        "web_url": _site_url(client, f"user/index.php?id={course_id}"),
                         "batch_export": _make_batch_export_meta(
                             kind="roster",
                             group_id=f"c:{course_id}:roster",
@@ -2199,7 +2337,7 @@ def build_roster_root(client: MoodleClient, course_id: int, *, label: str = "ros
                             stem="roster",
                             record=person,
                             to_md=lambda recs: _roster_to_md(label, recs),
-                        )
+                        ),
                     },
                 )
             )
@@ -2237,6 +2375,7 @@ def build_roster_root(client: MoodleClient, course_id: int, *, label: str = "ros
             ),
         ),
         on_clear=cache.clear,
+        meta={"web_url": _site_url(client, f"user/index.php?id={course_id}")},
     )
 
 
@@ -2245,11 +2384,17 @@ def build_teaching_submissions_root(
     course_id: int,
     assign_id: int,
     *,
+    cmid: int | None = None,
     fetch_statuses: bool = True,
     label: str = "submissions",
 ) -> VfsNode:
     """Build a VFS root for a teacher/TA assignment submission bundle."""
     cache = _ClosureCache()
+    grading_web_url = (
+        _site_url(client, f"mod/assign/view.php?id={int(cmid)}&action=grading")
+        if cmid
+        else None
+    )
 
     def _fetch() -> dict[str, Any]:
         return cache.get_or_load(
@@ -2349,6 +2494,7 @@ def build_teaching_submissions_root(
                     rel_path=_safe_segment(folder_name(p)),
                     preview_loader=_preview,
                     export_collector=_sub_export,
+                    meta={"web_url": grading_web_url} if grading_web_url else {},
                 )
             )
         return nodes
@@ -2386,6 +2532,7 @@ def build_teaching_submissions_root(
         children_loader=_load,
         export_collector=_export,
         on_clear=cache.clear,
+        meta={"web_url": grading_web_url} if grading_web_url else {},
     )
 
 
@@ -2506,6 +2653,7 @@ def build_course_root(
         meta={
             "dir_preview_header": " · ".join(header_parts),
             "overview_sections": True,
+            "web_url": _site_url(client, f"course/view.php?id={course.id}"),
         },
     )
 
@@ -2524,11 +2672,13 @@ def build_teaching_assignments_root(
         nodes: list[VfsNode] = []
         for assign in assignments:
             aid = int(assign.get("id") or 0)
+            cmid_val = int(assign.get("cmid") or 0) or None
             name = str(assign.get("name") or f"assignment_{aid}").strip()
             node = build_teaching_submissions_root(
                 client,
                 course_id,
                 aid,
+                cmid=cmid_val,
                 fetch_statuses=fetch_statuses,
                 label=name,
             )
@@ -2704,6 +2854,7 @@ def build_workspace_root(
         badge="ROOT",
         rel_path="",
         children_loader=lambda: list(children),
+        meta={"web_url": _site_url(client, "my/")},
         preview_loader=lambda: (
             "# E3 Interactive Browser\n\n"
             "Navigate the full read-only E3 virtual filesystem:\n\n"
