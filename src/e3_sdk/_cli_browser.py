@@ -1888,10 +1888,10 @@ class BrowserState:
             else (dest.id if not is_dir_dest else None)
         )
         if focus_id is not None:
+            self.frame.anchor_id = focus_id
             entries = self.current_entries()
             pos = next((i for i, n in enumerate(entries) if n.id == focus_id), None)
             if pos is not None:
-                self.frame.anchor_id = focus_id
                 self.frame.cursor = pos
 
         self.clamp_cursor()

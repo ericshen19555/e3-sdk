@@ -4949,3 +4949,79 @@ def test_read_key_wakes_immediately_on_wake_fd():
                 os.close(fd)
             except OSError:
                 pass
+
+
+def test_locate_from_overview_preserves_anchor_id_when_dest_loading():
+    import threading
+    import time
+
+    from e3_sdk._cli_browser import _AsyncVfsLoader
+
+    release = threading.Event()
+    item0 = VfsNode(id="c:1:a:0", label="HW0", kind="assignment", badge="TODO")
+    item1 = VfsNode(id="c:1:a:1", label="HW1", kind="assignment", badge="TODO")
+
+    def _load_assigns():
+        release.wait(timeout=2.0)
+        return [item0, item1]
+
+    assigns_dir = VfsNode(
+        id="c:1:assignments",
+        label="assignments",
+        kind="dir",
+        is_dir=True,
+        children_loader=_load_assigns,
+    )
+    ov_item = VfsNode(
+        id="ov:1:assign:1",
+        label="HW1",
+        kind="assignment",
+        badge="TODO",
+        meta={
+            "overview_jump": {
+                "domain": "assignments",
+                "target_id": "c:1:a:1",
+                "path_ids": ["c:1:assignments", "c:1:a:1"],
+            }
+        },
+    )
+    ov_dir = VfsNode(
+        id="c:1:overview",
+        label="overview",
+        kind="overview",
+        is_dir=True,
+        children_loader=lambda: [ov_item],
+    )
+    course_dir = VfsNode(
+        id="course:1",
+        label="Course 1",
+        kind="course",
+        is_dir=True,
+        children_loader=lambda: [ov_dir, assigns_dir],
+    )
+
+    loader = _AsyncVfsLoader(preview_debounce=0.0)
+    try:
+        state = BrowserState(root=course_dir, loader=loader)
+        # Wait for course_dir and enter overview
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not state.current_entries():
+            time.sleep(0.01)
+        state.enter()
+        while time.monotonic() < deadline and not state.current_entries():
+            time.sleep(0.01)
+        assert state.highlighted is not None and state.highlighted.id == "ov:1:assign:1"
+
+        assert state.locate_from_overview() is True
+        assert state.current_node.id == "c:1:assignments"
+        assert state.frame.anchor_id == "c:1:a:1"
+
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and state.is_loading_entries():
+            time.sleep(0.01)
+        assert state.highlighted is not None
+        assert state.highlighted.id == "c:1:a:1"
+    finally:
+        release.set()
+        loader.close()
