@@ -4834,22 +4834,38 @@ def test_async_loader_progressive_dir_updates_and_preview_invalidation():
         badge="SUBMITTED",
         preview_loader=lambda: "State: submitted",
     )
+    remote_stage1 = VfsNode(
+        id="ov:1:file:1",
+        label="spec.txt",
+        kind="file",
+        badge="FILE",
+        preview_loader=lambda: "Old remote",
+        meta={"remote_file": {"url": "https://example.invalid/spec.txt"}},
+    )
+    remote_stage2 = VfsNode(
+        id="ov:1:file:1",
+        label="spec.txt",
+        kind="file",
+        badge="FILE",
+        preview_loader=lambda: "New remote",
+        meta={"remote_file": {"url": "https://example.invalid/spec.txt"}},
+    )
 
     def _prog(on_progress):
         on_progress(None, "Loading overview (1/2 courses)...")
         loading_prog_emitted.set()
         release_stage1.wait(timeout=2.0)
-        on_progress([stage1_child], "Syncing assignment statuses...")
+        on_progress([stage1_child, remote_stage1], "Syncing assignment statuses...")
         stage1_emitted.set()
         release.wait(timeout=2.0)
-        return [stage2_child]
+        return [stage2_child, remote_stage2]
 
     root = VfsNode(
         id="ov:prog",
         label="overview",
         kind="overview",
         is_dir=True,
-        children_loader=lambda: [stage2_child],
+        children_loader=lambda: [stage2_child, remote_stage2],
         progressive_children_loader=_prog,
     )
 
@@ -4870,10 +4886,10 @@ def test_async_loader_progressive_dir_updates_and_preview_invalidation():
         status, items, err = loader.get_children_state(root)
         assert status == "ready"
         assert err is None
-        assert [n.badge for n in items] == ["PAST_DUE"]
+        assert [n.badge for n in items] == ["PAST_DUE", "FILE"]
         assert loader.get_dir_progress(root) == "Syncing assignment statuses..."
 
-        # Populate cached preview for stage1_child so we can verify invalidation
+        # Populate cached previews for stage1_child (local) and remote_stage1 (remote)
         deadline = time.monotonic() + 2.0
         prev_status = "loading"
         prev_text = ""
@@ -4884,6 +4900,8 @@ def test_async_loader_progressive_dir_updates_and_preview_invalidation():
             time.sleep(0.01)
         assert prev_status == "ready"
         assert prev_text == "State: past_due"
+        with loader._lock:
+            loader._prev_results[remote_stage1.id] = "Old remote"
 
         release.set()
         deadline = time.monotonic() + 2.0
@@ -4893,11 +4911,13 @@ def test_async_loader_progressive_dir_updates_and_preview_invalidation():
                 break
             time.sleep(0.01)
 
-        assert [n.badge for n in items] == ["SUBMITTED"]
+        assert [n.badge for n in items] == ["SUBMITTED", "FILE"]
         assert loader.get_dir_progress(root) is None
-        # Cached preview for stage1_child must have been invalidated
+        # Local preview is atomically refreshed (no loading flash / debounce tick)
+        assert loader.get_preview_state(stage2_child) == ("ready", "State: submitted")
+        # Remote-file preview is invalidated instead of eagerly fetched
         with loader._lock:
-            assert stage1_child.id not in loader._prev_results
+            assert remote_stage2.id not in loader._prev_results
     finally:
         loader.close()
 

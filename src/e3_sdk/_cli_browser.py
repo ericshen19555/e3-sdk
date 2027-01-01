@@ -593,21 +593,61 @@ class _AsyncVfsLoader:
                 return fn()
         return fn()
 
-    def _invalidate_replaced_child_previews(
+    def _collect_replaced_cached_children(
         self,
         prev_entries: Sequence[VfsNode] | None,
         new_entries: Sequence[VfsNode],
+    ) -> list[VfsNode]:
+        """Collect replaced child nodes that currently have a cached preview (caller holds _lock)."""
+        if not prev_entries:
+            return []
+        prev_by_id = {n.id: n for n in prev_entries}
+        return [
+            n
+            for n in new_entries
+            if (old := prev_by_id.get(n.id)) is not None
+            and old is not n
+            and n.id in self._prev_results
+        ]
+
+    @staticmethod
+    def _refresh_local_child_previews(
+        candidates: Sequence[VfsNode],
+    ) -> dict[str, str | None]:
+        """Refresh purely local leaf previews outside _lock; mark remote/dir previews None."""
+        refreshed: dict[str, str | None] = {}
+        for n in candidates:
+            if n.preview_loader is not None and not n.meta.get("remote_file"):
+                try:
+                    refreshed[n.id] = n.load_preview(refresh=True)
+                except Exception:
+                    refreshed[n.id] = None
+            else:
+                refreshed[n.id] = None
+        return refreshed
+
+    def _apply_replaced_child_previews(
+        self,
+        prev_entries: Sequence[VfsNode] | None,
+        new_entries: Sequence[VfsNode],
+        refreshed: Mapping[str, str | None],
     ) -> None:
-        """Drop cached previews for child nodes replaced by newer instances with the same ID."""
+        """Swap refreshed previews or invalidate stale ones for replaced children (caller holds _lock)."""
         if not prev_entries:
             return
         prev_by_id = {n.id: n for n in prev_entries}
         for n in new_entries:
             old = prev_by_id.get(n.id)
             if old is not None and old is not n:
-                self._prev_results.pop(n.id, None)
-                self._prev_payloads.pop(n.id, None)
-                self._prev_errors.pop(n.id, None)
+                refreshed_text = refreshed.get(n.id)
+                if refreshed_text is not None:
+                    self._prev_results[n.id] = refreshed_text
+                    self._prev_payloads.pop(n.id, None)
+                    self._prev_errors.pop(n.id, None)
+                else:
+                    self._prev_results.pop(n.id, None)
+                    self._prev_payloads.pop(n.id, None)
+                    self._prev_errors.pop(n.id, None)
 
     def _dir_worker(self) -> None:
         while True:
@@ -625,12 +665,22 @@ class _AsyncVfsLoader:
                 _node: VfsNode = node,
                 _version: int = version,
             ) -> None:
+                refreshed_children: dict[str, str | None] = {}
+                if partial_entries is not None:
+                    with self._lock:
+                        if self._stopped or self._dir_versions.get(_node.id, 0) != _version:
+                            return
+                        candidates = self._collect_replaced_cached_children(
+                            self._dir_results.get(_node.id), partial_entries
+                        )
+                    if candidates:
+                        refreshed_children = self._refresh_local_child_previews(candidates)
                 with self._lock:
                     if self._stopped or self._dir_versions.get(_node.id, 0) != _version:
                         return
                     if partial_entries is not None:
-                        self._invalidate_replaced_child_previews(
-                            self._dir_results.get(_node.id), partial_entries
+                        self._apply_replaced_child_previews(
+                            self._dir_results.get(_node.id), partial_entries, refreshed_children
                         )
                         self._dir_results[_node.id] = list(partial_entries)
                         self._dir_errors.pop(_node.id, None)
@@ -655,6 +705,17 @@ class _AsyncVfsLoader:
             except Exception as exc:  # pragma: no cover - defensive guard
                 entries = []
                 err = str(exc)
+            refreshed_children: dict[str, str | None] = {}
+            if err is None:
+                with self._lock:
+                    if self._dir_versions.get(node.id, 0) == version:
+                        candidates = self._collect_replaced_cached_children(
+                            self._dir_results.get(node.id), entries
+                        )
+                    else:
+                        candidates = []
+                if candidates:
+                    refreshed_children = self._refresh_local_child_previews(candidates)
             with self._lock:
                 if self._dir_versions.get(node.id, 0) == version:
                     self._dir_inflight.discard(node.id)
@@ -663,8 +724,8 @@ class _AsyncVfsLoader:
                         self._dir_errors[node.id] = err
                         self._dir_results.pop(node.id, None)
                     else:
-                        self._invalidate_replaced_child_previews(
-                            self._dir_results.get(node.id), entries
+                        self._apply_replaced_child_previews(
+                            self._dir_results.get(node.id), entries, refreshed_children
                         )
                         self._dir_results[node.id] = entries
                         self._dir_errors.pop(node.id, None)
@@ -723,6 +784,22 @@ class _AsyncVfsLoader:
                                 if partial_entries is not None
                                 else None
                             )
+                            refreshed_children: dict[str, str | None] = {}
+                            if partial_entries is not None:
+                                with self._lock:
+                                    if self._stopped or self._prev_versions.get(_node.id, 0) != _version:
+                                        return
+                                    if (
+                                        self._dir_versions.get(_dir_target.id, 0) == _dir_version
+                                        and _dir_target.id not in self._dir_inflight
+                                    ):
+                                        candidates = self._collect_replaced_cached_children(
+                                            self._dir_results.get(_dir_target.id), partial_entries
+                                        )
+                                    else:
+                                        candidates = []
+                                if candidates:
+                                    refreshed_children = self._refresh_local_child_previews(candidates)
                             with self._lock:
                                 if self._stopped or self._prev_versions.get(_node.id, 0) != _version:
                                     return
@@ -734,8 +811,10 @@ class _AsyncVfsLoader:
                                     and _dir_target.id not in self._dir_inflight
                                 ):
                                     if partial_entries is not None:
-                                        self._invalidate_replaced_child_previews(
-                                            self._dir_results.get(_dir_target.id), partial_entries
+                                        self._apply_replaced_child_previews(
+                                            self._dir_results.get(_dir_target.id),
+                                            partial_entries,
+                                            refreshed_children,
                                         )
                                         self._dir_results[_dir_target.id] = list(partial_entries)
                                         self._dir_errors.pop(_dir_target.id, None)
@@ -776,6 +855,21 @@ class _AsyncVfsLoader:
             except Exception as exc:  # pragma: no cover - defensive guard
                 text = ""
                 err = f"Preview unavailable: {exc}"
+            refreshed_children: dict[str, str | None] = {}
+            if err is None and is_dir_preview and loaded_entries is not None:
+                with self._lock:
+                    if (
+                        self._prev_versions.get(node.id, 0) == version
+                        and self._dir_versions.get(dir_target.id, 0) == dir_version
+                        and dir_target.id not in self._dir_inflight
+                    ):
+                        candidates = self._collect_replaced_cached_children(
+                            self._dir_results.get(dir_target.id), loaded_entries
+                        )
+                    else:
+                        candidates = []
+                if candidates:
+                    refreshed_children = self._refresh_local_child_previews(candidates)
             with self._lock:
                 if self._prev_versions.get(node.id, 0) == version:
                     self._prev_inflight.discard(node.id)
@@ -803,8 +897,10 @@ class _AsyncVfsLoader:
                         ):
                             self._dir_progress.pop(dir_target.id, None)
                             if loaded_entries is not None:
-                                self._invalidate_replaced_child_previews(
-                                    self._dir_results.get(dir_target.id), loaded_entries
+                                self._apply_replaced_child_previews(
+                                    self._dir_results.get(dir_target.id),
+                                    loaded_entries,
+                                    refreshed_children,
                                 )
                                 self._dir_results[dir_target.id] = loaded_entries
                                 self._dir_errors.pop(dir_target.id, None)
