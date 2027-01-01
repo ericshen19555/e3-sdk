@@ -5698,3 +5698,193 @@ def test_material_item_node_with_single_intro_file_is_rich_detail_folder():
         assert children[0].label == "guide.pdf"
         assert children[0].meta["remote_file"]["url"] == intro_mf.url
 
+
+def test_plan_b_dual_pane_and_wide_preview_scrolling():
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    long_body = "\n\n".join(f"Line {i}" for i in range(40))
+    items = [
+        VfsNode(id=f"item:{i}", label=f"Item {i}", kind="page", preview_loader=lambda b=long_body: b)
+        for i in range(25)
+    ]
+    root = VfsNode(id="r:planb", label="root", kind="dir", is_dir=True, children_loader=lambda: items)
+    state = BrowserState(root=root)
+
+    # Render once to populate _last_inner_h (height=20 -> body_h=14 -> inner_h=12 -> half_page=6)
+    console = Console(width=100, height=20, force_terminal=True, color_system="truecolor")
+    _cli_browser._render_frame(state, console, size=(100, 20))
+    assert state._last_inner_h == 12
+    assert state.half_page_step() == 6
+    assert state.preview_scroll_step() == 6
+
+    # Dual-pane: PgDn/PgUp/Ctrl-d/Ctrl-u jump left list by half-page; Home/End jump top/bottom
+    state.handle_key("PGDN")
+    assert state.frame.cursor == 6
+    state.handle_key("CTRL_D")
+    assert state.frame.cursor == 12
+    state.handle_key("PGUP")
+    assert state.frame.cursor == 6
+    state.handle_key("CTRL_U")
+    assert state.frame.cursor == 0
+    state.handle_key("END")
+    assert state.frame.cursor == 24
+    state.handle_key("HOME")
+    assert state.frame.cursor == 0
+
+    # Dual-pane: J/K scroll preview pane by half-page without moving cursor
+    state.handle_key("J")
+    assert state.preview_scroll == 6
+    assert state.frame.cursor == 0
+    state.handle_key("K")
+    assert state.preview_scroll == 0
+
+    # Wide preview pager mode
+    state.handle_key("TAB")
+    assert state.wide_preview is True
+    _cli_browser._render_frame(state, console, size=(100, 20))
+    expected_max = state._last_preview_max_scroll
+    assert expected_max is not None and expected_max > 0
+
+    # '/' is silently ignored in wide_preview
+    state.handle_key("/")
+    assert state.filtering is False
+
+    # UP/DOWN/j/k scroll preview ±1 without moving list cursor
+    state.handle_key("DOWN")
+    assert state.preview_scroll == 1
+    assert state.frame.cursor == 0
+    state.handle_key("j")
+    assert state.preview_scroll == 2
+    state.handle_key("UP")
+    assert state.preview_scroll == 1
+    state.handle_key("k")
+    assert state.preview_scroll == 0
+
+    # PGDN/CTRL_D/J/PGUP/CTRL_U/K scroll preview by half-page
+    state.handle_key("PGDN")
+    assert state.preview_scroll == 6
+    state.handle_key("CTRL_D")
+    assert state.preview_scroll == 12
+    state.handle_key("J")
+    assert state.preview_scroll == 18
+    state.handle_key("PGUP")
+    assert state.preview_scroll == 12
+    state.handle_key("CTRL_U")
+    assert state.preview_scroll == 6
+    state.handle_key("K")
+    assert state.preview_scroll == 0
+
+    # g/HOME and G/END jump preview top/bottom
+    state.handle_key("G")
+    assert state.preview_scroll == expected_max
+    state.handle_key("g")
+    assert state.preview_scroll == 0
+    state.handle_key("END")
+    assert state.preview_scroll == expected_max
+    state.handle_key("HOME")
+    assert state.preview_scroll == 0
+    assert state.frame.cursor == 0
+
+    # Leaving wide_preview restores list navigation and resets scroll on move
+    state.handle_key("ESC")
+    assert state.wide_preview is False
+    state.handle_key("J")
+    assert state.preview_scroll == 6
+    state.handle_key("DOWN")
+    assert state.frame.cursor == 1
+    assert state.preview_scroll == 0
+    assert state._last_preview_max_scroll is None
+
+    # Tall terminal (height=50 -> inner_h=42): PgDn/PgUp jump half-page (21), J/K cap at 8
+    _cli_browser._render_frame(state, console, size=(100, 50))
+    assert state._last_inner_h == 42
+    assert state.half_page_step() == 21
+    assert state.preview_scroll_step() == 8
+    state.handle_key("PGDN")
+    assert state.frame.cursor == 22
+    state.handle_key("PGUP")
+    assert state.frame.cursor == 1
+    state.handle_key("J")
+    assert state.preview_scroll == 8
+    state.handle_key("K")
+    assert state.preview_scroll == 0
+
+
+def test_help_overlay_scrolling():
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+
+    root = VfsNode(id="r:helpscroll", label="root", kind="dir", is_dir=True, children_loader=lambda: [])
+    state = BrowserState(root=root)
+    console = Console(width=80, height=18, force_terminal=True, color_system="truecolor")
+
+    state.handle_key("?")
+    assert state.show_help is True
+    assert state.help_scroll == 0
+
+    frame_top = _cli_browser._render_frame(state, console, size=(80, 18))
+    assert state._last_help_max_scroll > 0
+    assert f"(1/" in frame_top
+    assert "Keybindings (↑/↓ scroll, Esc/? close)" in frame_top
+
+    state.handle_key("DOWN")
+    assert state.help_scroll == 1
+    state.handle_key("j")
+    assert state.help_scroll == 2
+    state.handle_key("UP")
+    assert state.help_scroll == 1
+    state.handle_key("k")
+    assert state.help_scroll == 0
+
+    state.handle_key("PGDN")
+    assert state.help_scroll == state.half_page_step()
+    state.handle_key("CTRL_D")
+    assert state.help_scroll == state.half_page_step() * 2
+    state.handle_key("G")
+    assert state.help_scroll == state._last_help_max_scroll
+    frame_bot = _cli_browser._render_frame(state, console, size=(80, 18))
+    assert "Quit" in frame_bot
+    assert f"({state._last_help_max_scroll + 1}/" in frame_bot
+
+    state.handle_key("g")
+    assert state.help_scroll == 0
+
+    # ESC / ? / arbitrary key close help and reset help_scroll
+    state.handle_key("DOWN")
+    assert state.help_scroll == 1
+    state.handle_key("ESC")
+    assert state.show_help is False
+    assert state.help_scroll == 0
+
+    state.handle_key("?")
+    state.handle_key("j")
+    state.handle_key("?")
+    assert state.show_help is False
+    assert state.help_scroll == 0
+
+
+def test_read_key_decodes_ctrl_d_ctrl_u_and_home_end():
+    import os
+
+    from e3_sdk._cli_browser import _read_key
+
+    cases = [
+        (b"\x04", "CTRL_D"),
+        (b"\x15", "CTRL_U"),
+        (b"\x1b[1~", "HOME"),
+        (b"\x1b[4~", "END"),
+        (b"\x1b[7~", "HOME"),
+        (b"\x1b[8~", "END"),
+    ]
+    r_fd, w_fd = os.pipe()
+    try:
+        for payload, expected in cases:
+            os.write(w_fd, payload)
+            assert _read_key(r_fd, timeout=0.5) == expected
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+

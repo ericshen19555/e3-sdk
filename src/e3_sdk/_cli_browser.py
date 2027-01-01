@@ -1528,6 +1528,7 @@ class BrowserState:
     wide_preview: bool = False
     raw_preview: bool = False
     show_help: bool = False
+    help_scroll: int = 0
     status: str = ""
     status_kind: str = "light"
     status_level: str = "normal"
@@ -1555,6 +1556,9 @@ class BrowserState:
     _unique_links: list[_UniqueLink] = field(default_factory=list, repr=False)
     _visible_link_hints: dict[str, int] = field(default_factory=dict, repr=False)
     _last_term_w: int = 120
+    _last_inner_h: int = 16
+    _last_preview_max_scroll: int | None = None
+    _last_help_max_scroll: int = 0
     _last_preview_node_id: str | None = None
     loader: _AsyncVfsLoader | None = field(default=None, repr=False)
     spinner_tick: int = 0
@@ -1749,6 +1753,7 @@ class BrowserState:
             cur_id = entries[self.frame.cursor].id if entries else None
             if cur_id != self._refresh_anchor_id:
                 self.preview_scroll = 0
+                self._last_preview_max_scroll = None
                 self.pdf_page = 1
             self._refresh_anchor_id = None
 
@@ -1810,6 +1815,7 @@ class BrowserState:
             self.frame.anchor_id = entries[new_cursor].id
             self._refresh_anchor_id = None
             self.preview_scroll = 0
+            self._last_preview_max_scroll = None
             self.pdf_page = 1
             self._schedule_window_preload(entries)
 
@@ -1824,6 +1830,7 @@ class BrowserState:
             self.frame.anchor_id = entries[0].id
             self._refresh_anchor_id = None
             self.preview_scroll = 0
+            self._last_preview_max_scroll = None
             self.pdf_page = 1
             self._schedule_window_preload(entries)
 
@@ -1837,6 +1844,7 @@ class BrowserState:
                 self.frame.anchor_id = entries[last].id
                 self._refresh_anchor_id = None
                 self.preview_scroll = 0
+                self._last_preview_max_scroll = None
                 self.pdf_page = 1
                 self._schedule_window_preload(entries)
 
@@ -1986,6 +1994,7 @@ class BrowserState:
         self.stack = new_stack
         self.frame.highlight_ids = hl_ids
         self.preview_scroll = 0
+        self._last_preview_max_scroll = None
         self.pdf_page = 1
         self._refresh_anchor_id = None
         self.wide_preview = False
@@ -2034,6 +2043,7 @@ class BrowserState:
             else:
                 self.stack.append(_Frame(node=target))
             self.preview_scroll = 0
+            self._last_preview_max_scroll = None
             self.pdf_page = 1
             self._refresh_anchor_id = None
             self.clamp_cursor()
@@ -2055,6 +2065,7 @@ class BrowserState:
             self.frame.filter_query = ""
             self.clamp_cursor()
             self.preview_scroll = 0
+            self._last_preview_max_scroll = None
             self.pdf_page = 1
             self._refresh_anchor_id = None
             self.expire_status(on_keypress=True)
@@ -2133,8 +2144,21 @@ class BrowserState:
         self.selected.clear()
         self.set_status("Cleared all selections.", kind="light")
 
+    def half_page_step(self) -> int:
+        return max(1, self._last_inner_h // 2)
+
+    def preview_scroll_step(self) -> int:
+        return min(8, self.half_page_step())
+
     def scroll_preview(self, delta: int) -> None:
         self.preview_scroll = max(0, self.preview_scroll + delta)
+
+    def scroll_preview_bottom(self) -> None:
+        self.preview_scroll = (
+            self._last_preview_max_scroll
+            if self._last_preview_max_scroll is not None
+            else 10**9
+        )
 
     def focused_link(self) -> _PreviewLink | None:
         """Return the currently focused preview or unique link while in link mode."""
@@ -2359,6 +2383,7 @@ class BrowserState:
                     self.frame.anchor_id = entries[0].id
                 if entries[self.frame.cursor].id != prev_id:
                     self.preview_scroll = 0
+                    self._last_preview_max_scroll = None
                     self.pdf_page = 1
                     self._refresh_anchor_id = None
                     self._schedule_window_preload(entries)
@@ -2368,6 +2393,7 @@ class BrowserState:
             self.frame.scroll = 0
             if prev is not None:
                 self.preview_scroll = 0
+                self._last_preview_max_scroll = None
                 self.pdf_page = 1
                 self._refresh_anchor_id = None
 
@@ -2385,6 +2411,7 @@ class BrowserState:
         new_cur = self.highlighted
         if (new_cur.id if new_cur is not None else None) != (prev.id if prev is not None else None):
             self.preview_scroll = 0
+            self._last_preview_max_scroll = None
             self.pdf_page = 1
             self._refresh_anchor_id = None
         self._schedule_window_preload()
@@ -2392,7 +2419,32 @@ class BrowserState:
     def handle_key(self, key: str) -> str | None:
         """Process one decoded key token; return an action name when external I/O is needed."""
         if self.show_help:
+            if key in ("UP", "k"):
+                self.help_scroll = max(0, self.help_scroll - 1)
+                return None
+            if key in ("DOWN", "j"):
+                self.help_scroll += 1
+                return None
+            if key in ("PGDN", "CTRL_D"):
+                self.help_scroll += self.half_page_step()
+                return None
+            if key in ("PGUP", "CTRL_U"):
+                self.help_scroll = max(0, self.help_scroll - self.half_page_step())
+                return None
+            if key == "J":
+                self.help_scroll += self.preview_scroll_step()
+                return None
+            if key == "K":
+                self.help_scroll = max(0, self.help_scroll - self.preview_scroll_step())
+                return None
+            if key in ("g", "HOME"):
+                self.help_scroll = 0
+                return None
+            if key in ("G", "END"):
+                self.help_scroll = self._last_help_max_scroll
+                return None
             self.show_help = False
+            self.help_scroll = 0
             self.expire_status(on_keypress=True)
             return None
 
@@ -2467,11 +2519,17 @@ class BrowserState:
             if key in ("UP", "k"):
                 confirm.scroll = max(0, confirm.scroll - 1)
                 return None
-            if key in ("PGDN", "J"):
-                confirm.scroll += 8
+            if key in ("PGDN", "CTRL_D"):
+                confirm.scroll += self.half_page_step()
                 return None
-            if key in ("PGUP", "K"):
-                confirm.scroll = max(0, confirm.scroll - 8)
+            if key in ("PGUP", "CTRL_U"):
+                confirm.scroll = max(0, confirm.scroll - self.half_page_step())
+                return None
+            if key == "J":
+                confirm.scroll += self.preview_scroll_step()
+                return None
+            if key == "K":
+                confirm.scroll = max(0, confirm.scroll - self.preview_scroll_step())
                 return None
             return None
 
@@ -2490,10 +2548,16 @@ class BrowserState:
             if key in ("UP", "k"):
                 self.downloads_cursor = max(0, self.downloads_cursor - 1)
                 return None
-            if key == "g":
+            if key in ("PGDN", "CTRL_D"):
+                self.downloads_cursor += self.half_page_step()
+                return None
+            if key in ("PGUP", "CTRL_U"):
+                self.downloads_cursor = max(0, self.downloads_cursor - self.half_page_step())
+                return None
+            if key in ("g", "HOME"):
                 self.downloads_cursor = 0
                 return None
-            if key == "G":
+            if key in ("G", "END"):
                 if self.download_manager is not None:
                     rows = flatten_download_rows(self.download_manager.snapshot())
                     self.downloads_cursor = max(0, len(rows) - 1)
@@ -2539,6 +2603,7 @@ class BrowserState:
                 return "quit"
             if key == "?":
                 self.show_help = True
+                self.help_scroll = 0
                 return None
             if key in ("ESC", "f", "q"):
                 self.exit_link_mode()
@@ -2564,19 +2629,25 @@ class BrowserState:
                     self.link_cursor = (self.link_cursor - 1) % total
                     self._link_scroll_needed = True
                     return None
-                if key == "g" and total:
+                if key in ("g", "HOME") and total:
                     self.link_cursor = 0
                     self._link_scroll_needed = True
                     return None
-                if key == "G" and total:
+                if key in ("G", "END") and total:
                     self.link_cursor = total - 1
                     self._link_scroll_needed = True
                     return None
-                if key in ("PGDN", "J"):
-                    self.scroll_preview(8)
+                if key in ("PGDN", "CTRL_D"):
+                    self.scroll_preview(self.half_page_step())
                     return None
-                if key in ("PGUP", "K"):
-                    self.scroll_preview(-8)
+                if key in ("PGUP", "CTRL_U"):
+                    self.scroll_preview(-self.half_page_step())
+                    return None
+                if key == "J":
+                    self.scroll_preview(self.preview_scroll_step())
+                    return None
+                if key == "K":
+                    self.scroll_preview(-self.preview_scroll_step())
                     return None
                 if len(key) == 1 and "1" <= key <= "9" and total:
                     if key in self._visible_link_hints:
@@ -2597,10 +2668,10 @@ class BrowserState:
                 if key in ("UP", "k", "N") and total_u:
                     self.link_list_cursor = (self.link_list_cursor - 1) % total_u
                     return None
-                if key == "g" and total_u:
+                if key in ("g", "HOME") and total_u:
                     self.link_list_cursor = 0
                     return None
-                if key == "G" and total_u:
+                if key in ("G", "END") and total_u:
                     self.link_list_cursor = total_u - 1
                     return None
                 if len(key) == 1 and "1" <= key <= "9" and total_u:
@@ -2621,6 +2692,7 @@ class BrowserState:
             return None
         if key == "?":
             self.show_help = True
+            self.help_scroll = 0
             return None
         if key == "f":
             self.enter_link_mode("focus")
@@ -2629,6 +2701,8 @@ class BrowserState:
             self.enter_link_mode("list")
             return None
         if key == "/":
+            if self.wide_preview:
+                return None
             if not self.frame.filter_query:
                 cur = self.highlighted
                 self.frame.pre_filter_anchor_id = cur.id if cur is not None else self.frame.anchor_id
@@ -2645,16 +2719,40 @@ class BrowserState:
                 self.clear_status()
             return None
         if key in ("UP", "k"):
-            self.move(-1)
+            if self.wide_preview:
+                self.scroll_preview(-1)
+            else:
+                self.move(-1)
             return None
         if key in ("DOWN", "j"):
-            self.move(1)
+            if self.wide_preview:
+                self.scroll_preview(1)
+            else:
+                self.move(1)
             return None
-        if key == "g":
-            self.jump_top()
+        if key in ("PGDN", "CTRL_D"):
+            if self.wide_preview:
+                self.scroll_preview(self.half_page_step())
+            else:
+                self.move(self.half_page_step())
             return None
-        if key == "G":
-            self.jump_bottom()
+        if key in ("PGUP", "CTRL_U"):
+            if self.wide_preview:
+                self.scroll_preview(-self.half_page_step())
+            else:
+                self.move(-self.half_page_step())
+            return None
+        if key in ("g", "HOME"):
+            if self.wide_preview:
+                self.preview_scroll = 0
+            else:
+                self.jump_top()
+            return None
+        if key in ("G", "END"):
+            if self.wide_preview:
+                self.scroll_preview_bottom()
+            else:
+                self.jump_bottom()
             return None
         if key in ("RIGHT", "l", "ENTER"):
             self.enter()
@@ -2671,6 +2769,7 @@ class BrowserState:
         if key == "m":
             self.raw_preview = not self.raw_preview
             self.preview_scroll = 0
+            self._last_preview_max_scroll = None
             self.set_status(
                 "Preview: raw text" if self.raw_preview else "Preview: formatted",
                 kind="light",
@@ -2681,6 +2780,7 @@ class BrowserState:
             if payload is not None and payload.mode == "pdf" and self.pdf_page > 1:
                 self.pdf_page -= 1
                 self.preview_scroll = 0
+                self._last_preview_max_scroll = None
                 self.set_status(f"PDF page {self.pdf_page}/{payload.pdf_pages}", kind="light")
             return None
         if key == "]":
@@ -2688,13 +2788,14 @@ class BrowserState:
             if payload is not None and payload.mode == "pdf" and self.pdf_page < payload.pdf_pages:
                 self.pdf_page += 1
                 self.preview_scroll = 0
+                self._last_preview_max_scroll = None
                 self.set_status(f"PDF page {self.pdf_page}/{payload.pdf_pages}", kind="light")
             return None
-        if key in ("PGDN", "J"):
-            self.scroll_preview(8)
+        if key == "J":
+            self.scroll_preview(self.preview_scroll_step())
             return None
-        if key in ("PGUP", "K"):
-            self.scroll_preview(-8)
+        if key == "K":
+            self.scroll_preview(-self.preview_scroll_step())
             return None
         if key == " ":
             self.toggle_select()
@@ -2751,6 +2852,10 @@ def _read_key(fd: int, *, timeout: float | None = 0.1, wake_fd: int | None = Non
     ch = raw.decode("utf-8", errors="replace")
     if ch == "\x03":
         return "CTRL_C"
+    if ch == "\x04":
+        return "CTRL_D"
+    if ch == "\x15":
+        return "CTRL_U"
     if ch in ("\r", "\n"):
         return "ENTER"
     if ch in ("\x7f", "\x08"):
@@ -2771,6 +2876,10 @@ def _read_key(fd: int, *, timeout: float | None = 0.1, wake_fd: int | None = Non
             "[D": "LEFT",
             "[5~": "PGUP",
             "[6~": "PGDN",
+            "[1~": "HOME",
+            "[4~": "END",
+            "[7~": "HOME",
+            "[8~": "END",
             "[H": "HOME",
             "[F": "END",
             "OH": "HOME",
@@ -2792,12 +2901,13 @@ def _read_key(fd: int, *, timeout: float | None = 0.1, wake_fd: int | None = Non
 def _help_text() -> str:
     return (
         "Navigation\n"
-        "  ↑/↓ or j/k        Move cursor\n"
+        "  ↑/↓ or j/k        Move cursor (scroll 1 line in wide preview)\n"
+        "  PgDn/PgUp         Jump half-page (Ctrl-d/u alias; list or wide preview)\n"
         "  →/l or Enter      Open folder / toggle wide preview\n"
         "  L                 Expand overview path to canonical location\n"
         "  ←/h or Backspace  Go to parent folder\n"
-        "  g / G             Jump to top / bottom\n"
-        "  J/K or PgDn/PgUp  Scroll preview pane\n"
+        "  g / G             Jump to top / bottom (Home/End; list or wide preview)\n"
+        "  J / K             Scroll preview pane (up to 8 lines)\n"
         "  Tab               Toggle wide preview\n"
         "  m                 Toggle raw / formatted preview\n"
         "  f                 Focus preview links (1-9 jump, Enter/o open, y copy)\n"
@@ -3655,6 +3765,14 @@ def _build_dir_preview_content(
         recent = [c for c in children if c.meta.get("overview_bucket") != "upcoming"]
         avail_rows = max(1, pane_rows - header_rows)
 
+        def _append_all(items: Sequence[VfsNode], *, info_style: str = _THEME.text_muted) -> None:
+            for item in items:
+                lines.append(
+                    _format_preview_list_row(
+                        item, prefix="", width=width, console=console, info_style=info_style
+                    )
+                )
+
         def _append_capped(items: Sequence[VfsNode], budget: int, *, info_style: str = _THEME.text_muted) -> None:
             if budget <= 0 or not items:
                 return
@@ -3698,7 +3816,7 @@ def _build_dir_preview_content(
 
         up_title = f"Upcoming ({len(upcoming)})"
         if not upcoming:
-            _append_capped(recent, avail_rows, info_style=_THEME.text_muted)
+            _append_all(recent, info_style=_THEME.text_muted)
         elif not recent:
             if avail_rows <= 4:
                 _append_capped(upcoming, avail_rows, info_style=_THEME.item_upcoming_meta)
@@ -3707,17 +3825,15 @@ def _build_dir_preview_content(
                 _append_capped(upcoming, avail_rows - 1, info_style=_THEME.item_upcoming_meta)
         elif avail_rows <= 4:
             up_budget = min(len(upcoming), 1)
-            rec_budget = avail_rows - up_budget
             _append_capped(upcoming, up_budget, info_style=_THEME.item_upcoming_meta)
-            _append_capped(recent, rec_budget, info_style=_THEME.text_muted)
+            _append_all(recent, info_style=_THEME.text_muted)
         elif avail_rows <= 8:
             body = avail_rows - 1
             up_cap = min(2, max(1, body // 3))
             up_budget = min(len(upcoming), up_cap)
-            rec_budget = max(0, body - up_budget)
             _append_capped(upcoming, up_budget, info_style=_THEME.item_upcoming_meta)
             lines.append(_section_rule("Recent", _THEME.text_strong))
-            _append_capped(recent, rec_budget, info_style=_THEME.text_muted)
+            _append_all(recent, info_style=_THEME.text_muted)
         else:
             body = avail_rows - 2
             up_cap = max(2, int(body * 0.35))
@@ -3725,11 +3841,10 @@ def _build_dir_preview_content(
             rec_budget = max(0, body - up_budget)
             if rec_budget < 1 and up_budget > 1:
                 up_budget -= 1
-                rec_budget += 1
             lines.append(_section_rule(up_title, _THEME.status_warning_strong))
             _append_capped(upcoming, up_budget, info_style=_THEME.item_upcoming_meta)
             lines.append(_section_rule("Recent", _THEME.text_strong))
-            _append_capped(recent, rec_budget, info_style=_THEME.text_muted)
+            _append_all(recent, info_style=_THEME.text_muted)
         return header_segs, lines
 
     tree_budget = max(0, pane_rows - header_rows - len(children))
@@ -4115,6 +4230,7 @@ def _build_frame_rows(
     footer_h = 3
     body_h = max(6, term_h - header_h - footer_h)
     inner_h = max(4, body_h - 2)  # top + bottom panel border
+    state._last_inner_h = inner_h
 
     left_w, right_w = _compute_pane_widths(
         term_w, wide_preview=state.wide_preview, show_help=state.show_help
@@ -4182,7 +4298,14 @@ def _build_frame_rows(
 
     # Body
     if state.show_help:
-        help_lines = _render_help_lines(_content_budget(term_w), console)[:inner_h]
+        all_help_lines = _render_help_lines(_content_budget(term_w), console)
+        help_max_scroll = max(0, len(all_help_lines) - inner_h)
+        state._last_help_max_scroll = help_max_scroll
+        state.help_scroll = max(0, min(state.help_scroll, help_max_scroll))
+        help_lines = all_help_lines[state.help_scroll : state.help_scroll + inner_h]
+        help_title = "Keybindings (↑/↓ scroll, Esc/? close)"
+        if help_max_scroll > 0:
+            help_title += f" ({state.help_scroll + 1}/{len(all_help_lines)})"
         rows.append(
             f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
             + _box_top_row(
@@ -4190,7 +4313,7 @@ def _build_frame_rows(
                 1,
                 term_w,
                 _THEME.border_help,
-                "Keybindings (press any key to close)",
+                help_title,
                 console,
             )
         )
@@ -4304,6 +4427,7 @@ def _build_frame_rows(
                 nonlocal total_lines, max_scroll
                 total_lines = all_lines_count
                 max_scroll = max(0, total_lines - inner_h)
+                state._last_preview_max_scroll = max_scroll
                 if state.link_mode == "focus" and state._preview_links:
                     state.link_cursor = max(0, min(state.link_cursor, len(state._preview_links) - 1))
                     if state._link_scroll_needed:
@@ -4916,7 +5040,10 @@ def _build_frame_rows(
         if dl_bar is not None:
             footer_text = _style_str(dl_bar, _THEME.status_info, console)
         else:
-            hints = "↑/↓ · →/← · o web · f/u links · Space sel · y/Y copy · d dl · t tasks · / filter · ? help · q quit"
+            if state.wide_preview:
+                hints = "↑/↓ scroll · PgUp/PgDn half-page · g/G top/end · m raw · f/u links · o web · y copy · d dl · Esc/Tab back"
+            else:
+                hints = "↑/↓ · →/← · J/K preview · o web · f/u links · Space sel · y/Y copy · d dl · t tasks · / filter · ? help · q quit"
             footer_text = _style_str(_truncate_cells(hints, footer_inner_w), _THEME.text_muted, console)
     rows.append(
         f"\x1b[{footer_top};1H\x1b[0m\x1b[2K"

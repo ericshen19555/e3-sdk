@@ -483,13 +483,14 @@ def test_adaptive_overview_preview_heights_and_no_plus_one():
         meta={"overview_sections": True},
     )
 
-    # Normal height (H >= 9): both ruled section headers shown, flush-left, no "+1 more"
+    # Normal height (H >= 9): both ruled section headers shown, Upcoming stays capped, all Recent rendered
     lines_tall = _render_dir_preview_lines(ov, upcoming + recent, 70, console, OrderedDict(), max_rows=12)
     joined_tall = "\n".join(lines_tall)
     assert "── Upcoming (5) ──" in joined_tall
     assert "── Recent ──" in joined_tall
+    assert "… +3 more" in joined_tall
     assert "+1 more" not in joined_tall
-    assert len(lines_tall) <= 12
+    assert all(f"Rec {i}" in joined_tall for i in range(10))
     assert lines_tall[1].startswith("[ASSIGN]")
 
     # Color mode uses bold yellow for Upcoming rule, bold for Recent rule, yellow metadata for Upcoming
@@ -499,27 +500,29 @@ def test_adaptive_overview_preview_heights_and_no_plus_one():
     assert "\x1b[33m" in color_lines[1]
     assert "\x1b[1mRecent\x1b[0m" in "\n".join(color_lines)
 
-    # Short height (5 <= H <= 8): Recent rule only (no top "Upcoming" header)
+    # Short height (5 <= H <= 8): Recent rule only (no top "Upcoming" header), all Recent rendered
     lines_short = _render_dir_preview_lines(ov, upcoming + recent, 70, console, OrderedDict(), max_rows=6)
     joined_short = "\n".join(lines_short)
     assert "Upcoming" not in joined_short
     assert "── Recent ──" in joined_short
+    assert "… +5 more" in joined_short
     assert "+1 more" not in joined_short
-    assert len(lines_short) <= 6
+    assert all(f"Rec {i}" in joined_short for i in range(10))
 
-    # Ultra-short height (H <= 4): no section headers at all
+    # Ultra-short height (H <= 4): no section headers at all, all Recent rendered
     lines_tiny = _render_dir_preview_lines(ov, upcoming + recent, 70, console, OrderedDict(), max_rows=3)
     joined_tiny = "\n".join(lines_tiny)
     assert "Upcoming" not in joined_tiny
     assert "Recent" not in joined_tiny
-    assert len(lines_tiny) <= 3
+    assert all(f"Rec {i}" in joined_tiny for i in range(10))
 
-    # No upcoming: no section headers
+    # No upcoming: no section headers, all Recent rendered
     lines_no_up = _render_dir_preview_lines(ov, recent, 70, console, OrderedDict(), max_rows=10)
     joined_no_up = "\n".join(lines_no_up)
     assert "Upcoming" not in joined_no_up
     assert "Recent" not in joined_no_up
     assert "+1 more" not in joined_no_up
+    assert all(f"Rec {i}" in joined_no_up for i in range(10))
 
 
 def test_overview_stay_and_jump_navigation():
