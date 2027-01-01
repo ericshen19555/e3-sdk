@@ -670,3 +670,31 @@ def test_login_captures_private_token_and_get_autologin_url():
         fail_client.get_autologin_url(target, user_id=1)
     assert "PRIV_SECRET_999" not in str(net_exc.value)
     assert "***" in str(net_exc.value)
+
+
+def test_to_browser_pluginfile_url():
+    from e3_sdk.core.files import to_browser_pluginfile_url
+
+    base = "https://e3p.nycu.edu.tw"
+    # Strips /webservice and token/wstoken while preserving other query params and fragment.
+    assert (
+        to_browser_pluginfile_url(
+            f"{base}/webservice/pluginfile.php/123/mod_forum/post/45/img.png?token=ABC&forcedownload=1&wstoken=XYZ#top",
+            base,
+        )
+        == f"{base}/pluginfile.php/123/mod_forum/post/45/img.png?forcedownload=1#top"
+    )
+    # Preserves subdirectory prefix.
+    assert (
+        to_browser_pluginfile_url(
+            "https://moodle.example.edu/lms/webservice/pluginfile.php/9/a.pdf?token=T",
+            "https://moodle.example.edu/lms",
+        )
+        == "https://moodle.example.edu/lms/pluginfile.php/9/a.pdf"
+    )
+    # Leaves cross-origin URLs untouched.
+    other = "https://other.example/webservice/pluginfile.php/1/a.pdf?token=T"
+    assert to_browser_pluginfile_url(other, base) == other
+    # Leaves regular URLs untouched.
+    normal = f"{base}/pluginfile.php/1/a.pdf"
+    assert to_browser_pluginfile_url(normal, base) == normal

@@ -5405,3 +5405,296 @@ def test_open_in_browser_autologin_cooldown_lockout_and_async(tmp_path):
     finally:
         loader.close()
 
+
+def test_link_mode_rewrites_webservice_pluginfile_and_uses_autologin(tmp_path):
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_clipboard import BrowseCopyConfig
+
+    base = "https://e3p.nycu.edu.tw"
+    ws_img = f"{base}/webservice/pluginfile.php/123/mod_forum/post/45/lost.png?token=SECRET"
+    browser_img = f"{base}/pluginfile.php/123/mod_forum/post/45/lost.png"
+    md = f"# Lost item\n\n![photo]({ws_img})\n\n[direct]({ws_img})\n\n<https://example.org/ext>\n"
+
+    console = Console(force_terminal=True, color_system="standard", width=100, height=20)
+    segs = _cli_browser._render_markdown_lines(md, 96, console, base_url=base)
+    links = _cli_browser._extract_links_from_segment_lines(segs)
+    urls = [lnk.url for lnk in links]
+    assert browser_img in urls
+    assert all("/webservice/pluginfile.php/" not in u for u in urls)
+    assert all("SECRET" not in u for u in urls)
+    assert "https://example.org/ext" in urls
+
+    # Link mode open also normalizes /webservice/pluginfile.php/ and routes through auto-login.
+    class FakeClient:
+        def __init__(self) -> None:
+            self.base_url = base
+            self.private_token = "PT"
+            self.calls: list[str] = []
+
+        def get_autologin_url(self, url: str, *, timeout: float | None = 3.0) -> str:
+            self.calls.append(url)
+            return f"{base}/admin/tool/mobile/autologin.php?key=K&urltogo={url}"
+
+    leaf = VfsNode(id="disc1", label="Lost item", kind="discussion", preview_loader=lambda: md)
+    root = VfsNode(id="root", label="announcements", kind="dir", is_dir=True, children_loader=lambda: [leaf])
+    state = BrowserState(
+        root=root,
+        base_url=base,
+        copy_config=BrowseCopyConfig(browser_autologin=True, browser_autologin_cooldown=1800, link_exit_on_open=True),
+    )
+    state.enter_link_mode("focus")
+    state._preview_links = [_cli_browser._PreviewLink(url=ws_img, label="lost.png", line=0, col_start=0, col_end=8)]
+    state.link_cursor = 0
+
+    fake_client = FakeClient()
+    opened: list[str] = []
+    _cli_browser._run_open_link_action(
+        state,
+        client=fake_client,
+        opener=lambda u: (opened.append(u) or True, "Opened."),
+        state_path=tmp_path / "autologin_link.json",
+        now_fn=lambda: 10000.0,
+    )
+    assert fake_client.calls == [browser_img]
+    assert opened == [f"{base}/admin/tool/mobile/autologin.php?key=K&urltogo={browser_img}"]
+    assert state.status == "Opened in browser (auto-login)."
+    assert state.link_mode is None
+
+
+def test_discussion_node_rich_detail_folder_for_attachments(tmp_path):
+    class _DiscClient(_FakeClient):
+        def call(self, wsfunction, params=None):
+            if wsfunction == "mod_forum_get_discussion_posts":
+                return {
+                    "posts": [
+                        {
+                            "id": 200,
+                            "parentid": 0,
+                            "timecreated": 1700000000,
+                            "userfullname": "Prof",
+                            "message": "<p>See attached</p>",
+                            "attachments": [
+                                {
+                                    "filename": "seating.pdf",
+                                    "filesize": 1234,
+                                    "timemodified": 1700000010,
+                                    "url": "https://e3.example/pluginfile.php/10/mod_forum/attachment/200/seating.pdf",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            return {}
+
+    client = _DiscClient()
+
+    # 1. Inline 0-reply discussion with fileurl attachment -> Rich Detail folder.
+    inline = _cli_vfs._discussion_node(
+        client,
+        {
+            "discussion": 100,
+            "subject": "Final Exam",
+            "message": "<p>Details</p>",
+            "numreplies": 0,
+            "attachment": True,
+            "attachments": [
+                {
+                    "filename": "Final_Exam_Seating_Chart.pdf",
+                    "filesize": 173850,
+                    "timemodified": 1797776479,
+                    "mimetype": "application/pdf",
+                    "fileurl": "https://e3.example/webservice/pluginfile.php/1/mod_forum/attachment/100/Final_Exam_Seating_Chart.pdf",
+                }
+            ],
+            "author_clean": "TA",
+        },
+        prefix="c:1:ann",
+    )
+    assert inline.is_dir is True
+    assert inline.wants_dir_preview() is False
+    assert "Details" in inline.load_preview()
+    assert "Final_Exam_Seating_Chart.pdf" in inline.load_preview()
+    children = inline.load_children()
+    assert len(children) == 1
+    att = children[0]
+    assert att.kind == "file"
+    assert att.is_dir is False
+    assert att.badge == "ATTACH"
+    assert att.meta["remote_file"]["filename"] == "Final_Exam_Seating_Chart.pdf"
+    assert att.meta["remote_file"]["mimetype"] == "application/pdf"
+    child_plan = _cli_vfs.collect_export_plan([att], tmp_path / "single")
+    assert len(child_plan.downloads) == 1
+    assert child_plan.generated == []
+    assert child_plan.downloads[0].dest_path == tmp_path / "single" / "Final_Exam_Seating_Chart.pdf"
+    parent_plan = _cli_vfs.collect_export_plan([inline], tmp_path / "full")
+    assert len(parent_plan.generated) == 1
+    assert len(parent_plan.downloads) == 1
+    assert parent_plan.downloads[0].dest_path == tmp_path / "full" / "assets" / "d_100" / "Final_Exam_Seating_Chart.pdf"
+
+    # 2. Multi-reply discussion where list payload only has attachment=True and
+    #    mod_forum_get_discussion_posts returns "url" without "fileurl".
+    replied = _cli_vfs._discussion_node(
+        client,
+        {
+            "discussion": 200,
+            "subject": "Replied Notice",
+            "numreplies": 2,
+            "attachment": True,
+            "author_clean": "Prof",
+        },
+        prefix="c:1:ann",
+    )
+    assert replied.is_dir is True
+    assert replied.wants_dir_preview() is False
+    replied_children = replied.load_children()
+    assert len(replied_children) == 1
+    assert replied_children[0].label == "seating.pdf"
+    assert replied_children[0].badge == "ATTACH"
+    assert replied_children[0].meta["remote_file"]["url"].endswith("/seating.pdf")
+    replied_parent_plan = _cli_vfs.collect_export_plan([replied], tmp_path / "replied")
+    assert len(replied_parent_plan.downloads) == 1
+    assert replied_parent_plan.downloads[0].url.endswith("/seating.pdf")
+
+    # 3. Discussion without attachments (even with inline image) stays a leaf.
+    no_att = _cli_vfs._discussion_node(
+        client,
+        {
+            "discussion": 300,
+            "subject": "Inline Image Only",
+            "message": '<p><img src="https://e3.example/pluginfile.php/1/mod_forum/post/300/pic.png"></p>',
+            "numreplies": 0,
+            "attachment": False,
+            "attachments": [],
+            "author_clean": "TA",
+        },
+        prefix="c:1:ann",
+    )
+    assert no_att.is_dir is False
+    assert no_att.children_loader is None
+
+
+def test_teaching_submissions_rich_detail_folder_for_files(monkeypatch):
+    bundle = {
+        "participants": [
+            {
+                "id": 1,
+                "student_id": "1110001",
+                "fullname": "Alice",
+                "submitted": True,
+                "is_graded": True,
+                "grade": "95",
+                "submitted_files": [
+                    {
+                        "filename": "hw1.pdf",
+                        "fileurl": "https://e3.example/pluginfile.php/1/hw1.pdf",
+                        "filesize": 512,
+                        "mimetype": "application/pdf",
+                        "timemodified": 1700000001,
+                    }
+                ],
+                "feedback_files": [
+                    {
+                        "filename": "annotated.pdf",
+                        "url": "https://e3.example/pluginfile.php/2/annotated.pdf",
+                        "filesize": 640,
+                    }
+                ],
+            },
+            {
+                "id": 2,
+                "student_id": "1110002",
+                "fullname": "Bob",
+                "submitted": False,
+                "is_graded": False,
+                "submitted_files": [],
+                "feedback_files": [],
+            },
+        ]
+    }
+    monkeypatch.setattr(_cli_vfs, "get_assignment_teaching_bundle", lambda *a, **kw: bundle)
+    root = _cli_vfs.build_teaching_submissions_root(_FakeClient(), 42, 7, cmid=99, fetch_statuses=True)
+    students = root.load_children()
+    alice, bob = students
+    assert alice.is_dir is True
+    assert alice.wants_dir_preview() is False
+    assert "hw1.pdf" in alice.load_preview()
+    alice_files = alice.load_children()
+    assert [f.badge for f in alice_files] == ["SUBMIT", "FEEDBACK"]
+    assert [f.rel_path for f in alice_files] == ["files/hw1.pdf", "feedback/annotated.pdf"]
+    assert alice_files[0].meta["remote_file"]["url"].endswith("/hw1.pdf")
+    assert alice_files[1].meta["remote_file"]["url"].endswith("/annotated.pdf")
+    assert bob.is_dir is False
+    assert bob.children_loader is None
+
+
+def test_material_item_node_with_single_intro_file_is_rich_detail_folder():
+    from e3_sdk.domains.materials import MaterialFile, MaterialItem
+
+    intro_mf = MaterialFile(
+        key="k1",
+        filename="guide.pdf",
+        filepath="/",
+        url="https://e3.example/pluginfile.php/5/intro/guide.pdf",
+        size=2048,
+        ext="pdf",
+        kind="pdf",
+        is_video=False,
+        timemodified=1700000005,
+        is_intro_file=True,
+        server_mimetype="application/pdf",
+    )
+    page_item = MaterialItem(
+        cmid=10,
+        instance=1,
+        modname="page",
+        kind="page",
+        title="Syllabus Page",
+        section_id=1,
+        section_name="General",
+        visible=True,
+        description="<p>Read guide</p>",
+        afterlink="",
+        url=None,
+        href="https://e3.example/mod/page/view.php?id=10",
+        files=[],
+        intro_files=[intro_mf],
+        dates={},
+        raw_dates=[],
+        timemodified=1700000005,
+    )
+    url_item = MaterialItem(
+        cmid=11,
+        instance=2,
+        modname="url",
+        kind="url",
+        title="Course Video Link",
+        section_id=1,
+        section_name="General",
+        visible=True,
+        description="",
+        afterlink="",
+        url="https://example.com/video",
+        href="https://e3.example/mod/url/view.php?id=11",
+        files=[],
+        intro_files=[intro_mf],
+        dates={},
+        raw_dates=[],
+        timemodified=1700000005,
+    )
+    for item in (page_item, url_item):
+        node = _cli_vfs._material_item_node(
+            _FakeClient(), 42, item, page_cache=_cli_vfs._ClosureCache()
+        )
+        assert node.is_dir is True
+        assert node.preview_loader is not None
+        assert node.expand_in_tree is False
+        assert node.wants_dir_preview() is False
+        assert "dir_preview_header" not in node.meta
+        children = node.load_children()
+        assert len(children) == 1
+        assert children[0].kind == "file"
+        assert children[0].label == "guide.pdf"
+        assert children[0].meta["remote_file"]["url"] == intro_mf.url
+

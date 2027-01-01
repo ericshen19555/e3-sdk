@@ -91,6 +91,7 @@ from e3_sdk._cli_vfs import (
 )
 from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import E3Error, MoodleError
+from e3_sdk.core.files import to_browser_pluginfile_url
 from e3_sdk.core.site import extract_origin, is_same_site
 
 if HAS_RICH:
@@ -205,6 +206,21 @@ class _UniqueLink:
 
 
 _BARE_URL_RE = re.compile(r"https?://[^\s<>\"'）)】\]]+")
+_WS_PLUGINFILE_URL_RE = re.compile(
+    r"https?://[^\s<>\"'()）)】\]]*/webservice/pluginfile\.php/[^\s<>\"'()）)】\]]*",
+    re.IGNORECASE,
+)
+
+
+def _rewrite_browser_pluginfile_urls_in_text(text: str, base_url: str) -> str:
+    """Rewrite same-site ``/webservice/pluginfile.php/`` URLs to browser ``/pluginfile.php/`` URLs."""
+    if not text or "/webservice/pluginfile.php/" not in text.lower():
+        return text
+    effective_base = base_url.strip() or None
+    return _WS_PLUGINFILE_URL_RE.sub(
+        lambda m: to_browser_pluginfile_url(m.group(0), effective_base),
+        text,
+    )
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 _MD_AUTOLINK_RE = re.compile(r"<((?:https?://|mailto:)[^>\s]+)>")
 _ALLOWED_LINK_SCHEMES: frozenset[str] = frozenset({"http", "https", "mailto"})
@@ -2969,9 +2985,13 @@ def _render_markdown_lines(
     width: int,
     console: Console,
     cache: OrderedDict[tuple[str, int, str | None, bool], list[list[Segment]]] | None = None,
+    *,
+    base_url: str = "",
 ) -> list[list[Segment]]:
     """Off-screen render Markdown *text* into width-clamped Rich segment lines with LRU caching."""
     clean = _sanitize_terminal_text(text, multiline=True)
+    if base_url:
+        clean = _rewrite_browser_pluginfile_urls_in_text(clean, base_url)
     max_w = max(8, width)
     key = (clean, max_w, console.color_system, console.no_color)
     if cache is not None and key in cache:
@@ -3574,6 +3594,7 @@ def _build_dir_preview_content(
     max_rows: int | None = None,
     min_tree_children: int = 3,
     max_header_lines: int = 4,
+    base_url: str = "",
 ) -> tuple[list[list[Segment]] | None, list[str]]:
     """Return ``(header_seg_lines, body_lines)`` for directory preview rendering."""
     header_segs: list[list[Segment]] | None = None
@@ -3582,7 +3603,9 @@ def _build_dir_preview_content(
     header_md = str(node.meta.get("dir_preview_header") or "").strip()
     if header_md:
         try:
-            segs = _render_markdown_lines(header_md, width, console, md_cache)
+            segs = _render_markdown_lines(
+                header_md, width, console, md_cache, base_url=base_url
+            )
             trimmed_segs = list(segs)
             while trimmed_segs and not "".join(
                 getattr(s, "text", "") for s in trimmed_segs[-1] if getattr(s, "control", None) is None
@@ -4364,7 +4387,11 @@ def _build_frame_rows(
                 if loading_preview:
                     try:
                         seg_lines_for_render = _render_markdown_lines(
-                            preview_text, preview_content_w, console, state._preview_render_cache
+                            preview_text,
+                            preview_content_w,
+                            console,
+                            state._preview_render_cache,
+                            base_url=state.base_url,
                         )
                         extracted_links = _extract_links_from_segment_lines(seg_lines_for_render)
                     except Exception:
@@ -4387,6 +4414,7 @@ def _build_frame_rows(
                         console,
                         state._preview_render_cache,
                         max_rows=inner_h,
+                        base_url=state.base_url,
                     )
                     if header_segs:
                         seg_lines_for_render = header_segs
@@ -4406,7 +4434,11 @@ def _build_frame_rows(
                     title_badge = f" [PDF p.{state.pdf_page}/{total_pages} · {level}]"
                     try:
                         pdf_segs: list[list[Any]] | None = _render_markdown_lines(
-                            payload.text, preview_content_w, console, state._preview_render_cache
+                            payload.text,
+                            preview_content_w,
+                            console,
+                            state._preview_render_cache,
+                            base_url=state.base_url,
                         )
                         pdf_text_fallback: list[str] | None = None
                     except Exception:
@@ -4506,7 +4538,11 @@ def _build_frame_rows(
                         title_badge = " [CARD]"
                         try:
                             seg_lines_for_render = _render_markdown_lines(
-                                formatted_card, preview_content_w, console, state._preview_render_cache
+                                formatted_card,
+                                preview_content_w,
+                                console,
+                                state._preview_render_cache,
+                                base_url=state.base_url,
                             )
                             extracted_links = _extract_links_from_segment_lines(seg_lines_for_render)
                         except Exception:
@@ -4548,7 +4584,11 @@ def _build_frame_rows(
                                 title_badge = f" [{payload.badge}]"
                             try:
                                 seg_lines_for_render = _render_markdown_lines(
-                                    preview_text, preview_content_w, console, state._preview_render_cache
+                                    preview_text,
+                                    preview_content_w,
+                                    console,
+                                    state._preview_render_cache,
+                                    base_url=state.base_url,
                                 )
                                 extracted_links = _extract_links_from_segment_lines(seg_lines_for_render)
                             except Exception:
@@ -5467,6 +5507,72 @@ def _open_url_with_autologin(
     return (False, msg, "error")
 
 
+def _open_browser_target(
+    state: BrowserState,
+    url: str,
+    *,
+    client: Any = None,
+    opener: Callable[[str], tuple[bool, str]] | None = None,
+    loader: _AsyncVfsLoader | None = None,
+    state_path: Path | None = None,
+    now_fn: Callable[[], float] | None = None,
+) -> bool:
+    """Normalize, validate, and open *url* (using auto-login when eligible).
+
+    Returns ``True`` when the URL was opened or queued for asynchronous opening.
+    """
+    effective_base = state.base_url or str(getattr(client, "base_url", "") or "")
+    target_url = to_browser_pluginfile_url(url, effective_base or None)
+    badge, _style, allowed = _classify_url(target_url, effective_base)
+    if not allowed:
+        state.set_status(f"Blocked {badge} URL: {target_url}", kind="sticky", level="error")
+        return False
+    effective_opener = open_url if opener is None else opener
+    effective_now = time.time if now_fn is None else now_fn
+    cooldown = max(_AUTOLOGIN_LOCKOUT_SECONDS, float(state.copy_config.browser_autologin_cooldown))
+    should_auto = (
+        bool(state.copy_config.browser_autologin)
+        and client is not None
+        and hasattr(client, "get_autologin_url")
+        and bool(effective_base)
+        and is_same_site(target_url, effective_base)
+        and bool(getattr(client, "private_token", None))
+        and _should_attempt_autologin(
+            effective_base,
+            now=effective_now(),
+            cooldown_sec=cooldown,
+            state_path=state_path,
+        )
+    )
+    if not should_auto:
+        ok, msg = effective_opener(target_url)
+        state.set_status(msg, kind="light", level="normal" if ok else "error")
+        return ok
+    if loader is not None and hasattr(loader, "submit_browser_open"):
+        state.set_status("Opening in browser...", kind="busy")
+        loader.submit_browser_open(
+            target_url,
+            base_url=effective_base,
+            client=client,
+            opener=effective_opener,
+            cooldown_sec=cooldown,
+            state_path=state_path,
+            now_fn=effective_now,
+        )
+        return True
+    ok, msg, level = _open_url_with_autologin(
+        target_url,
+        base_url=effective_base,
+        client=client,
+        opener=effective_opener,
+        cooldown_sec=cooldown,
+        state_path=state_path,
+        now_fn=effective_now,
+    )
+    state.set_status(msg, kind="light", level=level)
+    return ok
+
+
 def _run_open_browser_action(
     state: BrowserState,
     *,
@@ -5481,54 +5587,15 @@ def _run_open_browser_action(
     if url is None:
         state.set_status(err or "No browser URL for this item.", kind="light")
         return
-    effective_base = state.base_url or str(getattr(client, "base_url", "") or "")
-    badge, _style, allowed = _classify_url(url, effective_base)
-    if not allowed:
-        state.set_status(f"Blocked {badge} URL: {url}", kind="sticky", level="error")
-        return
-    effective_opener = open_url if opener is None else opener
-    effective_now = time.time if now_fn is None else now_fn
-    cooldown = max(_AUTOLOGIN_LOCKOUT_SECONDS, float(state.copy_config.browser_autologin_cooldown))
-    should_auto = (
-        bool(state.copy_config.browser_autologin)
-        and client is not None
-        and hasattr(client, "get_autologin_url")
-        and bool(effective_base)
-        and is_same_site(url, effective_base)
-        and bool(getattr(client, "private_token", None))
-        and _should_attempt_autologin(
-            effective_base,
-            now=effective_now(),
-            cooldown_sec=cooldown,
-            state_path=state_path,
-        )
-    )
-    if not should_auto:
-        ok, msg = effective_opener(url)
-        state.set_status(msg, kind="light", level="normal" if ok else "error")
-        return
-    if loader is not None and hasattr(loader, "submit_browser_open"):
-        state.set_status("Opening in browser...", kind="busy")
-        loader.submit_browser_open(
-            url,
-            base_url=effective_base,
-            client=client,
-            opener=effective_opener,
-            cooldown_sec=cooldown,
-            state_path=state_path,
-            now_fn=effective_now,
-        )
-        return
-    _ok, msg, level = _open_url_with_autologin(
+    _open_browser_target(
+        state,
         url,
-        base_url=effective_base,
         client=client,
-        opener=effective_opener,
-        cooldown_sec=cooldown,
+        opener=opener,
+        loader=loader,
         state_path=state_path,
-        now_fn=effective_now,
+        now_fn=now_fn,
     )
-    state.set_status(msg, kind="light", level=level)
 
 
 def _apply_open_events(state: BrowserState, loader: _AsyncVfsLoader | None) -> None:
@@ -5541,20 +5608,27 @@ def _apply_open_events(state: BrowserState, loader: _AsyncVfsLoader | None) -> N
 def _run_open_link_action(
     state: BrowserState,
     *,
-    opener: Callable[[str], tuple[bool, str]] = open_url,
+    client: Any = None,
+    opener: Callable[[str], tuple[bool, str]] | None = None,
+    loader: _AsyncVfsLoader | None = None,
+    state_path: Path | None = None,
+    now_fn: Callable[[], float] | None = None,
 ) -> None:
     """Validate and open the currently focused preview link via *opener*."""
     lnk = state.focused_link()
     if lnk is None:
         state.set_status("No link focused.", kind="light")
         return
-    badge, _style, allowed = _classify_url(lnk.url, state.base_url)
-    if not allowed:
-        state.set_status(f"Blocked {badge} URL: {lnk.url}", kind="sticky", level="error")
-        return
-    ok, msg = opener(lnk.url)
-    state.set_status(msg, kind="light", level="normal" if ok else "error")
-    if ok and state.copy_config.link_exit_on_open:
+    launched = _open_browser_target(
+        state,
+        lnk.url,
+        client=client,
+        opener=opener,
+        loader=loader,
+        state_path=state_path,
+        now_fn=now_fn,
+    )
+    if launched and state.copy_config.link_exit_on_open:
         state.exit_link_mode()
 
 
@@ -6199,7 +6273,7 @@ def run_browser(
                         _run_copy_action(state, reverse=True, write_tty=_write_frame, client=client)
                         action = None
                     elif action == "open_focused_link":
-                        _run_open_link_action(state)
+                        _run_open_link_action(state, client=client, loader=loader)
                         action = None
                     elif action == "open_in_browser":
                         _run_open_browser_action(state, client=client, loader=loader)

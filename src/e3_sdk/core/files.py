@@ -110,6 +110,35 @@ def rewrite_pluginfile_url(url: str, base_url: str | None = None) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, rewritten_path, parsed.query, parsed.fragment))
 
 
+def to_browser_pluginfile_url(url: str, base_url: str | None = None) -> str:
+    """Rewrite a ``/webservice/pluginfile.php/`` URL to cookie-auth ``/pluginfile.php/``.
+
+    Preserves subdirectory prefixes and non-token query parameters, strips
+    ``token``/``wstoken`` query parameters so browser URLs never carry API
+    credentials, and leaves cross-origin URLs untouched when ``base_url`` is given.
+    """
+    if not url:
+        return url
+
+    if base_url is not None:
+        normalized = normalize_base_url(base_url)
+        if not is_same_site(url, normalized):
+            return url
+
+    parsed = urlsplit(url)
+    path = parsed.path
+    if _WEBSERVICE_PLUGINFILE_SEGMENT not in path:
+        return url
+
+    rewritten_path = path.replace(_WEBSERVICE_PLUGINFILE_SEGMENT, _PLUGINFILE_SEGMENT, 1)
+    params = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key.lower() not in ("token", "wstoken")
+    ]
+    return urlunsplit((parsed.scheme, parsed.netloc, rewritten_path, urlencode(params), parsed.fragment))
+
+
 def attach_token(url: str, token: str, base_url: str | None = None) -> str:
     """Rewrite ``/pluginfile.php/`` URLs and attach a single ``token=`` query parameter.
 
