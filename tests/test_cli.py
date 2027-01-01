@@ -27,6 +27,7 @@ class _FakeClient:
     def __init__(self, base_url, token=None, **kwargs):
         self.base_url = base_url
         self.token = token
+        self.private_token = kwargs.get("private_token")
 
     def __enter__(self):
         return self

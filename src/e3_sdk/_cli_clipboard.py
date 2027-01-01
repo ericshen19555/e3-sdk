@@ -77,6 +77,8 @@ class BrowseCopyConfig:
     open_on_download: bool = False
     link_auto_expand: bool = False
     link_exit_on_open: bool = False
+    browser_autologin: bool = True
+    browser_autologin_cooldown: int = 1800
 
     @property
     def max_file_bytes(self) -> int:
@@ -186,6 +188,11 @@ def load_browse_copy_config(
         open_on_download=_parse_bool(_get("open_on_download", "E3_OPEN_ON_DOWNLOAD"), False),
         link_auto_expand=_parse_bool(_get("link_auto_expand", "E3_LINK_AUTO_EXPAND"), False),
         link_exit_on_open=_parse_bool(_get("link_exit_on_open", "E3_LINK_EXIT_ON_OPEN"), False),
+        browser_autologin=_parse_bool(_get("browser_autologin", "E3_BROWSER_AUTOLOGIN"), True),
+        browser_autologin_cooldown=max(
+            360,
+            _parse_positive_int(_get("browser_autologin_cooldown", "E3_BROWSER_AUTOLOGIN_COOLDOWN"), 1800),
+        ),
     )
 
 

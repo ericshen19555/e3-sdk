@@ -402,6 +402,10 @@ class CachingMoodleClient:
         return self._inner.token
 
     @property
+    def private_token(self) -> str | None:
+        return self._inner.private_token
+
+    @property
     def timeout(self) -> float:
         return self._inner.timeout
 
@@ -413,12 +417,33 @@ class CachingMoodleClient:
     def user_agent(self) -> str | None:
         return self._inner.user_agent
 
-    def with_token(self, token: str) -> CachingMoodleClient:
+    def with_token(
+        self,
+        token: str,
+        *,
+        private_token: str | None = None,
+    ) -> CachingMoodleClient:
         return CachingMoodleClient(
-            self._inner.with_token(token),
+            self._inner.with_token(token, private_token=private_token),
             disk_store=self._disk,
             allow_stale=self.allow_stale,
             on_revalidate=self.on_revalidate,
+        )
+
+    def get_autologin_url(
+        self,
+        target_url: str,
+        *,
+        private_token: str | None = None,
+        user_id: int | None = None,
+        timeout: float | None = 3.0,
+    ) -> str:
+        """Delegate one-time browser auto-login URL generation directly without caching."""
+        return self._inner.get_autologin_url(
+            target_url,
+            private_token=private_token,
+            user_id=user_id,
+            timeout=timeout,
         )
 
     @contextmanager

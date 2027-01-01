@@ -555,3 +555,118 @@ def test_client_thread_local_sessions_and_injected_reuse(monkeypatch: pytest.Mon
     assert len(injected.calls) == 2
     shared_client.close()
     assert injected_closed is False
+
+
+def test_login_captures_private_token_and_get_autologin_url():
+    from urllib.parse import parse_qs, urlsplit
+
+    from e3_sdk.core.errors import AuthError, MoodleError, ReadOnlyViolationError
+
+    calls: list[tuple[str, dict[str, Any], float | None]] = []
+
+    class FakeResp:
+        def __init__(self, payload: dict[str, Any], ok: bool = True, status_code: int = 200):
+            self._payload = payload
+            self.ok = ok
+            self.status_code = status_code
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class FakeSession:
+        def post(self, url: str, data: Any = None, headers: Any = None, timeout: float | None = None):
+            calls.append((url, {"data": data}, timeout))
+            if url.endswith("login/token.php"):
+                return FakeResp({"token": "TOK_MAIN", "privatetoken": "PRIV_SECRET_999"})
+            if "wsfunction=core_webservice_get_site_info" in url:
+                return FakeResp({"userid": 12345})
+            if "wsfunction=tool_mobile_get_autologin_key" in url:
+                return FakeResp(
+                    {
+                        "key": "ONCE_KEY_42",
+                        "autologinurl": "https://e3p.nycu.edu.tw/admin/tool/mobile/autologin.php",
+                    }
+                )
+            raise AssertionError(f"Unexpected POST {url}")
+
+        def close(self) -> None:
+            pass
+
+    client = MoodleClient.login(
+        "https://e3p.nycu.edu.tw",
+        "alice",
+        "pw",
+        session=FakeSession(),  # type: ignore[arg-type]
+    )
+    assert client.token == "TOK_MAIN"
+    assert client.private_token == "PRIV_SECRET_999"
+
+    # Read-only guard MUST still block direct generic call().
+    with pytest.raises(ReadOnlyViolationError):
+        client.call("tool_mobile_get_autologin_key", {"privatetoken": "PRIV_SECRET_999"})
+
+    # External URL passes through without network calls.
+    before_calls = len(calls)
+    assert client.get_autologin_url("https://example.org/doc") == "https://example.org/doc"
+    assert len(calls) == before_calls
+
+    # Same-site URL builds autologin URL with per-call timeout=3.0 (without mutating client.timeout).
+    target = "https://e3p.nycu.edu.tw/mod/assign/view.php?id=901"
+    built = client.get_autologin_url(target, timeout=3.0)
+    parts = urlsplit(built)
+    assert parts.scheme == "https"
+    assert parts.netloc == "e3p.nycu.edu.tw"
+    assert parts.path == "/admin/tool/mobile/autologin.php"
+    qs = parse_qs(parts.query)
+    assert qs["userid"] == ["12345"]
+    assert qs["key"] == ["ONCE_KEY_42"]
+    assert qs["urltogo"] == [target]
+    assert client.timeout == 60.0
+    assert calls[-1][2] == 3.0
+
+    # Cross-origin autologinurl returned by server falls back to default same-site path.
+    class EvilResp(FakeResp):
+        pass
+
+    class EvilSession(FakeSession):
+        def post(self, url: str, data: Any = None, headers: Any = None, timeout: float | None = None):
+            if "wsfunction=tool_mobile_get_autologin_key" in url:
+                return EvilResp({"key": "K", "autologinurl": "https://evil.example/steal"})
+            return super().post(url, data=data, headers=headers, timeout=timeout)
+
+    evil_client = MoodleClient(
+        "https://e3p.nycu.edu.tw",
+        token="T",
+        private_token="P",
+        session=EvilSession(),  # type: ignore[arg-type]
+    )
+    safe_built = evil_client.get_autologin_url(target, user_id=7)
+    assert urlsplit(safe_built).netloc == "e3p.nycu.edu.tw"
+    assert urlsplit(safe_built).path == "/admin/tool/mobile/autologin.php"
+
+    # Missing private_token raises AuthError(missingprivatetoken).
+    no_pt = MoodleClient("https://e3p.nycu.edu.tw", token="T")
+    with pytest.raises(AuthError) as exc_info:
+        no_pt.get_autologin_url(target, user_id=1)
+    assert exc_info.value.errorcode == "missingprivatetoken"
+
+    # Network errors redact privatetoken query param and raw value.
+    import requests
+
+    class FailingSession:
+        def post(self, url: str, data: Any = None, headers: Any = None, timeout: float | None = None):
+            raise requests.ConnectionError("failed with ?privatetoken=PRIV_SECRET_999 and PRIV_SECRET_999")
+
+        def close(self) -> None:
+            pass
+
+    fail_client = MoodleClient(
+        "https://e3p.nycu.edu.tw",
+        token="TOK_MAIN",
+        private_token="PRIV_SECRET_999",
+        session=FailingSession(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(MoodleError) as net_exc:
+        fail_client.get_autologin_url(target, user_id=1)
+    assert "PRIV_SECRET_999" not in str(net_exc.value)
+    assert "***" in str(net_exc.value)

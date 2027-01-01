@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import queue
 import re
@@ -24,6 +25,7 @@ import select
 import shutil
 import signal
 import sys
+import tempfile
 import threading
 try:
     import termios
@@ -88,7 +90,8 @@ from e3_sdk._cli_vfs import (
     format_dir_preview,
 )
 from e3_sdk.core.client import MoodleClient
-from e3_sdk.core.errors import E3Error
+from e3_sdk.core.errors import E3Error, MoodleError
+from e3_sdk.core.site import extract_origin, is_same_site
 
 if HAS_RICH:
     from rich.color import ColorSystem
@@ -562,6 +565,11 @@ class _AsyncVfsLoader:
         ) = None
         self._copy_events: list[tuple[str | None, str, _PendingCopyConfirm | None]] = []
 
+        self._open_cond = threading.Condition()
+        self._open_inflight = False
+        self._desired_open: tuple[str, str, Any, Callable[[str], tuple[bool, str]], float, Path | None, Callable[[], float]] | None = None
+        self._open_events: list[tuple[str, str, str]] = []
+
         self._dir_thread = threading.Thread(
             target=self._dir_worker, name="e3-vfs-dir", daemon=True
         )
@@ -574,10 +582,14 @@ class _AsyncVfsLoader:
         self._copy_thread = threading.Thread(
             target=self._copy_worker, name="e3-vfs-copy", daemon=True
         )
+        self._open_thread = threading.Thread(
+            target=self._open_worker, name="e3-vfs-open", daemon=True
+        )
         self._dir_thread.start()
         self._prev_thread.start()
         self._preload_thread.start()
         self._copy_thread.start()
+        self._open_thread.start()
 
     def _mark_dirty(self) -> None:
         self._dirty.set()
@@ -1169,6 +1181,70 @@ class _AsyncVfsLoader:
             self._copy_events.clear()
             return events
 
+    def submit_browser_open(
+        self,
+        url: str,
+        *,
+        base_url: str,
+        client: Any,
+        opener: Callable[[str], tuple[bool, str]],
+        cooldown_sec: float,
+        state_path: Path | None = None,
+        now_fn: Callable[[], float] = time.time,
+    ) -> None:
+        with self._open_cond:
+            if self._stopped:
+                return
+            self._desired_open = (
+                url,
+                base_url,
+                client,
+                opener,
+                cooldown_sec,
+                state_path,
+                now_fn,
+            )
+            self._open_cond.notify()
+
+    def consume_open_events(self) -> list[tuple[str, str, str]]:
+        with self._open_cond:
+            if not self._open_events:
+                return []
+            events = list(self._open_events)
+            self._open_events.clear()
+            return events
+
+    def _open_worker(self) -> None:
+        while True:
+            with self._open_cond:
+                while self._desired_open is None and not self._stopped:
+                    self._open_cond.wait()
+                if self._stopped:
+                    return
+                req = self._desired_open
+                self._desired_open = None
+                self._open_inflight = True
+            assert req is not None
+            url, base_url, client, opener, cooldown_sec, state_path, now_fn = req
+            try:
+                _ok, msg, level = _open_url_with_autologin(
+                    url,
+                    base_url=base_url,
+                    client=client,
+                    opener=opener,
+                    cooldown_sec=cooldown_sec,
+                    state_path=state_path,
+                    now_fn=now_fn,
+                )
+            except Exception:
+                ok, fallback_msg = opener(url)
+                msg = fallback_msg
+                level = "normal" if ok else "error"
+            with self._open_cond:
+                self._open_inflight = False
+                self._open_events.append((msg, "light", level))
+            self._mark_dirty()
+
     def schedule_preload(self, requests: Sequence[tuple[str, dict[str, Any]]]) -> None:
         if not requests or self._client is None or not hasattr(self._client, "call_many_safe"):
             return
@@ -1338,7 +1414,10 @@ class _AsyncVfsLoader:
             if self._dir_inflight or self._prev_inflight or self._desired_preview is not None:
                 return True
         with self._copy_cond:
-            return bool(self._copy_inflight or self._desired_copy is not None)
+            if self._copy_inflight or self._desired_copy is not None:
+                return True
+        with self._open_cond:
+            return bool(self._open_inflight or self._desired_open is not None)
 
     def consume_dirty(self) -> bool:
         if self._dirty.is_set():
@@ -1357,6 +1436,9 @@ class _AsyncVfsLoader:
             self._desired_copy = None
             self._copy_gen += 1
             self._copy_cond.notify_all()
+        with self._open_cond:
+            self._desired_open = None
+            self._open_cond.notify_all()
         while True:
             try:
                 self._dir_queue.get_nowait()
@@ -1370,6 +1452,7 @@ class _AsyncVfsLoader:
             self._prev_thread,
             self._preload_thread,
             self._copy_thread,
+            self._open_thread,
         ):
             if thread is not current and thread.is_alive():
                 remaining = deadline - time.monotonic()
@@ -5232,23 +5315,218 @@ def _run_copy_action(
     _run_copy_text_action(state, write_tty=write_tty)
 
 
+_AUTOLOGIN_LOCKOUT_SECONDS = 360.0
+_AUTOLOGIN_TIMEOUT_SECONDS = 3.0
+
+
+def _autologin_state_path() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
+    return base / "e3-sdk" / "autologin_state.json"
+
+
+def _load_autologin_state(path: Path | None = None) -> dict[str, dict[str, float]]:
+    target = path if path is not None else _autologin_state_path()
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    for origin, entry in raw.items():
+        if not isinstance(origin, str) or not isinstance(entry, dict):
+            continue
+        rec: dict[str, float] = {}
+        for k in ("last_at", "lockout_until"):
+            val = entry.get(k)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                rec[k] = float(val)
+        if rec:
+            out[origin] = rec
+    return out
+
+
+def _save_autologin_state(
+    data: Mapping[str, Mapping[str, float]],
+    path: Path | None = None,
+) -> None:
+    target = path if path is not None else _autologin_state_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(target.parent, 0o700)
+        except OSError:
+            pass
+        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".autologin.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                if hasattr(os, "fchmod"):
+                    try:
+                        os.fchmod(fh.fileno(), 0o600)
+                    except OSError:
+                        pass
+                json.dump(data, fh, indent=2, sort_keys=True)
+                fh.flush()
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, target)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _should_attempt_autologin(
+    base_url: str,
+    *,
+    now: float | None = None,
+    cooldown_sec: float = 1800.0,
+    state_path: Path | None = None,
+) -> bool:
+    if not base_url:
+        return False
+    origin = extract_origin(base_url)
+    entry = _load_autologin_state(state_path).get(origin)
+    if not entry:
+        return True
+    cur = time.time() if now is None else now
+    lockout_until = entry.get("lockout_until", 0.0)
+    if cur < lockout_until:
+        return False
+    last_at = entry.get("last_at", 0.0)
+    effective_cooldown = max(_AUTOLOGIN_LOCKOUT_SECONDS, float(cooldown_sec))
+    return (cur - last_at) >= effective_cooldown
+
+
+def _record_autologin_result(
+    base_url: str,
+    *,
+    last_at: float | None = None,
+    lockout_until: float | None = None,
+    state_path: Path | None = None,
+) -> None:
+    if not base_url:
+        return
+    origin = extract_origin(base_url)
+    data = _load_autologin_state(state_path)
+    entry = dict(data.get(origin) or {})
+    if last_at is not None:
+        entry["last_at"] = float(last_at)
+    if lockout_until is not None:
+        entry["lockout_until"] = float(lockout_until)
+    data[origin] = entry
+    _save_autologin_state(data, state_path)
+
+
+def _open_url_with_autologin(
+    url: str,
+    *,
+    base_url: str,
+    client: Any,
+    opener: Callable[[str], tuple[bool, str]],
+    cooldown_sec: float,
+    state_path: Path | None = None,
+    now_fn: Callable[[], float] = time.time,
+) -> tuple[bool, str, str]:
+    del cooldown_sec
+    try:
+        autologin_url = client.get_autologin_url(url, timeout=_AUTOLOGIN_TIMEOUT_SECONDS)
+    except MoodleError as exc:
+        if exc.errorcode == "autologinkeygenerationlockout":
+            _record_autologin_result(
+                base_url,
+                lockout_until=now_fn() + _AUTOLOGIN_LOCKOUT_SECONDS,
+                state_path=state_path,
+            )
+        ok, msg = opener(url)
+        return (ok, msg, "normal" if ok else "error")
+    except Exception:
+        ok, msg = opener(url)
+        return (ok, msg, "normal" if ok else "error")
+
+    _record_autologin_result(base_url, last_at=now_fn(), state_path=state_path)
+    ok, msg = opener(autologin_url)
+    if ok:
+        return (True, "Opened in browser (auto-login).", "normal")
+    return (False, msg, "error")
+
+
 def _run_open_browser_action(
     state: BrowserState,
     *,
+    client: Any = None,
     opener: Callable[[str], tuple[bool, str]] | None = None,
+    loader: _AsyncVfsLoader | None = None,
+    state_path: Path | None = None,
+    now_fn: Callable[[], float] | None = None,
 ) -> None:
     """Resolve, validate, and open the current node's browser URL via *opener*."""
     url, err = state.resolve_browser_url()
     if url is None:
         state.set_status(err or "No browser URL for this item.", kind="light")
         return
-    badge, _style, allowed = _classify_url(url, state.base_url)
+    effective_base = state.base_url or str(getattr(client, "base_url", "") or "")
+    badge, _style, allowed = _classify_url(url, effective_base)
     if not allowed:
         state.set_status(f"Blocked {badge} URL: {url}", kind="sticky", level="error")
         return
     effective_opener = open_url if opener is None else opener
-    ok, msg = effective_opener(url)
-    state.set_status(msg, kind="light", level="normal" if ok else "error")
+    effective_now = time.time if now_fn is None else now_fn
+    cooldown = max(_AUTOLOGIN_LOCKOUT_SECONDS, float(state.copy_config.browser_autologin_cooldown))
+    should_auto = (
+        bool(state.copy_config.browser_autologin)
+        and client is not None
+        and hasattr(client, "get_autologin_url")
+        and bool(effective_base)
+        and is_same_site(url, effective_base)
+        and bool(getattr(client, "private_token", None))
+        and _should_attempt_autologin(
+            effective_base,
+            now=effective_now(),
+            cooldown_sec=cooldown,
+            state_path=state_path,
+        )
+    )
+    if not should_auto:
+        ok, msg = effective_opener(url)
+        state.set_status(msg, kind="light", level="normal" if ok else "error")
+        return
+    if loader is not None and hasattr(loader, "submit_browser_open"):
+        state.set_status("Opening in browser...", kind="busy")
+        loader.submit_browser_open(
+            url,
+            base_url=effective_base,
+            client=client,
+            opener=effective_opener,
+            cooldown_sec=cooldown,
+            state_path=state_path,
+            now_fn=effective_now,
+        )
+        return
+    _ok, msg, level = _open_url_with_autologin(
+        url,
+        base_url=effective_base,
+        client=client,
+        opener=effective_opener,
+        cooldown_sec=cooldown,
+        state_path=state_path,
+        now_fn=effective_now,
+    )
+    state.set_status(msg, kind="light", level=level)
+
+
+def _apply_open_events(state: BrowserState, loader: _AsyncVfsLoader | None) -> None:
+    if loader is None or not hasattr(loader, "consume_open_events"):
+        return
+    for status, kind, level in loader.consume_open_events():
+        state.set_status(status, kind=kind, level=level)
 
 
 def _run_open_link_action(
@@ -5462,7 +5740,7 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
         elif cmd == "c":
             state.clear_selection()
         elif cmd == "o":
-            _run_open_browser_action(state)
+            _run_open_browser_action(state, client=client)
             if state.status:
                 print(state.status)
                 state.clear_status()
@@ -5520,7 +5798,7 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
             elif cmd[0] == "o":
                 state.frame.cursor = idx
                 state.frame.anchor_id = node.id
-                _run_open_browser_action(state)
+                _run_open_browser_action(state, client=client)
                 if state.status:
                     print(state.status)
                     state.clear_status()
@@ -5757,6 +6035,7 @@ def run_browser(
             root=root,
             output_dir=output_dir or _DEFAULT_DOWNLOAD_DIR,
             copy_config=effective_copy_config,
+            base_url=str(getattr(client, "base_url", "") or ""),
             loader=None,
         )
         if startup_error:
@@ -5879,6 +6158,7 @@ def run_browser(
                         _flush(differ.diff(rows, sz, force_full=True))
                     if key is None:
                         _apply_copy_events(state, loader)
+                        _apply_open_events(state, loader)
                         dl_done = _handle_completed_downloads(state, download_mgr)
                         expired = state.expire_status(on_keypress=False)
                         dl_dirty = download_mgr.consume_dirty()
@@ -5913,7 +6193,7 @@ def run_browser(
                         _run_open_link_action(state)
                         action = None
                     elif action == "open_in_browser":
-                        _run_open_browser_action(state)
+                        _run_open_browser_action(state, client=client, loader=loader)
                         action = None
                     elif action == "copy_focused_link":
                         _run_copy_link_action(state, write_tty=_write_frame)
@@ -5965,6 +6245,7 @@ def run_browser(
                     elif action is not None:
                         break
                     _apply_copy_events(state, loader)
+                    _apply_open_events(state, loader)
                     _handle_completed_downloads(state, download_mgr)
                     download_mgr.consume_dirty()
                     if loader is not None and loader.consume_dirty():

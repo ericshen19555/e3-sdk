@@ -5,6 +5,7 @@ CLI-only two-tier read-only request cache (L1 session memory + L2 SQLite disk ca
 ## Design Decisions & Trade-offs
 
 - **Layer isolation**: Implemented as a `CachingMoodleClient` proxy wrapping `MoodleClient` so `e3_sdk.core` and `e3_sdk.domains` remain 100% stateless and unaware of caching.
+- **Uncached credential helpers**: Exposes `private_token` and delegates `get_autologin_url()` directly to the inner `MoodleClient` without caching one-time auto-login URLs.
 - **SQLite + zlib (stdlib-only)**: Uses `sqlite3` in WAL mode with `zlib`-compressed JSON payloads (`~/.cache/e3-sdk/cache.db`, honoring `XDG_CACHE_HOME`), avoiding extra dependencies and handling concurrent reads/writes and batch lookups cleanly.
 - **Deep-copy safety**: Returns `copy.deepcopy` from L1 so domain helpers that annotate returned dicts in-place (such as `announcements.py`) never mutate cached entries.
 - **Partial batch splitting**: `call_many_safe()` resolves L1/L2 hits locally and forwards only unique cache misses in a single batch call, merging results back in original order.

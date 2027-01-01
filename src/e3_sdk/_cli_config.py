@@ -56,6 +56,7 @@ class ConfigField:
     env_var: str | None = None
     env_inverted: bool = False
     comment_hint: str = ""
+    min_value: int | None = None
 
 
 CONFIG_SCHEMA: tuple[ConfigField, ...] = (
@@ -137,6 +138,18 @@ CONFIG_SCHEMA: tuple[ConfigField, ...] = (
     ConfigField(
         "tui.link_exit_on_open", "tui", "link_exit_on_open", "bool", False,
         "Exit link mode after opening a link", env_var="E3_LINK_EXIT_ON_OPEN",
+    ),
+    ConfigField(
+        "tui.browser_autologin", "tui", "browser_autologin", "bool", True,
+        "Use Moodle autologin when opening E3 pages in browser (o)",
+        env_var="E3_BROWSER_AUTOLOGIN",
+    ),
+    ConfigField(
+        "tui.browser_autologin_cooldown", "tui", "browser_autologin_cooldown", "int", 1800,
+        "Minimum seconds between browser autologin requests (min 360)",
+        env_var="E3_BROWSER_AUTOLOGIN_COOLDOWN",
+        comment_hint="1800 = 30 min (min 360)",
+        min_value=360,
     ),
     # [update] (1 key)
     ConfigField(
@@ -269,6 +282,9 @@ def _validate_value(cfg_field: ConfigField, value: Any, issues: list[ConfigIssue
     if vtype == "int":
         if type(value) is not int or value < 1:
             issues.append(ConfigIssue(key, f"{key} must be a positive integer"))
+            return (False, None)
+        if cfg_field.min_value is not None and value < cfg_field.min_value:
+            issues.append(ConfigIssue(key, f"{key} must be >= {cfg_field.min_value}"))
             return (False, None)
         return (True, value)
     if vtype == "nonneg_int":

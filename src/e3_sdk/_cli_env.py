@@ -37,7 +37,7 @@ from e3_sdk.core.sites import SitePreset, find_site_by_url, get_site_preset
 
 _T = TypeVar("_T")
 _RAW_VALUE_KEYS: frozenset[str] = frozenset({"E3_PASSWORD"})
-_SECRET_KEYS: tuple[str, ...] = ("E3_PASSWORD", "E3_TOKEN")
+_SECRET_KEYS: tuple[str, ...] = ("E3_PASSWORD", "E3_TOKEN", "E3_PRIVATE_TOKEN")
 _RETRYABLE_ERRORCODES: frozenset[str] = frozenset({"notloggedin"})
 
 
@@ -58,6 +58,7 @@ class CliEnvConfig:
     env_enabled: bool
     env_exists: bool
     url_source: str  # "flag", "env", "file", or "default"
+    private_token: str | None = None
 
     @property
     def sso_only(self) -> bool:
@@ -130,7 +131,7 @@ def _check_password_permissions(path: Path, values: Mapping[str, str]) -> None:
 
 
 def load_env_file(path: Path) -> dict[str, str]:
-    """Read and parse an env file, warning if secrets (``E3_PASSWORD`` / ``E3_TOKEN``) are group/world accessible."""
+    """Read and parse an env file, warning if secrets (``E3_PASSWORD`` / ``E3_TOKEN`` / ``E3_PRIVATE_TOKEN``) are group/world accessible."""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -237,6 +238,9 @@ def resolve_config(
 
     explicit_token = bool(flag_token or proc_token)
     token = flag_token or proc_token or file_token or None
+    proc_private_token = os.environ.get("E3_PRIVATE_TOKEN") or None
+    file_private_token = file_values.get("E3_PRIVATE_TOKEN") or None
+    private_token = proc_private_token or file_private_token or None
 
     flag_username = getattr(args, "username", None)
     proc_username = os.environ.get("E3_USERNAME") or None
@@ -261,6 +265,7 @@ def resolve_config(
         env_enabled=env_enabled,
         env_exists=env_exists,
         url_source=url_source,
+        private_token=private_token,
     )
 
 
@@ -390,7 +395,7 @@ def clear_saved_credentials(path: Path) -> None:
     except OSError as exc:
         raise E3Error(f"Failed to read env file {path}: {exc}") from exc
 
-    credential_keys = {"E3_TOKEN", "E3_USERNAME", "E3_PASSWORD"}
+    credential_keys = {"E3_TOKEN", "E3_PRIVATE_TOKEN", "E3_USERNAME", "E3_PASSWORD"}
     retained = [
         line
         for line in existing_lines
@@ -425,11 +430,19 @@ def clear_saved_credentials(path: Path) -> None:
         raise
 
 
-def save_login_token(args: argparse.Namespace, config: CliEnvConfig, token: str) -> Path:
-    """Persist ``E3_TOKEN`` and ``E3_SITE``/``E3_URL`` (never ``E3_PASSWORD``)."""
+def save_login_token(
+    args: argparse.Namespace,
+    config: CliEnvConfig,
+    token: str,
+    *,
+    private_token: str | None = None,
+) -> Path:
+    """Persist ``E3_TOKEN``, optional ``E3_PRIVATE_TOKEN``, and ``E3_SITE``/``E3_URL`` (never ``E3_PASSWORD``)."""
     if not config.env_enabled or config.env_path is None:
         raise E3Error("Cannot persist credentials together with --no-env-file.")
     updates: dict[str, str] = {"E3_TOKEN": token}
+    if private_token:
+        updates["E3_PRIVATE_TOKEN"] = private_token
     if getattr(args, "url", None) or (config.site_id is None):
         updates["E3_URL"] = config.base_url
     elif config.site_id:
@@ -455,7 +468,10 @@ def _login_and_persist(config: CliEnvConfig, *, reason: str) -> MoodleClient:
     assert config.username and config.password
     client = MoodleClient.login(config.base_url, config.username, config.password, read_only=True)
     if config.env_path is not None and config.env_exists and client.token:
-        update_env_file(config.env_path, {"E3_TOKEN": client.token})
+        updates: dict[str, str] = {"E3_TOKEN": client.token}
+        if client.private_token:
+            updates["E3_PRIVATE_TOKEN"] = client.private_token
+        update_env_file(config.env_path, updates)
         render_message(f"{reason}; refreshed E3_TOKEN in {config.env_path}", level="note")
     return client
 
@@ -464,7 +480,10 @@ def _interactive_login(config: CliEnvConfig, username: str, password: str, *, re
     client = MoodleClient.login(config.base_url, username, password, read_only=True)
     if config.env_enabled and config.env_path is not None:
         if config.env_exists:
-            update_env_file(config.env_path, {"E3_TOKEN": client.token or ""})
+            updates: dict[str, str] = {"E3_TOKEN": client.token or ""}
+            if client.private_token:
+                updates["E3_PRIVATE_TOKEN"] = client.private_token
+            update_env_file(config.env_path, updates)
             render_message(f"{reason}; refreshed E3_TOKEN in {config.env_path}", level="note")
         offer_password_save(config, username, password, interactive=True)
     return client
@@ -493,7 +512,12 @@ def run_with_client(args: argparse.Namespace, fn: Callable[[MoodleClient], _T]) 
 
     if config.token:
         try:
-            with MoodleClient(config.base_url, config.token, read_only=True) as client:
+            with MoodleClient(
+                config.base_url,
+                config.token,
+                private_token=config.private_token,
+                read_only=True,
+            ) as client:
                 return _invoke_with_cache(args, config, client, fn)
         except MoodleError as exc:
             if not _is_auth_failure(exc):

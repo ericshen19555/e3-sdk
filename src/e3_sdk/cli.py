@@ -234,7 +234,12 @@ def _cmd_login(args: argparse.Namespace) -> int:
                 raise E3Error("--print-token cannot be combined with --json.")
             print(client.token)
         elif not args.no_save:
-            saved_path = save_login_token(args, config, client.token)
+            saved_path = save_login_token(
+                args,
+                config,
+                client.token,
+                private_token=client.private_token,
+            )
             if args.json:
                 info = client.get_site_info()
                 _print_json(
@@ -305,7 +310,12 @@ def _cmd_sso(args: argparse.Namespace) -> int:
             raise E3Error("--print-token cannot be combined with --json.")
         print(creds["token"])
     elif not args.no_save:
-        saved_path = save_login_token(args, config, creds["token"])
+        saved_path = save_login_token(
+            args,
+            config,
+            creds["token"],
+            private_token=creds.get("privatetoken"),
+        )
         if args.json:
             _print_json({"base_url": base_url, "saved_to": str(saved_path)})
         else:

@@ -17,6 +17,7 @@ class _FakeClient:
     def __init__(self, base_url: str, token: str | None = None, **kwargs):
         self.base_url = base_url
         self.token = token
+        self.private_token = kwargs.get("private_token")
         self.kwargs = kwargs
         self.closed = False
 
@@ -593,5 +594,50 @@ def test_env_writes_succeed_without_os_fchmod(isolated_env, monkeypatch):
         "E3_TOKEN=tok",
         "E3_PASSWORD=pw",
     ]
+    _cli_env.clear_saved_credentials(env_file)
+    assert env_file.read_text(encoding="utf-8").splitlines() == ["E3_SITE=nycu"]
+
+
+def test_private_token_persist_non_overwrite_warning_and_logout(isolated_env, monkeypatch, capsys):
+    env_file = isolated_env / ".config" / "e3-sdk" / "env"
+    args = cli.build_parser().parse_args(["login", "--site", "nycu"])
+    cfg = _cli_env.resolve_config(args, require_explicit_exists=False)
+
+    # Initial save stores E3_PRIVATE_TOKEN.
+    _cli_env.save_login_token(args, cfg, "tok1", private_token="pt_initial")
+    content = env_file.read_text(encoding="utf-8")
+    assert "E3_TOKEN=tok1" in content
+    assert "E3_PRIVATE_TOKEN=pt_initial" in content
+
+    # Subsequent token reuse with private_token=None must NOT wipe saved E3_PRIVATE_TOKEN.
+    _cli_env.save_login_token(args, cfg, "tok2", private_token=None)
+    parsed = _cli_env.parse_env_text(env_file.read_text(encoding="utf-8"))
+    assert parsed["E3_TOKEN"] == "tok2"
+    assert parsed["E3_PRIVATE_TOKEN"] == "pt_initial"
+
+    # Permission warning includes E3_PRIVATE_TOKEN when mode is world-readable.
+    os.chmod(env_file, 0o644)
+    _cli_env.load_env_file(env_file)
+    assert "E3_PRIVATE_TOKEN" in capsys.readouterr().err
+
+    # Relogin with new private_token updates both E3_TOKEN and E3_PRIVATE_TOKEN.
+    class _ReloginClient(_FakeClient):
+        @classmethod
+        def login(cls, base_url, username, password, **kwargs):
+            return cls(base_url, token="tok3", private_token="pt_refreshed", **kwargs)
+
+    _write_env(env_file, "E3_SITE=nycu\nE3_USERNAME=alice\nE3_PASSWORD=pw\nE3_TOKEN=tok2\nE3_PRIVATE_TOKEN=pt_initial\n")
+    monkeypatch.setattr(_cli_env, "MoodleClient", _ReloginClient)
+    seen_pts: list[str | None] = []
+    cfg2 = _cli_env.resolve_config(cli.build_parser().parse_args(["get", "courses"]))
+    assert cfg2.private_token == "pt_initial"
+    with _cli_env._login_and_persist(cfg2, reason="expired") as refreshed:
+        seen_pts.append(refreshed.private_token)
+    assert seen_pts == ["pt_refreshed"]
+    after = _cli_env.parse_env_text(env_file.read_text(encoding="utf-8"))
+    assert after["E3_TOKEN"] == "tok3"
+    assert after["E3_PRIVATE_TOKEN"] == "pt_refreshed"
+
+    # Logout clears E3_PRIVATE_TOKEN along with other credentials.
     _cli_env.clear_saved_credentials(env_file)
     assert env_file.read_text(encoding="utf-8").splitlines() == ["E3_SITE=nycu"]

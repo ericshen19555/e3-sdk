@@ -5280,3 +5280,127 @@ def test_open_in_browser_key_fallback_and_plain_mode(monkeypatch, capsys):
     assert plain_opened == [f"{base}/mod/assign/view.php?id=901"]
     assert f"Opened {base}/mod/assign/view.php?id=901" in capsys.readouterr().out
 
+
+def test_open_in_browser_autologin_cooldown_lockout_and_async(tmp_path):
+    import time
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_clipboard import BrowseCopyConfig
+    from e3_sdk.core.errors import MoodleError
+
+    base = "https://e3p.nycu.edu.tw"
+    target = f"{base}/mod/assign/view.php?id=901"
+    ext_target = "https://example.org/docs"
+    state_file = tmp_path / "autologin_state.json"
+
+    class FakeClient:
+        def __init__(self, private_token: str | None = "PT", error: Exception | None = None):
+            self.base_url = base
+            self.private_token = private_token
+            self.error = error
+            self.calls: list[tuple[str, float | None]] = []
+
+        def get_autologin_url(self, url: str, *, timeout: float | None = 3.0) -> str:
+            self.calls.append((url, timeout))
+            if self.error is not None:
+                raise self.error
+            return f"{base}/admin/tool/mobile/autologin.php?key=ONCE&urltogo={url}"
+
+    def _make_state(url: str, *, autologin: bool = True, cooldown: int = 1800) -> BrowserState:
+        leaf = VfsNode(id="item", label="HW1", kind="assignment", meta={"web_url": url})
+        root = VfsNode(id="root", label="e3", kind="dir", is_dir=True, children_loader=lambda: [leaf])
+        return BrowserState(
+            root=root,
+            base_url=base,
+            copy_config=BrowseCopyConfig(browser_autologin=autologin, browser_autologin_cooldown=cooldown),
+        )
+
+    now = [10000.0]
+    opened: list[str] = []
+
+    # 1. Success path uses autologin and records last_at.
+    c1 = FakeClient(private_token="PT")
+    st1 = _make_state(target)
+    _cli_browser._run_open_browser_action(
+        st1, client=c1, opener=lambda u: (opened.append(u) or True, "Opened."), state_path=state_file, now_fn=lambda: now[0]
+    )
+    assert len(c1.calls) == 1
+    assert c1.calls[0] == (target, 3.0)
+    assert opened[-1].startswith(f"{base}/admin/tool/mobile/autologin.php?key=ONCE")
+    assert st1.status == "Opened in browser (auto-login)."
+
+    # 2. Within cooldown window -> 0ms direct open (no API call).
+    now[0] = 10500.0
+    _cli_browser._run_open_browser_action(
+        st1, client=c1, opener=lambda u: (opened.append(u) or True, "Opened direct."), state_path=state_file, now_fn=lambda: now[0]
+    )
+    assert len(c1.calls) == 1
+    assert opened[-1] == target
+    assert st1.status == "Opened direct."
+
+    # 3. Missing private_token skips autologin even after cooldown.
+    now[0] = 20000.0
+    c_nopt = FakeClient(private_token=None)
+    _cli_browser._run_open_browser_action(
+        st1, client=c_nopt, opener=lambda u: (opened.append(u) or True, "Direct no PT."), state_path=state_file, now_fn=lambda: now[0]
+    )
+    assert c_nopt.calls == []
+    assert opened[-1] == target
+
+    # 4. External URL skips autologin.
+    st_ext = _make_state(ext_target)
+    _cli_browser._run_open_browser_action(
+        st_ext, client=c1, opener=lambda u: (opened.append(u) or True, "Direct ext."), state_path=state_file, now_fn=lambda: now[0]
+    )
+    assert len(c1.calls) == 1
+    assert opened[-1] == ext_target
+
+    # 5. autologinkeygenerationlockout falls back silently and locks out for 360s.
+    lockout_file = tmp_path / "lockout_state.json"
+    c_lock = FakeClient(
+        private_token="PT",
+        error=MoodleError("locked", errorcode="autologinkeygenerationlockout"),
+    )
+    _cli_browser._run_open_browser_action(
+        st1, client=c_lock, opener=lambda u: (opened.append(u) or True, "Fallback."), state_path=lockout_file, now_fn=lambda: now[0]
+    )
+    assert len(c_lock.calls) == 1
+    assert opened[-1] == target
+    assert st1.status == "Fallback."
+    # 100s later still locked out -> skips API call.
+    now[0] += 100.0
+    _cli_browser._run_open_browser_action(
+        st1, client=c_lock, opener=lambda u: (opened.append(u) or True, "Fallback 2."), state_path=lockout_file, now_fn=lambda: now[0]
+    )
+    assert len(c_lock.calls) == 1
+
+    # 6. Async loader path sets busy status and delivers completion event.
+    async_file = tmp_path / "async_state.json"
+    c_async = FakeClient(private_token="PT")
+    async_opened: list[str] = []
+    loader = _cli_browser._AsyncVfsLoader(preview_debounce=0.0, preload_debounce=0.0)
+    try:
+        st_async = _make_state(target)
+        _cli_browser._run_open_browser_action(
+            st_async,
+            client=c_async,
+            opener=lambda u: (async_opened.append(u) or True, "Opened."),
+            loader=loader,
+            state_path=async_file,
+            now_fn=lambda: 50000.0,
+        )
+        assert st_async.status == "Opening in browser..."
+        assert st_async.status_kind == "busy"
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not async_opened:
+            time.sleep(0.01)
+        assert async_opened and async_opened[0].startswith(f"{base}/admin/tool/mobile/autologin.php")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and loader.has_active_loads():
+            time.sleep(0.01)
+        _cli_browser._apply_open_events(st_async, loader)
+        assert st_async.status == "Opened in browser (auto-login)."
+        assert st_async.status_kind == "light"
+    finally:
+        loader.close()
+

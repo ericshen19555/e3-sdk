@@ -31,7 +31,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
@@ -44,13 +44,21 @@ from .site import is_same_site, join_site_url, normalize_base_url
 _BATCH_WSFUNCTION = "tool_mobile_call_external_functions"
 _PLUGINFILE_MARKER = "/webservice/pluginfile.php/"
 _JSON_SNIFF_LIMIT = 65536
-_TOKEN_QUERY_RE = re.compile(r"([?&](?:ws)?token=)[^&\s'\"<>]+", re.IGNORECASE)
+_TOKEN_QUERY_RE = re.compile(r"([?&](?:ws|private)?token=)[^&\s'\"<>]+", re.IGNORECASE)
+_AUTOLOGIN_WSFUNCTION = "tool_mobile_get_autologin_key"
+_AUTOLOGIN_PATH = "admin/tool/mobile/autologin.php"
 
 
-def _redact_token(text: str, token: str | None = None) -> str:
+def _redact_token(
+    text: str,
+    token: str | None = None,
+    private_token: str | None = None,
+) -> str:
     redacted = _TOKEN_QUERY_RE.sub(r"\1***", text)
     if token:
         redacted = redacted.replace(token, "***")
+    if private_token:
+        redacted = redacted.replace(private_token, "***")
     return redacted
 
 
@@ -121,6 +129,7 @@ class MoodleClient:
         base_url: str,
         token: str | None = None,
         *,
+        private_token: str | None = None,
         timeout: float = 60.0,
         session: requests.Session | None = None,
         read_only: bool = True,
@@ -128,6 +137,7 @@ class MoodleClient:
     ) -> None:
         self.base_url: str = normalize_base_url(base_url)
         self.token: str | None = token
+        self.private_token: str | None = private_token
         self.timeout: float = timeout
         self.read_only: bool = read_only
         self.user_agent: str | None = user_agent
@@ -231,9 +241,13 @@ class MoodleClient:
                 sess.close()
             raise AuthError("Login response did not contain a token.", errorcode="missingtoken", raw=data)
 
+        raw_pt = data.get("privatetoken")
+        private_token = raw_pt if isinstance(raw_pt, str) and raw_pt else None
+
         client = cls(
             normalized,
             token=token,
+            private_token=private_token,
             timeout=timeout,
             session=sess,
             read_only=read_only,
@@ -245,18 +259,30 @@ class MoodleClient:
                 client._owned_sessions.append(sess)
         return client
 
-    def with_token(self, token: str) -> MoodleClient:
+    def with_token(
+        self,
+        token: str,
+        *,
+        private_token: str | None = None,
+    ) -> MoodleClient:
         """Return a new client sharing this configuration and session with a different token."""
         return MoodleClient(
             self.base_url,
             token=token,
+            private_token=private_token,
             timeout=self.timeout,
             session=self._session,
             read_only=self.read_only,
             user_agent=self.user_agent,
         )
 
-    def _call_unchecked(self, wsfunction: str, params: Mapping[str, Any] | None = None) -> Any:
+    def _call_unchecked(
+        self,
+        wsfunction: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> Any:
         if not self.token:
             raise AuthError("Not authenticated: missing Moodle token.", errorcode="notloggedin")
 
@@ -265,6 +291,7 @@ class MoodleClient:
         payload["wsfunction"] = wsfunction
         payload["moodlewsrestformat"] = "json"
         body = urlencode_moodle_params(payload)
+        req_timeout = self.timeout if timeout is None else timeout
 
         endpoint = f"{join_site_url(self.base_url, 'webservice/rest/server.php')}?wsfunction={wsfunction}"
         try:
@@ -272,11 +299,12 @@ class MoodleClient:
                 endpoint,
                 data=body,
                 headers=self._headers({"Content-Type": "application/x-www-form-urlencoded"}),
-                timeout=self.timeout,
+                timeout=req_timeout,
             )
         except requests.RequestException as exc:
             raise MoodleError(
-                f"Network error calling {wsfunction}: {_redact_token(str(exc), self.token)}",
+                f"Network error calling {wsfunction}: "
+                f"{_redact_token(str(exc), self.token, self.private_token)}",
                 errorcode="network",
             ) from exc
 
@@ -423,7 +451,8 @@ class MoodleClient:
             ) as response:
                 if not response.ok:
                     raise MoodleError(
-                        f"HTTP {response.status_code} downloading {_redact_token(fileurl, self.token)}",
+                        f"HTTP {response.status_code} downloading "
+                        f"{_redact_token(fileurl, self.token, self.private_token)}",
                         errorcode="http",
                     )
 
@@ -480,7 +509,9 @@ class MoodleClient:
                 except OSError:
                     pass
             raise MoodleError(
-                f"Network error downloading {_redact_token(fileurl, self.token)}: {_redact_token(str(exc), self.token)}",
+                f"Network error downloading "
+                f"{_redact_token(fileurl, self.token, self.private_token)}: "
+                f"{_redact_token(str(exc), self.token, self.private_token)}",
                 errorcode="network",
             ) from exc
         except BaseException:
@@ -505,7 +536,8 @@ class MoodleClient:
             ) as response:
                 if not response.ok:
                     raise MoodleError(
-                        f"HTTP {response.status_code} fetching {_redact_token(fileurl, self.token)}",
+                        f"HTTP {response.status_code} fetching "
+                        f"{_redact_token(fileurl, self.token, self.private_token)}",
                         errorcode="http",
                     )
                 buf = bytearray()
@@ -520,7 +552,9 @@ class MoodleClient:
                     buf.extend(chunk)
         except requests.RequestException as exc:
             raise MoodleError(
-                f"Network error fetching {_redact_token(fileurl, self.token)}: {_redact_token(str(exc), self.token)}",
+                f"Network error fetching "
+                f"{_redact_token(fileurl, self.token, self.private_token)}: "
+                f"{_redact_token(str(exc), self.token, self.private_token)}",
                 errorcode="network",
             ) from exc
 
@@ -532,6 +566,76 @@ class MoodleClient:
         """Return ``core_webservice_get_site_info`` for the authenticated user."""
         result = self.call("core_webservice_get_site_info")
         return result if isinstance(result, dict) else {}
+
+    def get_autologin_url(
+        self,
+        target_url: str,
+        *,
+        private_token: str | None = None,
+        user_id: int | None = None,
+        timeout: float | None = 3.0,
+    ) -> str:
+        """Build a one-time Moodle auto-login redirect URL for a same-site *target_url*.
+
+        External URLs are returned unchanged without issuing a server request.
+        Calls ``tool_mobile_get_autologin_key`` explicitly through ``_call_unchecked``
+        so the general ``call()`` guard remains strictly read-only.
+        """
+        if not is_same_site(target_url, self.base_url):
+            return target_url
+        pt = private_token if private_token is not None else self.private_token
+        if not pt:
+            raise AuthError(
+                "Missing privatetoken for autologin.",
+                errorcode="missingprivatetoken",
+            )
+        if user_id is None:
+            info = self.get_site_info()
+            raw_uid = info.get("userid")
+            if raw_uid is None:
+                raise MoodleError(
+                    "Could not determine Moodle userid for autologin.",
+                    errorcode="missinguserid",
+                )
+            uid = int(raw_uid)
+        else:
+            uid = int(user_id)
+
+        result = self._call_unchecked(
+            _AUTOLOGIN_WSFUNCTION,
+            {"privatetoken": pt},
+            timeout=timeout,
+        )
+        if not isinstance(result, dict):
+            raise MoodleError(
+                "Unexpected autologin key response format.",
+                errorcode="notmoodle",
+            )
+        key = result.get("key")
+        if not isinstance(key, str) or not key:
+            raise MoodleError(
+                "Autologin response did not contain a key.",
+                errorcode="missingautologinkey",
+                raw=result,
+            )
+        raw_autologin_url = result.get("autologinurl")
+        if (
+            isinstance(raw_autologin_url, str)
+            and raw_autologin_url.strip()
+            and is_same_site(raw_autologin_url.strip(), self.base_url)
+        ):
+            autologin_base = raw_autologin_url.strip()
+        else:
+            autologin_base = join_site_url(self.base_url, _AUTOLOGIN_PATH)
+
+        parsed = urlsplit(autologin_base)
+        params = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if k not in ("userid", "key", "urltogo")
+        ]
+        params.extend([("userid", str(uid)), ("key", key), ("urltogo", target_url)])
+        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(params), parsed.fragment))
 
     def close(self) -> None:
         """Close all HTTP sessions created by this client."""

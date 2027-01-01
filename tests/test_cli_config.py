@@ -65,6 +65,8 @@ def test_config_show_default_and_active_table_and_json(tmp_path, monkeypatch, ca
         "E3_OPEN_ON_DOWNLOAD",
         "E3_LINK_AUTO_EXPAND",
         "E3_LINK_EXIT_ON_OPEN",
+        "E3_BROWSER_AUTOLOGIN",
+        "E3_BROWSER_AUTOLOGIN_COOLDOWN",
         "E3_NO_UPDATE_CHECK",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -76,7 +78,7 @@ def test_config_show_default_and_active_table_and_json(tmp_path, monkeypatch, ca
 
     assert cli.main(["config", "show", "--default", "--json"]) == 0
     schema_json = json.loads(capsys.readouterr().out)
-    assert len(schema_json) == len(CONFIG_SCHEMA) == 26
+    assert len(schema_json) == len(CONFIG_SCHEMA) == 28
     by_default_key = {item["key"]: item for item in schema_json}
     assert by_default_key["archive.output_dir"]["default"] is None
     assert by_default_key["tui.download_dir"]["default"] is None
@@ -487,3 +489,36 @@ def test_tui_link_config_defaults_toml_and_env_overrides(tmp_path, monkeypatch, 
     assert by_key_env["tui.link_auto_expand"]["source"] == "env (E3_LINK_AUTO_EXPAND)"
     assert by_key_env["tui.link_exit_on_open"]["value"] is False
     assert by_key_env["tui.link_exit_on_open"]["source"] == "env (E3_LINK_EXIT_ON_OPEN)"
+
+
+def test_tui_browser_autologin_config_defaults_floor_and_env(tmp_path, monkeypatch, capsys):
+    from e3_sdk._cli_clipboard import load_browse_copy_config
+    from e3_sdk._cli_config import load_config_lenient
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("E3_BROWSER_AUTOLOGIN", raising=False)
+    monkeypatch.delenv("E3_BROWSER_AUTOLOGIN_COOLDOWN", raising=False)
+
+    assert cli.main(["config", "show", "--json"]) == 0
+    by_key = {item["key"]: item for item in json.loads(capsys.readouterr().out)["entries"]}
+    assert by_key["tui.browser_autologin"]["value"] is True
+    assert by_key["tui.browser_autologin_cooldown"]["value"] == 1800
+
+    cfg_path = default_config_path()
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(
+        "[tui]\nbrowser_autologin = false\nbrowser_autologin_cooldown = 120\n",
+        encoding="utf-8",
+    )
+    loaded = load_config_lenient(cfg_path)
+    assert loaded.sections["tui"]["browser_autologin"] is False
+    assert "browser_autologin_cooldown" not in loaded.sections["tui"]
+    assert any("tui.browser_autologin_cooldown" in iss.location and "360" in iss.message for iss in loaded.issues)
+
+    # Env override clamps cooldown >= 360 in BrowseCopyConfig.
+    cc = load_browse_copy_config(
+        toml_values={"browser_autologin": True},
+        environ={"E3_BROWSER_AUTOLOGIN": "1", "E3_BROWSER_AUTOLOGIN_COOLDOWN": "60"},
+    )
+    assert cc.browser_autologin is True
+    assert cc.browser_autologin_cooldown == 360

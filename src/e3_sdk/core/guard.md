@@ -10,6 +10,7 @@ Adapted from EM3 commit `bca683c05101d1ab11494aab4adf8e5e6ba99d2d`:
 ## Read-Only Boundary
 
 - Unconditionally blocks `mod_supervideo_*` (`BLOCKED_PREFIXES`) and mutating read-named functions in `WRITES_DISGUISED_AS_READS` (`mod_quiz_get_attempt_data`, `core_files_get_unused_draft_itemid`, `tool_mobile_get_autologin_key`, `tool_mobile_get_tokens_for_qr_login`).
+- `tool_mobile_get_autologin_key` stays blocked for generic `client.call()` calls and is invoked exclusively by the dedicated `MoodleClient.get_autologin_url()` helper for explicit browser auto-login.
 - Intentionally excludes `tool_mobile_call_external_functions` from `EXTRA_READ_ALLOWLIST`; direct calls are rejected, and `MoodleClient.call_many()` / `call_many_safe()` validate every inner call before invoking the batch wrapper.
 
 ## Design Decisions & Trade-offs
