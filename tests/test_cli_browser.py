@@ -4807,3 +4807,83 @@ def test_help_overlay_styled_headers_and_keys_within_frame():
     assert "\x1b[1;36m  g / G\x1b[0m" in frame
     grid = _apply_ansi_to_grid(frame, cols, lines)
     _assert_frame_borders(grid, cols, lines, dual=False)
+
+
+def test_async_loader_progressive_dir_updates_and_preview_invalidation():
+    import threading
+    import time
+
+    from e3_sdk._cli_browser import _AsyncVfsLoader
+
+    release = threading.Event()
+    stage1_emitted = threading.Event()
+
+    stage1_child = VfsNode(
+        id="ov:1:assign:1",
+        label="HW1",
+        kind="assignment",
+        badge="PAST_DUE",
+        preview_loader=lambda: "State: past_due",
+    )
+    stage2_child = VfsNode(
+        id="ov:1:assign:1",
+        label="HW1",
+        kind="assignment",
+        badge="SUBMITTED",
+        preview_loader=lambda: "State: submitted",
+    )
+
+    def _prog(on_progress):
+        on_progress([stage1_child], "Syncing assignment statuses...")
+        stage1_emitted.set()
+        release.wait(timeout=2.0)
+        return [stage2_child]
+
+    root = VfsNode(
+        id="ov:prog",
+        label="overview",
+        kind="overview",
+        is_dir=True,
+        children_loader=lambda: [stage2_child],
+        progressive_children_loader=_prog,
+    )
+
+    loader = _AsyncVfsLoader(preview_debounce=0.0)
+    try:
+        status, _, _ = loader.get_children_state(root)
+        assert status == "loading"
+        assert stage1_emitted.wait(timeout=2.0)
+
+        status, items, err = loader.get_children_state(root)
+        assert status == "ready"
+        assert err is None
+        assert [n.badge for n in items] == ["PAST_DUE"]
+        assert loader.get_dir_progress(root) == "Syncing assignment statuses..."
+
+        # Populate cached preview for stage1_child so we can verify invalidation
+        deadline = time.monotonic() + 2.0
+        prev_status = "loading"
+        prev_text = ""
+        while time.monotonic() < deadline:
+            prev_status, prev_text = loader.get_preview_state(stage1_child)
+            if prev_status == "ready":
+                break
+            time.sleep(0.01)
+        assert prev_status == "ready"
+        assert prev_text == "State: past_due"
+
+        release.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            _, items, _ = loader.get_children_state(root)
+            if items and items[0].badge == "SUBMITTED" and loader.get_dir_progress(root) is None:
+                break
+            time.sleep(0.01)
+
+        assert [n.badge for n in items] == ["SUBMITTED"]
+        assert loader.get_dir_progress(root) is None
+        # Cached preview for stage1_child must have been invalidated
+        with loader._lock:
+            assert stage1_child.id not in loader._prev_results
+    finally:
+        loader.close()

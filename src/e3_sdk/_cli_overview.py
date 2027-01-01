@@ -16,7 +16,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import html
@@ -49,7 +50,7 @@ from e3_sdk.archive.html_md import html_to_markdown
 from e3_sdk.core.client import MoodleClient
 from e3_sdk.core.errors import E3Error
 from e3_sdk.domains.announcements import get_course_announcements
-from e3_sdk.domains.assignments import get_course_assignments
+from e3_sdk.domains.assignments import get_course_assignments, normalize_assignment
 from e3_sdk.domains.courses import ParsedCourse, get_enrolled_courses, parse_course
 from e3_sdk.domains.grades import get_course_grade_items
 from e3_sdk.domains.mail import list_mail
@@ -65,6 +66,8 @@ _PERENNIAL_SPAN_SECONDS = 400 * 86400
 _UPCOMING_TERM_LEAD_SECONDS = 14 * 86400
 _TAIPEI_TZ = timezone(timedelta(hours=8))
 _GLOBAL_PREWARM_CHUNK_SIZE = 15
+_OVERVIEW_MAX_WORKERS = 4
+_STATUS_HYDRATE_CHUNK_SIZE = 20
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
@@ -471,6 +474,136 @@ def select_overview_courses(
     ]
 
 
+def _is_client_bypassing(client: MoodleClient) -> bool:
+    checker = getattr(client, "_is_bypassing", None)
+    return bool(callable(checker) and checker())
+
+
+def _run_in_thread(client: MoodleClient, bypass: bool, fn: Callable[[], Any]) -> Any:
+    if bypass and hasattr(client, "bypass_cache"):
+        with client.bypass_cache():
+            return fn()
+    return fn()
+
+
+def _build_overview_assignment_node(
+    client: MoodleClient,
+    course_id: int,
+    title: str,
+    assign: dict[str, Any],
+    *,
+    id_prefix: str,
+    jump_root_prefix: Sequence[str],
+    global_mode: bool,
+) -> tuple[VfsNode, int]:
+    due_ts = int(assign.get("effective_duedate") or assign.get("duedate") or 0)
+    allow_ts = int(assign.get("allowsubmissionsfromdate") or 0)
+    mod_ts = int(assign.get("timemodified") or 0)
+    ts = due_ts or allow_ts or mod_ts
+    base_node = _assignment_node(client, course_id, assign, is_staff=False)
+    aid = int(assign.get("id") or 0)
+    ov_node = _clone_node_for_overview(
+        base_node,
+        overview_id=f"{id_prefix}:{course_id}:assign:{aid}",
+        prefix=title if global_mode else "ASSIGN",
+        timestamp=ts,
+        jump_meta={
+            "domain": "assignments",
+            "target_id": base_node.id,
+            "path_ids": [*jump_root_prefix, f"c:{course_id}:assignments", base_node.id],
+        },
+    )
+    return ov_node, ts
+
+
+def _assemble_overview_nodes(
+    upcoming: Sequence[VfsNode],
+    recent: Sequence[VfsNode],
+    *,
+    client: MoodleClient,
+    global_mode: bool,
+) -> list[VfsNode]:
+    up_sorted = sorted(upcoming, key=lambda n: (n.timestamp or 0, n.label.lower()))
+    rec_sorted = sorted(recent, key=lambda n: (-(n.timestamp or 0), n.label.lower()))
+    return compact_overview_grade_batches(
+        up_sorted, client=client, global_mode=global_mode
+    ) + compact_overview_grade_batches(
+        rec_sorted, client=client, global_mode=global_mode
+    )
+
+
+def _hydrate_course_assignments(
+    client: MoodleClient,
+    course_id: int,
+    title: str,
+    raw_assignments: Sequence[dict[str, Any]],
+    *,
+    current_ts: float,
+    global_mode: bool,
+) -> dict[str, tuple[VfsNode, int]]:
+    """Stage 2: batch-fetch submission statuses and return hydrated overview nodes keyed by ID."""
+    if not raw_assignments or not hasattr(client, "call_many_safe"):
+        return {}
+    id_prefix = "gov" if global_mode else "ov"
+    jump_root_prefix: list[str] = ["courses", f"course:{course_id}"] if global_mode else []
+    updates: dict[str, tuple[VfsNode, int]] = {}
+    for i in range(0, len(raw_assignments), _STATUS_HYDRATE_CHUNK_SIZE):
+        chunk = raw_assignments[i : i + _STATUS_HYDRATE_CHUNK_SIZE]
+        reqs = [
+            ("mod_assign_get_submission_status", {"assignid": int(a["id"])})
+            for a in chunk
+            if a.get("id") is not None
+        ]
+        if not reqs:
+            continue
+        try:
+            results = client.call_many_safe(reqs)
+        except E3Error:
+            continue
+        chunk_with_id = [a for a in chunk if a.get("id") is not None]
+        for raw_assign, entry in zip(chunk_with_id, results):
+            if not isinstance(entry, dict) or not entry.get("ok"):
+                continue
+            data = entry.get("data")
+            # Teachers/TAs receive gradingsummary without lastattempt/feedback;
+            # keep Stage 1 neutral time state instead of mislabeling as LATE.
+            if not isinstance(data, dict) or ("lastattempt" not in data and "feedback" not in data):
+                continue
+            hydrated = normalize_assignment(raw_assign, data, now=current_ts)
+            ov_node, ts = _build_overview_assignment_node(
+                client,
+                course_id,
+                title,
+                hydrated,
+                id_prefix=id_prefix,
+                jump_root_prefix=jump_root_prefix,
+                global_mode=global_mode,
+            )
+            updates[ov_node.id] = (ov_node, ts)
+    return updates
+
+
+def _apply_hydrated_assignments(
+    upcoming: list[VfsNode],
+    recent: list[VfsNode],
+    updates: Mapping[str, tuple[VfsNode, int]],
+    *,
+    current_ts: float,
+) -> bool:
+    if not updates:
+        return False
+    upcoming[:] = [n for n in upcoming if n.id not in updates]
+    recent[:] = [n for n in recent if n.id not in updates]
+    for node, ts in updates.values():
+        if ts > current_ts:
+            node.meta["overview_bucket"] = "upcoming"
+            upcoming.append(node)
+        else:
+            node.meta["overview_bucket"] = "recent"
+            recent.append(node)
+    return True
+
+
 def _collect_course_overview_nodes(
     client: MoodleClient,
     course: ParsedCourse,
@@ -482,6 +615,7 @@ def _collect_course_overview_nodes(
     global_mode: bool = False,
     prefetched_mail: Sequence[Any] | None = None,
     prefetched_calendar: Sequence[dict[str, Any]] | None = None,
+    collected_assignments: list[dict[str, Any]] | None = None,
 ) -> tuple[list[VfsNode], list[VfsNode]]:
     """Collect ``(upcoming, recent)`` overview nodes for a single course."""
     if not enabled:
@@ -555,12 +689,14 @@ def _collect_course_overview_nodes(
         except E3Error:
             assignments = []
         for assign in assignments:
-            due_ts = int(assign.get("duedate") or 0)
+            due_ts = int(assign.get("effective_duedate") or assign.get("duedate") or 0)
             allow_ts = int(assign.get("allowsubmissionsfromdate") or 0)
             mod_ts = int(assign.get("timemodified") or 0)
             ts = due_ts or allow_ts or mod_ts
             if ts <= 0:
                 continue
+            if collected_assignments is not None:
+                collected_assignments.append(assign.get("raw") or assign)
             raw_timeline.append((ts, "assignment", assign))
 
     # 4. Quizzes (strict: real E3 quizzes with questions AND timeclose > 0)
@@ -780,18 +916,14 @@ def _collect_course_overview_nodes(
 
         elif kind == "assignment":
             assign = payload
-            base_node = _assignment_node(client, course_id, assign, is_staff=False)
-            aid = int(assign.get("id") or 0)
-            ov_node = _clone_node_for_overview(
-                base_node,
-                overview_id=f"{id_prefix}:{course_id}:assign:{aid}",
-                prefix=title if global_mode else "ASSIGN",
-                timestamp=ts,
-                jump_meta={
-                    "domain": "assignments",
-                    "target_id": base_node.id,
-                    "path_ids": [*jump_root_prefix, f"c:{course_id}:assignments", base_node.id],
-                },
+            ov_node, _ = _build_overview_assignment_node(
+                client,
+                course_id,
+                title,
+                assign,
+                id_prefix=id_prefix,
+                jump_root_prefix=jump_root_prefix,
+                global_mode=global_mode,
             )
             _append_node(ov_node, ts)
 
@@ -1207,11 +1339,14 @@ def build_course_overview_root(
         cache.clear()
         page_cache.clear()
 
-    def _load_entries() -> list[VfsNode]:
+    def _load_entries_progressive(
+        on_progress: Callable[[list[VfsNode], str | None], None] | None,
+    ) -> list[VfsNode]:
         if not enabled:
             return []
         current_ts = time.time() if now is None else now
         _prewarm_course_overview(client, course_id, enabled)
+        assign_raws: list[dict[str, Any]] = []
         upcoming, recent = _collect_course_overview_nodes(
             client,
             course,
@@ -1220,13 +1355,26 @@ def build_course_overview_root(
             page_cache=page_cache,
             window_seconds=window_seconds,
             global_mode=False,
+            collected_assignments=assign_raws,
         )
-        upcoming.sort(key=lambda n: (n.timestamp or 0, n.label.lower()))
-        recent.sort(key=lambda n: (-(n.timestamp or 0), n.label.lower()))
-        return (
-            compact_overview_grade_batches(upcoming, client=client, global_mode=False)
-            + compact_overview_grade_batches(recent, client=client, global_mode=False)
+        stage1_nodes = _assemble_overview_nodes(
+            upcoming, recent, client=client, global_mode=False
         )
+        if not assign_raws:
+            return stage1_nodes
+        if on_progress is not None:
+            on_progress(stage1_nodes, "Syncing assignment statuses...")
+        updates = _hydrate_course_assignments(
+            client,
+            course_id,
+            course.display_title,
+            assign_raws,
+            current_ts=current_ts,
+            global_mode=False,
+        )
+        if _apply_hydrated_assignments(upcoming, recent, updates, current_ts=current_ts):
+            return _assemble_overview_nodes(upcoming, recent, client=client, global_mode=False)
+        return stage1_nodes
 
     return VfsNode(
         id=f"c:{course_id}:overview",
@@ -1236,7 +1384,8 @@ def build_course_overview_root(
         badge="OVERVIEW",
         rel_path="overview",
         downloadable=False,
-        children_loader=_load_entries,
+        children_loader=lambda: _load_entries_progressive(None),
+        progressive_children_loader=_load_entries_progressive,
         on_clear=_clear,
         meta={"overview_sections": True},
     )
@@ -1262,7 +1411,9 @@ def build_global_overview_root(
     )
     page_cache = _ClosureCache()
 
-    def _load_entries() -> list[VfsNode]:
+    def _load_entries_progressive(
+        on_progress: Callable[[list[VfsNode], str | None], None] | None,
+    ) -> list[VfsNode]:
         if not enabled:
             return []
         current_ts = time.time() if now is None else now
@@ -1276,7 +1427,26 @@ def build_global_overview_root(
         if not selected:
             return []
 
-        _prewarm_global_overview(client, [c.id for c in selected], enabled)
+        is_bypass = _is_client_bypassing(client)
+        if "grades" in enabled:
+            try:
+                client.get_site_info()
+            except Exception:
+                pass
+
+        # Pre-warm shared mail/calendar calls in a single batch when both are enabled.
+        shared_reqs: list[tuple[str, dict[str, Any]]] = []
+        if "mail" in enabled:
+            shared_reqs.append(
+                ("local_dcpcmail_get_index", {"type": "inbox", "itemid": 0, "offset": 0, "limit": 50})
+            )
+        if "calendar" in enabled:
+            shared_reqs.append(("core_calendar_get_action_events_by_timesort", {"limitnum": 50}))
+        if len(shared_reqs) > 1 and hasattr(client, "call_many_safe"):
+            try:
+                client.call_many_safe(shared_reqs)
+            except E3Error:
+                pass
 
         prefetched_mail: list[Any] | None = None
         if "mail" in enabled:
@@ -1293,28 +1463,104 @@ def build_global_overview_root(
             except E3Error:
                 prefetched_calendar = []
 
-        upcoming: list[VfsNode] = []
-        recent: list[VfsNode] = []
-        for course in selected:
-            c_up, c_rec = _collect_course_overview_nodes(
-                client,
-                course,
-                enabled=enabled,
-                current_ts=current_ts,
-                page_cache=page_cache,
-                window_seconds=window_seconds,
-                global_mode=True,
-                prefetched_mail=prefetched_mail,
-                prefetched_calendar=prefetched_calendar,
-            )
-            upcoming.extend(c_up)
-            recent.extend(c_rec)
+        course_enabled = enabled - {"mail", "calendar"}
 
-        upcoming.sort(key=lambda n: (n.timestamp or 0, n.label.lower()))
-        recent.sort(key=lambda n: (-(n.timestamp or 0), n.label.lower()))
-        return (
-            compact_overview_grade_batches(upcoming, client=client, global_mode=True)
-            + compact_overview_grade_batches(recent, client=client, global_mode=True)
+        def _load_one_course(
+            course: ParsedCourse,
+        ) -> tuple[ParsedCourse, list[VfsNode], list[VfsNode], list[dict[str, Any]]]:
+            def _work() -> tuple[ParsedCourse, list[VfsNode], list[VfsNode], list[dict[str, Any]]]:
+                _prewarm_course_overview(client, course.id, course_enabled)
+                raw_assigns: list[dict[str, Any]] = []
+                c_up, c_rec = _collect_course_overview_nodes(
+                    client,
+                    course,
+                    enabled=enabled,
+                    current_ts=current_ts,
+                    page_cache=page_cache,
+                    window_seconds=window_seconds,
+                    global_mode=True,
+                    prefetched_mail=prefetched_mail,
+                    prefetched_calendar=prefetched_calendar,
+                    collected_assignments=raw_assigns,
+                )
+                return course, c_up, c_rec, raw_assigns
+
+            return _run_in_thread(client, is_bypass, _work)
+
+        all_upcoming: list[VfsNode] = []
+        all_recent: list[VfsNode] = []
+        courses_with_assigns: list[tuple[ParsedCourse, list[dict[str, Any]]]] = []
+        total_courses = len(selected)
+        done_courses = 0
+
+        with ThreadPoolExecutor(
+            max_workers=min(_OVERVIEW_MAX_WORKERS, total_courses)
+        ) as pool:
+            futures = [pool.submit(_load_one_course, course) for course in selected]
+            for fut in as_completed(futures):
+                course, c_up, c_rec, raw_assigns = fut.result()
+                all_upcoming.extend(c_up)
+                all_recent.extend(c_rec)
+                if raw_assigns:
+                    courses_with_assigns.append((course, raw_assigns))
+                done_courses += 1
+                if on_progress is not None:
+                    if done_courses < total_courses:
+                        msg: str | None = f"Loading overview ({done_courses}/{total_courses} courses)..."
+                    elif courses_with_assigns:
+                        msg = "Syncing assignment statuses..."
+                    else:
+                        msg = None
+                    on_progress(
+                        _assemble_overview_nodes(
+                            all_upcoming, all_recent, client=client, global_mode=True
+                        ),
+                        msg,
+                    )
+
+        if courses_with_assigns:
+            total_hydrate = len(courses_with_assigns)
+            hydrated_done = 0
+
+            def _hydrate_one(
+                course: ParsedCourse, raw_assigns: list[dict[str, Any]]
+            ) -> dict[str, tuple[VfsNode, int]]:
+                return _run_in_thread(
+                    client,
+                    is_bypass,
+                    lambda: _hydrate_course_assignments(
+                        client,
+                        course.id,
+                        course.display_title,
+                        raw_assigns,
+                        current_ts=current_ts,
+                        global_mode=True,
+                    ),
+                )
+
+            with ThreadPoolExecutor(
+                max_workers=min(_OVERVIEW_MAX_WORKERS, total_hydrate)
+            ) as pool:
+                hydrate_futs = [
+                    pool.submit(_hydrate_one, course, raw_assigns)
+                    for course, raw_assigns in courses_with_assigns
+                ]
+                for hfut in as_completed(hydrate_futs):
+                    updates = hfut.result()
+                    _apply_hydrated_assignments(
+                        all_upcoming, all_recent, updates, current_ts=current_ts
+                    )
+                    hydrated_done += 1
+                    if on_progress is not None and hydrated_done < total_hydrate:
+                        on_progress(
+                            _assemble_overview_nodes(
+                                all_upcoming, all_recent, client=client, global_mode=True
+                            ),
+                            f"Syncing assignment statuses ({hydrated_done}/{total_hydrate} courses)...",
+                        )
+
+        return _assemble_overview_nodes(
+            all_upcoming, all_recent, client=client, global_mode=True
         )
 
     return VfsNode(
@@ -1326,7 +1572,8 @@ def build_global_overview_root(
         rel_path="overview",
         downloadable=False,
         auto_preview_children=False,
-        children_loader=_load_entries,
+        children_loader=lambda: _load_entries_progressive(None),
+        progressive_children_loader=_load_entries_progressive,
         on_clear=page_cache.clear,
         meta={"overview_sections": True},
     )

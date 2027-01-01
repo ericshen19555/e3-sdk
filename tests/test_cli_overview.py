@@ -417,8 +417,10 @@ def test_overview_filtering_quiz_grade_and_ordering():
     assert ov.downloadable is False
     items = ov.load_children()
 
-    # Never calls per-assignment status endpoint
-    assert not any(ws == "mod_assign_get_submission_status" for ws, _ in client.calls)
+    # Stage 2 batches per-assignment submission status checks (empty stub keeps Stage 1 neutral)
+    status_calls = [p for ws, p in client.calls if ws == "mod_assign_get_submission_status"]
+    assert len(status_calls) == 2
+    assert {int(p["assignid"]) for p in status_calls} == {401, 402}
 
     # Ordering: Upcoming ascending ("Due Soon" before "Due Later"), then Recent descending
     # Adjacent grades within 48h merge into a 2g grade_batch directory
@@ -957,6 +959,251 @@ def test_overview_past_due_assignment_uses_neutral_badge_and_unknown_late():
     assert "State: `past_due`" in preview
     assert "Late: `unknown (submission status not fetched)`" in preview
     assert "Late: `True`" not in preview
+
+
+def test_course_overview_two_stage_progressive_hydrates_assignments():
+    import time
+
+    now = int(time.time())
+    file_cfg = [{"subtype": "assignsubmission", "plugin": "file", "name": "enabled", "value": "1"}]
+
+    class _StatusStub(_StubOverviewClient):
+        def call(self, wsfn: str, params: dict[str, Any] | None = None) -> Any:
+            p = dict(params or {})
+            self.calls.append((wsfn, p))
+            if wsfn == "mod_assign_get_submission_status":
+                aid = int(p.get("assignid") or 0)
+                if aid == 401:
+                    return {
+                        "lastattempt": {
+                            "submission": {"status": "submitted", "timemodified": now - 7200}
+                        }
+                    }
+                if aid == 402:
+                    return {"lastattempt": {"submission": {"status": "new", "timemodified": 0}}}
+            return self.responses.get(wsfn, {})
+
+    client = _StatusStub(
+        {
+            "core_course_get_contents": [],
+            "mod_folder_get_folders_by_courses": {"folders": []},
+            "mod_forum_get_forums_by_courses": [],
+            "mod_assign_get_assignments": {
+                "courses": [
+                    {
+                        "id": 101,
+                        "assignments": [
+                            {
+                                "id": 401,
+                                "cmid": 401,
+                                "name": "Past Submitted",
+                                "duedate": now - 3600,
+                                "allowsubmissionsfromdate": now - 10000,
+                                "cutoffdate": 0,
+                                "timemodified": now - 10000,
+                                "configs": file_cfg,
+                            },
+                            {
+                                "id": 402,
+                                "cmid": 402,
+                                "name": "Upcoming Open",
+                                "duedate": now + 3600,
+                                "allowsubmissionsfromdate": now - 3600,
+                                "cutoffdate": 0,
+                                "timemodified": now - 3600,
+                                "configs": file_cfg,
+                            },
+                        ],
+                    }
+                ]
+            },
+            "mod_quiz_get_quizzes_by_courses": {"quizzes": []},
+            "gradereport_user_get_grade_items": {"usergrades": []},
+            "local_dcpcmail_get_index": {"messages": []},
+            "core_calendar_get_action_events_by_timesort": {"events": []},
+        }
+    )
+
+    snapshots: list[tuple[list[tuple[str, str]], str | None]] = []
+
+    def _on_progress(nodes: list[Any], msg: str | None) -> None:
+        snapshots.append(([(n.label, n.badge) for n in nodes], msg))
+
+    ov = build_course_overview_root(client, _make_course(), now=now)  # type: ignore[arg-type]
+    final_items = ov.load_children(on_progress=_on_progress)
+
+    assert len(snapshots) == 1
+    snap_pairs, snap_msg = snapshots[0]
+    assert snap_msg == "Syncing assignment statuses..."
+    assert dict(snap_pairs) == {"Past Submitted": "PAST_DUE", "Upcoming Open": "OPEN"}
+
+    final_by_label = {n.label: n for n in final_items}
+    assert final_by_label["Past Submitted"].badge == "SUBMITTED"
+    assert final_by_label["Upcoming Open"].badge == "TODO"
+    preview = final_by_label["Past Submitted"].load_preview()
+    assert "Late: `False`" in preview
+
+
+def test_overview_stage2_keeps_neutral_badge_for_teacher_gradingsummary():
+    now = 1_700_000_000
+    file_cfg = [{"subtype": "assignsubmission", "plugin": "file", "name": "enabled", "value": "1"}]
+
+    class _TeacherStub(_StubOverviewClient):
+        def call(self, wsfn: str, params: dict[str, Any] | None = None) -> Any:
+            p = dict(params or {})
+            self.calls.append((wsfn, p))
+            if wsfn == "mod_assign_get_submission_status":
+                return {"gradingsummary": {"participantcount": 30}}
+            return self.responses.get(wsfn, {})
+
+    client = _TeacherStub(
+        {
+            "core_course_get_contents": [],
+            "mod_folder_get_folders_by_courses": {"folders": []},
+            "mod_forum_get_forums_by_courses": [],
+            "mod_assign_get_assignments": {
+                "courses": [
+                    {
+                        "id": 101,
+                        "assignments": [
+                            {
+                                "id": 499,
+                                "cmid": 499,
+                                "name": "Teacher HW",
+                                "duedate": now - 3600,
+                                "allowsubmissionsfromdate": now - 7200,
+                                "cutoffdate": 0,
+                                "timemodified": now - 7200,
+                                "configs": file_cfg,
+                            }
+                        ],
+                    }
+                ]
+            },
+            "mod_quiz_get_quizzes_by_courses": {"quizzes": []},
+            "gradereport_user_get_grade_items": {"usergrades": []},
+            "local_dcpcmail_get_index": {"messages": []},
+            "core_calendar_get_action_events_by_timesort": {"events": []},
+        }
+    )
+
+    ov = build_course_overview_root(client, _make_course(), now=now)  # type: ignore[arg-type]
+    items = ov.load_children()
+    assert len(items) == 1
+    assert items[0].badge == "PAST_DUE"
+
+
+def test_global_overview_concurrent_per_course_progressive_and_hydration():
+    import time
+    from e3_sdk._cli_overview import build_global_overview_root
+
+    now = int(time.time())
+    term_start = now - 30 * 86400
+    term_end = now + 30 * 86400
+    file_cfg = [{"subtype": "assignsubmission", "plugin": "file", "name": "enabled", "value": "1"}]
+
+    class _GlobalHydrateStub(_StubOverviewClient):
+        base_url = "https://e3p.nycu.edu.tw"
+
+        def call(self, wsfn: str, params: dict[str, Any] | None = None) -> Any:
+            p = dict(params or {})
+            self.calls.append((wsfn, p))
+            if wsfn == "core_enrol_get_users_courses":
+                return [
+                    {
+                        "id": 101,
+                        "shortname": "1141.CS101",
+                        "fullname": "1141.CS101 Algorithms",
+                        "startdate": term_start,
+                        "enddate": term_end,
+                    },
+                    {
+                        "id": 102,
+                        "shortname": "1141.CS102",
+                        "fullname": "1141.CS102 Networks",
+                        "startdate": term_start,
+                        "enddate": term_end,
+                    },
+                ]
+            if wsfn == "mod_assign_get_assignments":
+                cids = p.get("courseids") or []
+                if 101 in cids:
+                    return {
+                        "courses": [
+                            {
+                                "id": 101,
+                                "assignments": [
+                                    {
+                                        "id": 501,
+                                        "cmid": 501,
+                                        "name": "Algo HW1",
+                                        "duedate": now - 3600,
+                                        "allowsubmissionsfromdate": now - 7200,
+                                        "cutoffdate": 0,
+                                        "timemodified": now - 7200,
+                                        "configs": file_cfg,
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                if 102 in cids:
+                    return {
+                        "courses": [
+                            {
+                                "id": 102,
+                                "assignments": [
+                                    {
+                                        "id": 502,
+                                        "cmid": 502,
+                                        "name": "Net HW1",
+                                        "duedate": now - 1800,
+                                        "allowsubmissionsfromdate": now - 7200,
+                                        "cutoffdate": 0,
+                                        "timemodified": now - 7200,
+                                        "configs": file_cfg,
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+            if wsfn == "mod_assign_get_submission_status":
+                aid = int(p.get("assignid") or 0)
+                if aid == 501:
+                    return {
+                        "lastattempt": {
+                            "submission": {"status": "submitted", "timemodified": now - 4000}
+                        }
+                    }
+                if aid == 502:
+                    return {
+                        "lastattempt": {"submission": {"status": "new", "timemodified": 0}}
+                    }
+            return self.responses.get(wsfn, {})
+
+    client = _GlobalHydrateStub(
+        {
+            "core_course_get_contents": [],
+            "mod_folder_get_folders_by_courses": {"folders": []},
+            "mod_forum_get_forums_by_courses": [],
+            "mod_quiz_get_quizzes_by_courses": {"quizzes": []},
+            "gradereport_user_get_grade_items": {"usergrades": []},
+            "local_dcpcmail_get_index": {"messages": []},
+            "core_calendar_get_action_events_by_timesort": {"events": []},
+        }
+    )
+
+    progress_msgs: list[str | None] = []
+    gov = build_global_overview_root(client, max_terms=1, now=now)  # type: ignore[arg-type]
+    final_items = gov.load_children(
+        on_progress=lambda _nodes, msg: progress_msgs.append(msg)
+    )
+
+    assert "Loading overview (1/2 courses)..." in progress_msgs
+    assert "Syncing assignment statuses..." in progress_msgs
+    assert any(m and m.startswith("Syncing assignment statuses (1/2") for m in progress_msgs)
+    badges = {n.label: n.badge for n in final_items}
+    assert badges == {"Algo HW1": "SUBMITTED", "Net HW1": "LATE"}
 
 
 def test_deferred_dir_preview_and_r_force_preview_and_global_jump():

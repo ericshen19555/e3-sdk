@@ -538,6 +538,7 @@ class _AsyncVfsLoader:
         self._dir_versions: dict[str, int] = {}
         self._dir_results: dict[str, list[VfsNode]] = {}
         self._dir_errors: dict[str, str] = {}
+        self._dir_progress: dict[str, str] = {}
         self._dir_inflight: set[str] = set()
 
         self._prev_cond = threading.Condition(self._lock)
@@ -582,6 +583,22 @@ class _AsyncVfsLoader:
                 return fn()
         return fn()
 
+    def _invalidate_replaced_child_previews(
+        self,
+        prev_entries: Sequence[VfsNode] | None,
+        new_entries: Sequence[VfsNode],
+    ) -> None:
+        """Drop cached previews for child nodes replaced by newer instances with the same ID."""
+        if not prev_entries:
+            return
+        prev_by_id = {n.id: n for n in prev_entries}
+        for n in new_entries:
+            old = prev_by_id.get(n.id)
+            if old is not None and old is not n:
+                self._prev_results.pop(n.id, None)
+                self._prev_payloads.pop(n.id, None)
+                self._prev_errors.pop(n.id, None)
+
     def _dir_worker(self) -> None:
         while True:
             item = self._dir_queue.get()
@@ -591,9 +608,34 @@ class _AsyncVfsLoader:
                 if self._stopped:
                     return
             node, version, refresh = item
+
+            def _on_progress(
+                partial_entries: list[VfsNode],
+                progress_msg: str | None,
+                _node: VfsNode = node,
+                _version: int = version,
+            ) -> None:
+                with self._lock:
+                    if self._stopped or self._dir_versions.get(_node.id, 0) != _version:
+                        return
+                    self._invalidate_replaced_child_previews(
+                        self._dir_results.get(_node.id), partial_entries
+                    )
+                    self._dir_results[_node.id] = list(partial_entries)
+                    self._dir_errors.pop(_node.id, None)
+                    if progress_msg:
+                        self._dir_progress[_node.id] = progress_msg
+                    else:
+                        self._dir_progress.pop(_node.id, None)
+                    if _node.wants_dir_preview():
+                        self._prev_results.pop(_node.id, None)
+                        self._prev_errors.pop(_node.id, None)
+                    self._dirty.set()
+
             try:
                 entries = self._run_with_refresh(
-                    refresh, lambda: node.load_children(refresh=refresh)
+                    refresh,
+                    lambda: node.load_children(refresh=refresh, on_progress=_on_progress),
                 )
                 err: str | None = None
             except E3Error as exc:
@@ -605,10 +647,14 @@ class _AsyncVfsLoader:
             with self._lock:
                 if self._dir_versions.get(node.id, 0) == version:
                     self._dir_inflight.discard(node.id)
+                    self._dir_progress.pop(node.id, None)
                     if err is not None:
                         self._dir_errors[node.id] = err
                         self._dir_results.pop(node.id, None)
                     else:
+                        self._invalidate_replaced_child_previews(
+                            self._dir_results.get(node.id), entries
+                        )
                         self._dir_results[node.id] = entries
                         self._dir_errors.pop(node.id, None)
                     if node.wants_dir_preview():
@@ -644,14 +690,50 @@ class _AsyncVfsLoader:
                     cached_entries: list[VfsNode] | None = None
                     if not refresh:
                         with self._lock:
-                            if dir_target.id in self._dir_results:
+                            if (
+                                dir_target.id in self._dir_results
+                                and dir_target.id not in self._dir_inflight
+                            ):
                                 cached_entries = list(self._dir_results[dir_target.id])
                     if cached_entries is not None:
                         loaded_entries = cached_entries
                     else:
+
+                        def _on_preview_progress(
+                            partial_entries: list[VfsNode],
+                            progress_msg: str | None,
+                            _node: VfsNode = node,
+                            _dir_target: VfsNode = dir_target,
+                            _version: int = version,
+                            _dir_version: int = dir_version,
+                        ) -> None:
+                            text_snap = format_dir_preview(_node, partial_entries)
+                            with self._lock:
+                                if self._stopped or self._prev_versions.get(_node.id, 0) != _version:
+                                    return
+                                self._prev_results[_node.id] = text_snap
+                                self._prev_errors.pop(_node.id, None)
+                                if (
+                                    self._dir_versions.get(_dir_target.id, 0) == _dir_version
+                                    and _dir_target.id not in self._dir_inflight
+                                ):
+                                    self._invalidate_replaced_child_previews(
+                                        self._dir_results.get(_dir_target.id), partial_entries
+                                    )
+                                    self._dir_results[_dir_target.id] = list(partial_entries)
+                                    self._dir_errors.pop(_dir_target.id, None)
+                                    if progress_msg:
+                                        self._dir_progress[_dir_target.id] = progress_msg
+                                    else:
+                                        self._dir_progress.pop(_dir_target.id, None)
+                                self._dirty.set()
+
                         loaded_entries = list(
                             self._run_with_refresh(
-                                refresh, lambda: dir_target.load_children(refresh=refresh)
+                                refresh,
+                                lambda: dir_target.load_children(
+                                    refresh=refresh, on_progress=_on_preview_progress
+                                ),
                             )
                         )
                     text = format_dir_preview(node, loaded_entries)
@@ -684,6 +766,12 @@ class _AsyncVfsLoader:
                         self._prev_errors[node.id] = err
                         self._prev_results.pop(node.id, None)
                         self._prev_payloads.pop(node.id, None)
+                        if (
+                            is_dir_preview
+                            and self._dir_versions.get(dir_target.id, 0) == dir_version
+                            and dir_target.id not in self._dir_inflight
+                        ):
+                            self._dir_progress.pop(dir_target.id, None)
                     else:
                         self._prev_results[node.id] = text
                         if payload is not None:
@@ -693,12 +781,16 @@ class _AsyncVfsLoader:
                         self._prev_errors.pop(node.id, None)
                         if (
                             is_dir_preview
-                            and loaded_entries is not None
                             and self._dir_versions.get(dir_target.id, 0) == dir_version
                             and dir_target.id not in self._dir_inflight
                         ):
-                            self._dir_results[dir_target.id] = loaded_entries
-                            self._dir_errors.pop(dir_target.id, None)
+                            self._dir_progress.pop(dir_target.id, None)
+                            if loaded_entries is not None:
+                                self._invalidate_replaced_child_previews(
+                                    self._dir_results.get(dir_target.id), loaded_entries
+                                )
+                                self._dir_results[dir_target.id] = loaded_entries
+                                self._dir_errors.pop(dir_target.id, None)
                     self._dirty.set()
                 self._preload_cond.notify()
 
@@ -1016,6 +1108,7 @@ class _AsyncVfsLoader:
             self._dir_versions[node.id] = version
             self._dir_results.pop(node.id, None)
             self._dir_errors.pop(node.id, None)
+            self._dir_progress.pop(node.id, None)
             if node.wants_dir_preview():
                 self._prev_results.pop(node.id, None)
                 self._prev_errors.pop(node.id, None)
@@ -1042,9 +1135,10 @@ class _AsyncVfsLoader:
                 return ("error", self._prev_errors[node.id])
             if wants_dir or can_dir:
                 dir_target = node.preview_dir_target()
-                if dir_target.id in self._dir_results and dir_target.id not in self._dir_inflight:
+                if dir_target.id in self._dir_results:
                     text = format_dir_preview(node, self._dir_results[dir_target.id])
-                    self._prev_results[node.id] = text
+                    if dir_target.id not in self._dir_inflight and node.id not in self._prev_inflight:
+                        self._prev_results[node.id] = text
                     return ("ready", text)
                 if (
                     dir_target._children_cache is not None
@@ -1077,12 +1171,18 @@ class _AsyncVfsLoader:
         with self._prev_cond:
             return self._prev_payloads.get(node.id)
 
+    def get_dir_progress(self, node: VfsNode) -> str | None:
+        with self._lock:
+            return self._dir_progress.get(node.id) or self._dir_progress.get(
+                node.preview_dir_target().id
+            )
+
     def get_preview_dir_children(self, node: VfsNode) -> list[VfsNode] | None:
         if not self._can_dir_preview(node):
             return None
         dir_target = node.preview_dir_target()
         with self._prev_cond:
-            if dir_target.id in self._dir_results and dir_target.id not in self._dir_inflight:
+            if dir_target.id in self._dir_results:
                 return list(self._dir_results[dir_target.id])
             if (
                 dir_target._children_cache is not None
@@ -1114,6 +1214,7 @@ class _AsyncVfsLoader:
                 self._dir_versions[dir_target.id] = self._dir_versions.get(dir_target.id, 0) + 1
                 self._dir_results.pop(dir_target.id, None)
                 self._dir_errors.pop(dir_target.id, None)
+                self._dir_progress.pop(dir_target.id, None)
                 self._dir_inflight.discard(dir_target.id)
             self._desired_preview = (node, version, refresh, time.monotonic(), force_dir)
             self._prev_cond.notify()
@@ -1327,6 +1428,18 @@ class BrowserState:
         status, _, _ = self.loader.get_children_state(self.current_node)
         if status != "loading":
             self.clear_status()
+
+    def current_dir_progress(self) -> str | None:
+        if self.loader is None or not hasattr(self.loader, "get_dir_progress"):
+            return None
+        prog = self.loader.get_dir_progress(self.current_node)
+        if prog:
+            return str(prog)
+        if self.highlighted is not None:
+            prog = self.loader.get_dir_progress(self.highlighted)
+            if prog:
+                return str(prog)
+        return None
 
     def is_loading_entries(self) -> bool:
         if self.loader is None:
@@ -4304,11 +4417,14 @@ def _build_frame_rows(
                     _THEME.status_error_strong,
                 )
             elif loading_entries:
+                prog = state.current_dir_progress()
+                msg = (
+                    f"{state.spinner_char()} {prog}"
+                    if prog
+                    else f"{state.spinner_char()} Loading {state.current_node.label}..."
+                )
                 left_special = (
-                    _truncate_cells(
-                        f"{state.spinner_char()} Loading {state.current_node.label}...",
-                        left_msg_w,
-                    ),
+                    _truncate_cells(msg, left_msg_w),
                     _THEME.status_info_strong,
                 )
             elif not entries:
@@ -4510,6 +4626,12 @@ def _build_frame_rows(
         )
     elif state.link_mode is not None:
         footer_text = _format_link_footer_bar(state, footer_inner_w, console)
+    elif dir_prog := state.current_dir_progress():
+        footer_text = _style_str(
+            _truncate_cells(f"{state.spinner_char()} {dir_prog}", footer_inner_w),
+            _THEME.status_info,
+            console,
+        )
     else:
         dl_bar = format_download_footer_bar(
             dl_jobs,

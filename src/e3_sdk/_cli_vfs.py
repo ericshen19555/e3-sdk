@@ -232,6 +232,9 @@ class VfsNode:
     rel_path: str = ""
     downloadable: bool = True
     children_loader: Callable[[], list[VfsNode]] | None = None
+    progressive_children_loader: (
+        Callable[[Callable[[list[VfsNode], str | None], None]], list[VfsNode]] | None
+    ) = None
     preview_loader: Callable[[], str] | None = None
     export_collector: Callable[[Path], ExportPlan] | None = None
     preload_request: tuple[str, dict[str, Any]] | None = None
@@ -262,11 +265,19 @@ class VfsNode:
         target = self.preview_dir_target()
         return bool(target.is_dir and target.children_loader is not None)
 
-    def load_children(self, *, refresh: bool = False) -> list[VfsNode]:
+    def load_children(
+        self,
+        *,
+        refresh: bool = False,
+        on_progress: Callable[[list[VfsNode], str | None], None] | None = None,
+    ) -> list[VfsNode]:
         if not self.is_dir or self.children_loader is None:
             return []
         if refresh or self._children_cache is None:
-            self._children_cache = list(self.children_loader())
+            if on_progress is not None and self.progressive_children_loader is not None:
+                self._children_cache = list(self.progressive_children_loader(on_progress))
+            else:
+                self._children_cache = list(self.children_loader())
         return self._children_cache
 
     def load_preview(self, *, refresh: bool = False) -> str:

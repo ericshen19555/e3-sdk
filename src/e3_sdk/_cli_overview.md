@@ -4,12 +4,15 @@ Chronological per-course `overview/` timeline builder and two-stage folder compa
 
 ## Read-Only Boundary
 
-- Never invokes write WS functions or per-assignment `mod_assign_get_submission_status` (passes `include_status=False` to avoid O(N) network calls when hovering over courses). Assignments therefore show neutral time-based states (`UPCOMING`/`OPEN`/`PAST_DUE`/`CLOSED`) instead of assuming unsubmitted work is `TODO`/`LATE`.
+- Never invokes write WS functions. Stage 1 passes `include_status=False` so assignments initially display neutral time-based states (`UPCOMING`/`OPEN`/`PAST_DUE`/`CLOSED`) instead of assuming unsubmitted work is `TODO`/`LATE`. Stage 2 then batch-hydrates `mod_assign_get_submission_status` (chunked by 20 per course) and only replaces a node when `lastattempt` or `feedback` is present — keeping teachers/TAs (who receive `gradingsummary` without `lastattempt`/`feedback`) and minimal responses neutral.
 - Never calls `get_user_course_roles` so course previews preserve deferred role loading.
 - Mail entries reuse header-only index records without opening message bodies.
 
 ## Design Decisions & Trade-offs
 
+- **Two-stage concurrent loading**:
+  - **Stage 1**: Global overview pre-warms `get_site_info()` and shared `mail`/`calendar` once, then loads each selected course concurrently via `ThreadPoolExecutor(max_workers=4)` (propagating thread-local `bypass_cache()` into worker threads) and emits progressive snapshots via `progressive_children_loader` as each course finishes.
+  - **Stage 2**: Concurrently per course, `_hydrate_course_assignments` batch-fetches `mod_assign_get_submission_status` in chunks of 20, re-normalizes assignments (updating `effective_duedate` extensions and bucket placement), and emits updated snapshots until all courses finish.
 - **Two-stage folder compaction**:
   - **Stage 1 (`cluster_folder_item_events`)**: Groups file `timemodified` timestamps by `(cmid, subdir_parts)` and greedily clusters descending timestamps within a 24-hour window (`anchor - ts <= 86400`). Modifications more than 24 hours apart remain distinct events so multi-day upload history is preserved.
   - **Stage 2 (`compact_timeline_folder_events`)**: Runs an O(N^2) order-preserving interval partition DP over maximal contiguous runs of `folder_event` entries (non-folder events such as announcements/grades act as hard boundaries). Only contiguous slices sharing the same `mod_folder` (`cmid`, depth 1 — never merging across course sections), spanning `<= 24h`, and having `max_depth - lca.depth <= 2` may merge, with cost `1.0 + 0.2 * depth_diff`.
