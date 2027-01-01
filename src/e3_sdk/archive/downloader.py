@@ -26,10 +26,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 from e3_sdk.core.client import MoodleClient
-from e3_sdk.core.errors import E3Error
+from e3_sdk.core.errors import DownloadCancelledError, E3Error
 from e3_sdk.core.files import deduplicate_filename, sanitize_filename
 
-DownloadStatus = Literal["downloaded", "skipped", "failed"]
+DownloadStatus = Literal["downloaded", "skipped", "failed", "cancelled"]
 ProgressCallback = Callable[[dict[str, Any]], None]
 
 
@@ -75,6 +75,17 @@ def resolve_collision_free_paths(tasks: Sequence[DownloadTask]) -> list[Download
     return resolved
 
 
+def would_skip_existing(task: DownloadTask) -> bool:
+    """Return True when *task* already exists on disk with matching mtime/size."""
+    if not task.dest_path.exists():
+        return False
+    if task.modified_time and int(task.dest_path.stat().st_mtime) != task.modified_time:
+        return False
+    if task.expected_size is None or task.expected_size <= 0:
+        return task.dest_path.stat().st_size > 0
+    return task.dest_path.stat().st_size == task.expected_size
+
+
 class ConcurrentDownloader:
     """Stream files concurrently with a capped worker pool (default 4)."""
 
@@ -88,6 +99,7 @@ class ConcurrentDownloader:
         chunk_size: int = 1024 * 1024,
         retry_backoff: float = 1.0,
         progress_callback: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         if max_workers < 1:
             raise ValueError("max_workers must be >= 1")
@@ -100,23 +112,31 @@ class ConcurrentDownloader:
         self.chunk_size = chunk_size
         self.retry_backoff = retry_backoff
         self.progress_callback = progress_callback
+        self.cancel_event = cancel_event
         self._dir_lock = threading.Lock()
 
     def _should_skip(self, task: DownloadTask) -> bool:
-        if not self.skip_existing or not task.dest_path.exists():
+        if not self.skip_existing:
             return False
-        if task.modified_time and int(task.dest_path.stat().st_mtime) != task.modified_time:
-            return False
-        if task.expected_size is None or task.expected_size <= 0:
-            return task.dest_path.stat().st_size > 0
-        return task.dest_path.stat().st_size == task.expected_size
+        return would_skip_existing(task)
 
     def _run_one(
-        self, task: DownloadTask, *, index: int, total: int, callback: ProgressCallback | None
+        self,
+        task: DownloadTask,
+        *,
+        index: int,
+        total: int,
+        callback: ProgressCallback | None,
+        cancel_event: threading.Event | None = None,
     ) -> DownloadResult:
         def emit(phase: str, **data: Any) -> None:
             if callback is not None:
                 callback({"phase": phase, "index": index, "total": total, **data})
+
+        if cancel_event is not None and cancel_event.is_set():
+            result = DownloadResult(task=task, status="cancelled", bytes_written=0)
+            emit("done", result=result)
+            return result
 
         if self._should_skip(task):
             result = DownloadResult(task=task, status="skipped", bytes_written=0)
@@ -134,10 +154,16 @@ class ConcurrentDownloader:
 
         last_error: str | None = None
         for attempt in range(self.max_retries + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                result = DownloadResult(task=task, status="cancelled", bytes_written=0)
+                emit("done", result=result)
+                return result
             try:
-                kwargs = {}
+                kwargs: dict[str, Any] = {}
                 if callback is not None and getattr(self.client, "SUPPORTS_PROGRESS", False):
                     kwargs["progress_callback"] = on_bytes
+                if cancel_event is not None and getattr(self.client, "SUPPORTS_CANCEL", False):
+                    kwargs["cancel_event"] = cancel_event
                 written = self.client.download_stream(
                     task.url,
                     task.dest_path,
@@ -149,11 +175,26 @@ class ConcurrentDownloader:
                 result = DownloadResult(task=task, status="downloaded", bytes_written=written)
                 emit("done", result=result)
                 return result
+            except DownloadCancelledError:
+                result = DownloadResult(task=task, status="cancelled", bytes_written=0)
+                emit("done", result=result)
+                return result
             except (E3Error, OSError) as exc:
                 last_error = str(exc)
+                if cancel_event is not None and cancel_event.is_set():
+                    result = DownloadResult(task=task, status="cancelled", bytes_written=0)
+                    emit("done", result=result)
+                    return result
                 if attempt < self.max_retries:
                     emit("retry", task=task)
-                    time.sleep(self.retry_backoff * (attempt + 1))
+                    delay = self.retry_backoff * (attempt + 1)
+                    if cancel_event is not None:
+                        if cancel_event.wait(delay):
+                            result = DownloadResult(task=task, status="cancelled", bytes_written=0)
+                            emit("done", result=result)
+                            return result
+                    else:
+                        time.sleep(delay)
         result = DownloadResult(task=task, status="failed", error=last_error)
         emit("done", result=result)
         return result
@@ -164,20 +205,26 @@ class ConcurrentDownloader:
         *,
         deduplicate: bool = False,
         progress_callback: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> list[DownloadResult]:
         """Execute all download tasks concurrently while preserving input order."""
         if not tasks:
             return []
         queue = resolve_collision_free_paths(tasks) if deduplicate else list(tasks)
         callback = progress_callback if progress_callback is not None else self.progress_callback
+        effective_cancel = cancel_event if cancel_event is not None else self.cancel_event
         results: list[DownloadResult | None] = [None] * len(queue)
         if self.max_workers == 1 or len(queue) == 1:
-            return [self._run_one(task, index=i, total=len(queue), callback=callback)
-                    for i, task in enumerate(queue)]
+            return [
+                self._run_one(task, index=i, total=len(queue), callback=callback, cancel_event=effective_cancel)
+                for i, task in enumerate(queue)
+            ]
 
         with ThreadPoolExecutor(max_workers=min(self.max_workers, len(queue))) as executor:
             future_to_idx = {
-                executor.submit(self._run_one, task, index=idx, total=len(queue), callback=callback): idx
+                executor.submit(
+                    self._run_one, task, index=idx, total=len(queue), callback=callback, cancel_event=effective_cancel
+                ): idx
                 for idx, task in enumerate(queue)
             }
             for future in as_completed(future_to_idx):

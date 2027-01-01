@@ -123,6 +123,7 @@ def _cmd_open(args: argparse.Namespace) -> int:
     from e3_sdk._cli_config import (
         format_config_error,
         load_config_lenient,
+        resolve_tui_download_dir,
         resolve_tui_overview_include,
         resolve_tui_overview_terms,
     )
@@ -162,8 +163,9 @@ def _cmd_open(args: argparse.Namespace) -> int:
                 overview_terms=overview_terms,
             )
         update_check = getattr(args, "_update_check", None)
+        resolved_out = _browser_output_dir(args) or resolve_tui_download_dir(loaded)
         kwargs: dict[str, Any] = {
-            "output_dir": _browser_output_dir(args),
+            "output_dir": resolved_out,
             "copy_config": copy_config,
         }
         if update_check is not None:

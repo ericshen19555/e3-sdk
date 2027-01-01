@@ -35,7 +35,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from .errors import AuthError, MoodleError, ReadOnlyViolationError, is_moodle_error_payload
+from .errors import AuthError, DownloadCancelledError, MoodleError, ReadOnlyViolationError, is_moodle_error_payload
 from .files import attach_token, rewrite_pluginfile_url
 from .guard import assert_read_only
 from .params import urlencode_moodle_params
@@ -114,6 +114,7 @@ class MoodleClient:
     """Stateless, read-only-by-default client for Moodle's mobile REST API."""
 
     SUPPORTS_PROGRESS = True
+    SUPPORTS_CANCEL = True
 
     def __init__(
         self,
@@ -398,12 +399,15 @@ class MoodleClient:
         *,
         chunk_size: int = 1024 * 1024,
         progress_callback: Callable[[int, int | None], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> int:
         """Stream a file to ``<dest_path>.part`` and atomically move it to ``dest_path``.
 
         Detects Moodle HTTP 200 JSON error responses (e.g. ``missingparam``, ``invalidtoken``)
         and raises ``MoodleError`` / ``AuthError`` instead of saving error JSON to disk.
         """
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("Download cancelled.")
         target_url = self._prepare_file_url(fileurl)
         dest = Path(dest_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -431,6 +435,8 @@ class MoodleClient:
                 chunks = response.iter_content(chunk_size=chunk_size)
                 first_chunk = b""
                 for chunk in chunks:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise DownloadCancelledError("Download cancelled.")
                     if chunk:
                         first_chunk = chunk
                         break
@@ -438,6 +444,8 @@ class MoodleClient:
                 if is_json_ct or first_chunk.lstrip().startswith(b"{"):
                     sniff_buf = bytearray(first_chunk)
                     while len(sniff_buf) < _JSON_SNIFF_LIMIT:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise DownloadCancelledError("Download cancelled.")
                         try:
                             nxt = next(chunks)
                         except StopIteration:
@@ -456,6 +464,8 @@ class MoodleClient:
                         if progress_callback is not None:
                             progress_callback(len(initial_data), total_len)
                     for chunk in chunks:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise DownloadCancelledError("Download cancelled.")
                         if chunk:
                             handle.write(chunk)
                             total_bytes += len(chunk)

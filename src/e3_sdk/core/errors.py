@@ -81,6 +81,10 @@ class InvalidSiteError(E3Error):
     """Raised when a Moodle base URL is missing, insecure, or malformed."""
 
 
+class DownloadCancelledError(E3Error):
+    """Raised when a download or export plan is cancelled."""
+
+
 def is_moodle_error_payload(payload: Any) -> TypeGuard[dict[str, Any]]:
     """Return True when a decoded JSON payload represents a Moodle error.
 

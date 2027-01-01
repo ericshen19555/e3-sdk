@@ -50,6 +50,18 @@ from e3_sdk._cli_clipboard import (
     open_path,
     open_url,
 )
+from e3_sdk._cli_download import (
+    DownloadConfirmState,
+    DownloadJob,
+    DownloadManager,
+    build_confirm_overlay_lines,
+    build_downloads_overlay_lines,
+    complete_local_dir,
+    flatten_download_rows,
+    format_download_footer_bar,
+    format_download_header_badge,
+    format_job_summary,
+)
 from e3_sdk._cli_preview import (
     KITTY_DELETE_ALL,
     PreviewPayload,
@@ -1209,6 +1221,14 @@ class BrowserState:
     pending_action: str | None = None
     copy_config: BrowseCopyConfig = field(default_factory=BrowseCopyConfig)
     pending_copy_confirm: _PendingCopyConfirm | None = None
+    pending_quit_confirm: bool = False
+    download_confirm: DownloadConfirmState | None = None
+    show_downloads: bool = False
+    downloads_cursor: int = 0
+    downloads_scroll: int = 0
+    download_manager: DownloadManager | None = field(default=None, repr=False)
+    _downloads_badge_seen: bool = False
+    _download_overlay_hints: str = ""
     base_url: str = ""
     link_mode: str | None = None  # None | "focus" | "list"
     link_cursor: int = 0
@@ -2023,11 +2043,124 @@ class BrowserState:
             self.expire_status(on_keypress=True)
             return None
 
+        if self.pending_quit_confirm:
+            if key in ("y", "Y", "ENTER"):
+                self.pending_quit_confirm = False
+                return "quit_confirmed"
+            self.pending_quit_confirm = False
+            self.set_status("Quit cancelled.", kind="light")
+            return None
+
         if self.pending_copy_confirm is not None:
             if key in ("y", "Y", "ENTER"):
                 return "copy_confirm_yes"
             self.pending_copy_confirm = None
             self.set_status("Copy cancelled.", kind="light")
+            return None
+
+        if self.download_confirm is not None:
+            confirm = self.download_confirm
+            if confirm.editing_path:
+                if key in ("ENTER", "\r", "\n"):
+                    confirm.commit_path(confirm.path_buffer)
+                    return None
+                if key == "ESC":
+                    confirm.editing_path = False
+                    confirm.path_buffer = ""
+                    confirm.path_hint = ""
+                    return None
+                if key == "TAB":
+                    completed, hint = complete_local_dir(confirm.path_buffer)
+                    confirm.path_buffer = completed
+                    confirm.path_hint = hint
+                    return None
+                if key == "BACKSPACE":
+                    confirm.path_buffer = confirm.path_buffer[:-1]
+                    confirm.path_hint = ""
+                    return None
+                if len(key) == 1 and key.isprintable():
+                    confirm.path_buffer += key
+                    confirm.path_hint = ""
+                    return None
+                return None
+
+            if key in ("ESC", "CTRL_C"):
+                return "download_cancel_confirm"
+            if confirm.planning:
+                return None
+            if confirm.plan_error:
+                if key in ("ENTER", "q"):
+                    return "download_cancel_confirm"
+                return None
+            if key in ("ENTER", "\r", "\n"):
+                return "download_start" if confirm.has_work else "download_cancel_confirm"
+            if key == "p":
+                confirm.editing_path = True
+                confirm.path_buffer = str(confirm.output_dir)
+                confirm.path_hint = ""
+                return None
+            if key == "o":
+                confirm.skip_existing = not confirm.skip_existing
+                return None
+            if key == "c":
+                confirm.copy_on_download = not confirm.copy_on_download
+                return None
+            if key == "x":
+                confirm.open_on_download = not confirm.open_on_download
+                return None
+            if key in ("DOWN", "j"):
+                confirm.scroll += 1
+                return None
+            if key in ("UP", "k"):
+                confirm.scroll = max(0, confirm.scroll - 1)
+                return None
+            if key in ("PGDN", "J"):
+                confirm.scroll += 8
+                return None
+            if key in ("PGUP", "K"):
+                confirm.scroll = max(0, confirm.scroll - 8)
+                return None
+            return None
+
+        if self.show_downloads:
+            if key in ("ESC", "t"):
+                self.show_downloads = False
+                return None
+            if key in ("q", "CTRL_C"):
+                if self.download_manager is not None and self.download_manager.has_active():
+                    self.pending_quit_confirm = True
+                    return None
+                return "quit"
+            if key in ("DOWN", "j"):
+                self.downloads_cursor += 1
+                return None
+            if key in ("UP", "k"):
+                self.downloads_cursor = max(0, self.downloads_cursor - 1)
+                return None
+            if key == "g":
+                self.downloads_cursor = 0
+                return None
+            if key == "G":
+                if self.download_manager is not None:
+                    rows = flatten_download_rows(self.download_manager.snapshot())
+                    self.downloads_cursor = max(0, len(rows) - 1)
+                return None
+            if key in ("RIGHT", "l"):
+                return "downloads_right"
+            if key in ("LEFT", "h", "BACKSPACE"):
+                return "downloads_left"
+            if key in ("ENTER", "\r", "\n"):
+                return "downloads_toggle_expand"
+            if key == "x":
+                return "downloads_cancel_selected"
+            if key == "X":
+                return "downloads_cancel_all"
+            if key == "r":
+                return "downloads_retry_selected"
+            if key == "o":
+                return "downloads_open_selected"
+            if key == "c":
+                return "downloads_clear_finished"
             return None
 
         self.expire_status(on_keypress=True)
@@ -2125,7 +2258,14 @@ class BrowserState:
                 return None
 
         if key in ("q", "CTRL_C"):
+            if self.download_manager is not None and self.download_manager.has_active():
+                self.pending_quit_confirm = True
+                return None
             return "quit"
+        if key == "t":
+            self.show_downloads = True
+            self._downloads_badge_seen = True
+            return None
         if key == "?":
             self.show_help = True
             return None
@@ -2312,6 +2452,7 @@ def _help_text() -> str:
         "  Y                 Copy selected item(s) or highlighted (reverse mode)\n"
         "  d                 Download selected item(s) or highlighted\n"
         "  D                 Download selected item(s) or current folder\n"
+        "  t                 Open downloads / background tasks manager\n"
         "  r                 Refresh current folder\n"
         "  ?                 Toggle this help\n"
         "  q / Ctrl-C        Quit\n"
@@ -3501,19 +3642,23 @@ def _build_frame_rows(
     # Header (rows 1..3)
     sel_count = len(state.selected)
     header_prefix = "e3:// "
-    header_suffix_parts = []
+    dl_jobs: list[DownloadJob] = state.download_manager.snapshot() if state.download_manager is not None else []
+    header_suffix_items: list[tuple[str, str]] = []
     if state.link_mode == "list":
-        header_suffix_parts.append("[LINKS:LIST]")
+        header_suffix_items.append(("[LINKS:LIST]", "bold yellow"))
     elif state.link_mode == "focus":
-        header_suffix_parts.append("[LINKS]")
+        header_suffix_items.append(("[LINKS]", "bold yellow"))
     if state.frame.filter_query or state.filtering:
         clean_filter = _sanitize_terminal_text(state.frame.filter_query, multiline=False)
-        header_suffix_parts.append(f"[/{clean_filter}{'_' if state.filtering else ''}]")
+        header_suffix_items.append((f"[/{clean_filter}{'_' if state.filtering else ''}]", "bold yellow"))
     if sel_count:
-        header_suffix_parts.append(f"[{sel_count} selected]")
+        header_suffix_items.append((f"[{sel_count} selected]", "bold green"))
+    dl_badge = format_download_header_badge(dl_jobs, seen=state._downloads_badge_seen)
+    if dl_badge is not None:
+        header_suffix_items.append(dl_badge)
     if state.update_notice and term_w >= _DUAL_PANE_MIN_WIDTH:
-        header_suffix_parts.append(_sanitize_terminal_text(state.update_notice, multiline=False))
-    header_suffix = "  ".join(header_suffix_parts)
+        header_suffix_items.append((_sanitize_terminal_text(state.update_notice, multiline=False), "bold yellow"))
+    header_suffix = "  ".join(text for text, _ in header_suffix_items)
     header_inner_w = _content_budget(term_w)
     suffix_reserve = (_display_width(header_suffix) + 2) if header_suffix else 0
     crumbs_budget = max(4, header_inner_w - _display_width(header_prefix) - suffix_reserve)
@@ -3526,11 +3671,11 @@ def _build_frame_rows(
         f"\x1b[2;3H{_style_str(header_prefix, 'bold cyan', console)}",
         _style_str(crumbs_str, "bold white", console),
     ]
-    if header_suffix:
+    if header_suffix_items:
         suffix_col = max(3, term_w - 1 - _display_width(header_suffix))
-        suffix_style = "bold green" if sel_count else "bold yellow"
+        styled_suffix = "  ".join(_style_str(text, st, console) for text, st in header_suffix_items)
         header_row.append(
-            f"\x1b[2;{suffix_col}H\x1b[0m\x1b[K{_style_str(header_suffix, suffix_style, console)}"
+            f"\x1b[2;{suffix_col}H\x1b[0m\x1b[K{styled_suffix}"
         )
     header_row.append(f"\x1b[2;{term_w}H\x1b[0m\x1b[K{_style_str('│', 'cyan', console)}\x1b[0m")
     rows.append("".join(header_row))
@@ -3538,6 +3683,7 @@ def _build_frame_rows(
 
     body_top_row = header_h + 1
     body_bot_row = body_top_row + body_h - 1
+    state._download_overlay_hints = ""
 
     # Body
     if state.show_help:
@@ -3565,6 +3711,70 @@ def _build_frame_rows(
         rows.append(
             f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
             + _box_bottom_row(body_bot_row, 1, term_w, "magenta", console)
+        )
+    elif state.download_confirm is not None:
+        ov_title, ov_lines, ov_hints = build_confirm_overlay_lines(
+            state.download_confirm,
+            _content_budget(term_w),
+            inner_h,
+            state.spinner_char(),
+            display_width=_display_width,
+            truncate_cells=_truncate_cells,
+            sanitize=lambda s: _sanitize_terminal_text(s, multiline=False),
+            style=lambda t, st: _style_str(t, st, console) if st else t,
+        )
+        state._download_overlay_hints = ov_hints
+        border_col = "yellow" if state.download_confirm.editing_path else "cyan"
+        rows.append(
+            f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
+            + _box_top_row(body_top_row, 1, term_w, border_col, ov_title, console)
+        )
+        for offset in range(inner_h):
+            r = body_top_row + 1 + offset
+            text_line = ov_lines[offset] if offset < len(ov_lines) else ""
+            rows.append(
+                f"\x1b[{r};1H\x1b[0m\x1b[2K"
+                f"\x1b[{r};1H{_style_str('│', border_col, console)}"
+                f"\x1b[{r};3H{text_line}"
+                f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', border_col, console)}\x1b[0m"
+            )
+        rows.append(
+            f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
+            + _box_bottom_row(body_bot_row, 1, term_w, border_col, console)
+        )
+    elif state.show_downloads:
+        ov_title, ov_lines, ov_hints, new_cur, new_scroll = build_downloads_overlay_lines(
+            dl_jobs,
+            state.downloads_cursor,
+            state.downloads_scroll,
+            _content_budget(term_w),
+            inner_h,
+            state.spinner_char(),
+            display_width=_display_width,
+            truncate_cells=_truncate_cells,
+            sanitize=lambda s: _sanitize_terminal_text(s, multiline=False),
+            style=lambda t, st: _style_str(t, st, console) if st else t,
+        )
+        state.downloads_cursor = new_cur
+        state.downloads_scroll = new_scroll
+        state._download_overlay_hints = ov_hints
+        border_col = "cyan"
+        rows.append(
+            f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
+            + _box_top_row(body_top_row, 1, term_w, border_col, ov_title, console)
+        )
+        for offset in range(inner_h):
+            r = body_top_row + 1 + offset
+            text_line = ov_lines[offset] if offset < len(ov_lines) else ""
+            rows.append(
+                f"\x1b[{r};1H\x1b[0m\x1b[2K"
+                f"\x1b[{r};1H{_style_str('│', border_col, console)}"
+                f"\x1b[{r};3H{text_line}"
+                f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', border_col, console)}\x1b[0m"
+            )
+        rows.append(
+            f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
+            + _box_bottom_row(body_bot_row, 1, term_w, border_col, console)
         )
     else:
         loading_entries = state.is_loading_entries()
@@ -4120,12 +4330,18 @@ def _build_frame_rows(
     footer_inner_w = _content_budget(term_w)
     state._clear_completed_refresh_status()
     state.expire_status(on_keypress=False)
-    if state.pending_copy_confirm is not None:
+    if state.pending_quit_confirm:
+        prompt = "Active download(s) still running — quit and cancel? [y/N]"
+        footer_text = _style_str(_truncate_cells(prompt, footer_inner_w), "bold yellow", console)
+    elif state.pending_copy_confirm is not None:
         names = ", ".join(state.pending_copy_confirm.evict_names[:3])
         if len(state.pending_copy_confirm.evict_names) > 3:
             names += f" +{len(state.pending_copy_confirm.evict_names) - 3}"
         prompt = f"Evict recent clipboard file(s) ({names})? [y/N] (tune E3_COPY_CACHE_MB)"
         footer_text = _style_str(_truncate_cells(prompt, footer_inner_w), "bold yellow", console)
+    elif state.download_confirm is not None or state.show_downloads:
+        hints = state._download_overlay_hints
+        footer_text = _style_str(_truncate_cells(hints, footer_inner_w), "dim", console)
     elif state.status:
         status_style = "bold red" if state.status_level == "error" else "bold yellow"
         footer_text = _style_str(
@@ -4134,8 +4350,17 @@ def _build_frame_rows(
     elif state.link_mode is not None:
         footer_text = _format_link_footer_bar(state, footer_inner_w, console)
     else:
-        hints = "↑/↓ move · → open · ← back · f links · u list · Space sel · y/Y copy · d dl · / filter · ? help · q quit"
-        footer_text = _style_str(_truncate_cells(hints, footer_inner_w), "dim", console)
+        dl_bar = format_download_footer_bar(
+            dl_jobs,
+            footer_inner_w,
+            display_width=_display_width,
+            truncate_cells=_truncate_cells,
+        )
+        if dl_bar is not None:
+            footer_text = _style_str(dl_bar, "cyan", console)
+        else:
+            hints = "↑/↓ move · → open · ← back · f links · u list · Space sel · y/Y copy · d dl · t tasks · / filter · ? help · q quit"
+            footer_text = _style_str(_truncate_cells(hints, footer_inner_w), "dim", console)
     rows.append(
         f"\x1b[{footer_top};1H\x1b[0m\x1b[2K"
         + _box_top_row(footer_top, 1, term_w, "dim", None, console)
@@ -4750,6 +4975,24 @@ def _run_download_action(
     state.set_status(final_status, kind="sticky")
 
 
+def _make_plain_progress_callback() -> Callable[[dict[str, Any]], None]:
+    lock = threading.Lock()
+    done_count = [0]
+
+    def _on_progress(ev: dict[str, Any]) -> None:
+        if ev.get("phase") != "done":
+            return
+        res = ev.get("result")
+        total = int(ev.get("total") or 0)
+        with lock:
+            done_count[0] += 1
+            cur = done_count[0]
+        if res is not None:
+            print(f"  [{cur}/{total}] {res.status} {res.task.dest_path.name}", flush=True)
+
+    return _on_progress
+
+
 def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
     """Simple line-based interactive fallback when Rich is unavailable."""
     while True:
@@ -4791,7 +5034,7 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
             if out_dir is None:
                 continue
             plan = collect_export_plan(targets, out_dir)
-            res = execute_export_plan(client, plan, out_dir)
+            res = execute_export_plan(client, plan, out_dir, progress_callback=_make_plain_progress_callback())
             print(f"Done: {res.downloaded} downloaded, {res.written_files} written, {res.failed} failed")
             for msg in _post_download_actions(res, targets=targets, config=state.copy_config):
                 print(msg)
@@ -4804,7 +5047,7 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
             if out_dir is None:
                 continue
             plan = collect_export_plan(targets, out_dir)
-            res = execute_export_plan(client, plan, out_dir)
+            res = execute_export_plan(client, plan, out_dir, progress_callback=_make_plain_progress_callback())
             print(f"Done: {res.downloaded} downloaded, {res.written_files} written, {res.failed} failed")
             for msg in _post_download_actions(res, targets=targets, config=state.copy_config):
                 print(msg)
@@ -4845,7 +5088,7 @@ def _run_plain_browser(client: MoodleClient, state: BrowserState) -> int:
                 if out_dir is None:
                     continue
                 plan = collect_export_plan([node], out_dir)
-                res = execute_export_plan(client, plan, out_dir)
+                res = execute_export_plan(client, plan, out_dir, progress_callback=_make_plain_progress_callback())
                 print(f"Done: {res.downloaded} downloaded, {res.written_files} written, {res.failed} failed")
                 for msg in _post_download_actions(res, targets=[node], config=state.copy_config):
                     print(msg)
@@ -4866,6 +5109,179 @@ def _set_input_raw_keep_opost(fd: int) -> None:
     attrs[6][termios.VMIN] = 1
     attrs[6][termios.VTIME] = 0
     termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+
+
+def _build_download_confirm(state: BrowserState, *, batch: bool) -> DownloadConfirmState:
+    used_selection = bool(state.selected)
+    if used_selection:
+        targets = tuple(state.selected.values())
+        label = f"{len(targets)} selected item(s)"
+        selected_ids = frozenset(state.selected.keys())
+    elif batch:
+        targets = (state.current_node,)
+        label = state.current_node.label
+        selected_ids = frozenset()
+    else:
+        target = state.highlighted or state.current_node
+        targets = (target,)
+        label = target.label
+        selected_ids = frozenset()
+    return DownloadConfirmState(
+        label=label,
+        targets=targets,
+        used_selection=used_selection,
+        selected_ids=selected_ids,
+        output_dir=state.output_dir,
+        skip_existing=True,
+        copy_on_download=state.copy_config.copy_on_download,
+        open_on_download=state.copy_config.open_on_download,
+    )
+
+
+def _handle_completed_downloads(state: BrowserState, download_mgr: DownloadManager) -> bool:
+    completed = download_mgr.consume_completed()
+    if not completed:
+        return False
+    for job in completed:
+        per_job_cfg = BrowseCopyConfig(
+            text_default=state.copy_config.text_default,
+            ext_rules=state.copy_config.ext_rules,
+            max_file_mb=state.copy_config.max_file_mb,
+            cache_mb=state.copy_config.cache_mb,
+            copy_on_download=job.copy_on_download,
+            open_on_download=job.open_on_download,
+        )
+        post_msgs = _post_download_actions(
+            job.to_export_result(),
+            targets=job.targets,
+            config=per_job_cfg,
+        )
+        if post_msgs:
+            download_mgr.set_post_messages(job.job_id, post_msgs)
+        summary = format_job_summary(job)
+        if post_msgs:
+            summary = f"{summary} · {' · '.join(post_msgs)}"
+        if (
+            job.used_selection
+            and job.failed_files == 0
+            and job.cancelled_files == 0
+            and set(state.selected.keys()) == job.selected_ids
+        ):
+            state.selected.clear()
+        level = "error" if job.failed_files > 0 else "normal"
+        state.set_status(f"{summary} · t tasks", kind="sticky", level=level)
+        if not state.show_downloads:
+            state._downloads_badge_seen = False
+    return True
+
+
+def _selected_download_row(state: BrowserState, download_mgr: DownloadManager) -> tuple[DownloadJob | None, int | None]:
+    jobs = download_mgr.snapshot()
+    rows = flatten_download_rows(jobs)
+    if not rows:
+        return None, None
+    idx = max(0, min(state.downloads_cursor, len(rows) - 1))
+    target = rows[idx]
+    job = next((j for j in jobs if j.job_id == target.job_id), None)
+    return job, target.file_index
+
+
+def _handle_downloads_action(
+    state: BrowserState,
+    download_mgr: DownloadManager,
+    action: str,
+) -> bool:
+    """Handle actions inside the ``t`` Downloads/Tasks overlay."""
+    if action == "downloads_right":
+        job, file_idx = _selected_download_row(state, download_mgr)
+        if job is None:
+            return True
+        if file_idx is None:
+            if not job.expanded:
+                download_mgr.set_job_expanded(job.job_id, True)
+            else:
+                _ok, open_msg = open_path(job.output_dir)
+                state.set_status(open_msg, kind="light")
+        elif 0 <= file_idx < len(job.files):
+            entry = job.files[file_idx]
+            if entry.dest_path.exists():
+                _ok, open_msg = open_path(entry.dest_path)
+                state.set_status(open_msg, kind="light")
+            else:
+                state.set_status(f"File not on disk yet: {entry.name}", kind="light")
+        return True
+    if action == "downloads_left":
+        jobs = download_mgr.snapshot()
+        rows = flatten_download_rows(jobs)
+        if not rows:
+            return True
+        idx = max(0, min(state.downloads_cursor, len(rows) - 1))
+        target = rows[idx]
+        job = next((j for j in jobs if j.job_id == target.job_id), None)
+        if job is None:
+            return True
+        if target.file_index is not None:
+            parent_idx = next(
+                (i for i, r in enumerate(rows) if r.job_id == job.job_id and r.file_index is None),
+                idx,
+            )
+            state.downloads_cursor = parent_idx
+        elif job.expanded:
+            download_mgr.set_job_expanded(job.job_id, False)
+        return True
+    if action == "downloads_toggle_expand":
+        job, file_idx = _selected_download_row(state, download_mgr)
+        if job is None:
+            return True
+        if file_idx is None:
+            download_mgr.toggle_job_expanded(job.job_id)
+        elif 0 <= file_idx < len(job.files):
+            entry = job.files[file_idx]
+            if entry.dest_path.exists():
+                _ok, open_msg = open_path(entry.dest_path)
+                state.set_status(open_msg, kind="light")
+            else:
+                state.set_status(f"File not on disk yet: {entry.name}", kind="light")
+        return True
+    if action == "downloads_cancel_selected":
+        job, _file_idx = _selected_download_row(state, download_mgr)
+        if job is not None and download_mgr.cancel_job(job.job_id):
+            state.set_status(f"Cancelling {job.label}...", kind="light")
+        return True
+    if action == "downloads_cancel_all":
+        cnt = download_mgr.cancel_all()
+        state.set_status(
+            f"Cancelling {cnt} download(s)..." if cnt else "No active downloads.",
+            kind="light",
+        )
+        return True
+    if action == "downloads_retry_selected":
+        job, _file_idx = _selected_download_row(state, download_mgr)
+        if job is not None:
+            retried = download_mgr.retry_failed(job.job_id)
+            if retried is not None:
+                state._downloads_badge_seen = False
+                state.set_status(f"Retrying failed items in {job.label}...", kind="light")
+        return True
+    if action == "downloads_open_selected":
+        job, file_idx = _selected_download_row(state, download_mgr)
+        if job is not None:
+            target_path = job.output_dir
+            if file_idx is not None and 0 <= file_idx < len(job.files):
+                entry = job.files[file_idx]
+                if entry.dest_path.exists():
+                    target_path = entry.dest_path
+            _ok, open_msg = open_path(target_path)
+            state.set_status(open_msg, kind="light")
+        return True
+    if action == "downloads_clear_finished":
+        removed = download_mgr.clear_finished()
+        state.set_status(
+            f"Cleared {removed} finished job(s)." if removed else "No finished jobs to clear.",
+            kind="light",
+        )
+        return True
+    return False
 
 
 def run_browser(
@@ -4894,6 +5310,7 @@ def run_browser(
 
     assert termios is not None
     loader: _AsyncVfsLoader | None = None
+    download_mgr: DownloadManager | None = None
     prev_allow_stale: bool | None = None
     prev_on_revalidate: Any = None
     has_sigwinch = hasattr(signal, "SIGWINCH")
@@ -4921,6 +5338,7 @@ def run_browser(
             copy_config=effective_copy_config,
         )
         loader = active_loader
+        download_mgr = DownloadManager(client)
         if isinstance(client, CachingMoodleClient):
             prev_allow_stale = bool(client.allow_stale)
             prev_on_revalidate = client.on_revalidate
@@ -4932,6 +5350,7 @@ def run_browser(
             copy_config=effective_copy_config,
             base_url=str(getattr(client, "base_url", "") or ""),
             loader=active_loader,
+            download_manager=download_mgr,
         )
         if startup_error:
             state.set_status(startup_error, kind="sticky", level="error")
@@ -4987,9 +5406,15 @@ def run_browser(
                         _flush(differ.diff(rows, sz, force_full=True))
                     if key is None:
                         _apply_copy_events(state, loader)
+                        dl_done = _handle_completed_downloads(state, download_mgr)
                         expired = state.expire_status(on_keypress=False)
-                        dirty = (loader is not None and loader.consume_dirty()) or expired
-                        active = loader is not None and loader.has_active_loads()
+                        dl_dirty = download_mgr.consume_dirty()
+                        dirty = (loader is not None and loader.consume_dirty()) or expired or dl_dirty or dl_done
+                        active = (
+                            (loader is not None and loader.has_active_loads())
+                            or download_mgr.has_active()
+                            or download_mgr.has_active_planning()
+                        )
                         if active:
                             state.spinner_tick += 1
                         if dirty or active:
@@ -5032,9 +5457,36 @@ def run_browser(
                                 client=client,
                             )
                         action = None
+                    elif action in ("download_current", "download_batch"):
+                        dl_confirm = _build_download_confirm(state, batch=(action == "download_batch"))
+                        state.download_confirm = dl_confirm
+                        download_mgr.start_planning(dl_confirm)
+                        action = None
+                    elif action == "download_cancel_confirm":
+                        if state.download_confirm is not None:
+                            download_mgr.cancel_planning(state.download_confirm)
+                            state.download_confirm = None
+                            state.set_status("Download cancelled.", kind="light")
+                        action = None
+                    elif action == "download_start":
+                        pending_confirm = state.download_confirm
+                        state.download_confirm = None
+                        if pending_confirm is not None and pending_confirm.has_work:
+                            state.output_dir = pending_confirm.output_dir
+                            download_mgr.enqueue_from_confirm(pending_confirm)
+                            state._downloads_badge_seen = False
+                            state.clear_status()
+                        action = None
+                    elif action is not None and _handle_downloads_action(state, download_mgr, action):
+                        action = None
+                    elif action == "quit_confirmed":
+                        download_mgr.cancel_all()
+                        break
                     elif action is not None:
                         break
                     _apply_copy_events(state, loader)
+                    _handle_completed_downloads(state, download_mgr)
+                    download_mgr.consume_dirty()
                     if loader is not None and loader.consume_dirty():
                         pass
                     rows, sz = _build_frame_rows(
@@ -5047,15 +5499,13 @@ def run_browser(
                     kitty_active = False
                 _write_frame("\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
             termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-            if action == "quit":
+            if action in ("quit", "quit_confirmed"):
                 return 0
-            if action == "download_current":
-                _run_download_action(client, state, batch=False, console=console)
-            elif action == "download_batch":
-                _run_download_action(client, state, batch=True, console=console)
     finally:
         if update_check is not None:
             update_check.set_listener(None)
+        if download_mgr is not None:
+            download_mgr.close()
         if loader is not None:
             loader.close()
         if prev_allow_stale is not None and isinstance(client, CachingMoodleClient):

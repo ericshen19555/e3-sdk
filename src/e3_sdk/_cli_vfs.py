@@ -31,7 +31,7 @@ from e3_sdk.archive.downloader import ConcurrentDownloader, DownloadResult, Down
 from e3_sdk.archive.html_md import extract_pluginfile_urls, html_to_markdown
 from e3_sdk.archive.paths import build_archive_path
 from e3_sdk.core.client import MoodleClient
-from e3_sdk.core.errors import E3Error
+from e3_sdk.core.errors import DownloadCancelledError, E3Error
 from e3_sdk.core.files import deduplicate_filename, sanitize_filename
 from e3_sdk.domains.announcements import (
     clean_author,
@@ -159,6 +159,7 @@ class ExportResult:
     downloaded: int = 0
     skipped_existing: int = 0
     failed: int = 0
+    cancelled: int = 0
     skipped_items: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     written_paths: list[Path] = field(default_factory=list)
@@ -466,65 +467,90 @@ def _deduplicate_plan(plan: ExportPlan) -> ExportPlan:
     return ExportPlan(downloads=downloads, generated=generated, skipped=list(plan.skipped))
 
 
-def collect_export_plan(nodes: Sequence[VfsNode], output_dir: Path) -> ExportPlan:
+def collect_export_plan(
+    nodes: Sequence[VfsNode],
+    output_dir: Path,
+    *,
+    on_progress: Callable[[int, str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> ExportPlan:
     """Recursively collect download tasks and generated files for *nodes*."""
-    plan = ExportPlan()
-    root = Path(output_dir)
-    pruned = _prune_overlapping_nodes(nodes)
+    counter = [0]
 
-    grouped_batches: dict[tuple[str, str], tuple[Mapping[str, Any], list[dict[str, Any]]]] = {}
-    regular_nodes: list[VfsNode] = []
-    for node in pruned:
-        if not node.downloadable:
-            reason = node.meta.get("skipped_reason") or "not downloadable"
-            plan.skipped.append(f"{node.label} ({reason})")
-            continue
-        batch_meta = node.meta.get("batch_export")
-        if not node.is_dir and isinstance(batch_meta, Mapping):
-            key = (str(batch_meta["kind"]), str(batch_meta["group_id"]))
-            if key not in grouped_batches:
-                grouped_batches[key] = (batch_meta, [])
-            grouped_batches[key][1].append(batch_meta["record"])
-            continue
-        regular_nodes.append(node)
+    def _collect(sub_nodes: Sequence[VfsNode], target_root: Path) -> ExportPlan:
+        plan = ExportPlan()
+        pruned = _prune_overlapping_nodes(sub_nodes)
 
-    if grouped_batches:
-        stem_counts: dict[str, int] = {}
-        for meta, _records in grouped_batches.values():
-            stem = str(meta["stem"])
-            stem_counts[stem] = stem_counts.get(stem, 0) + 1
-        for (_kind, group_id), (meta, records) in grouped_batches.items():
-            stem = str(meta["stem"])
-            title = str(meta["title"])
-            dest_dir = root / _safe_segment(title, group_id) if stem_counts[stem] > 1 else root
-            to_json: Callable[[Sequence[dict[str, Any]]], Any] = meta["to_json"]
-            to_md: Callable[[Sequence[dict[str, Any]]], str] = meta["to_md"]
-            plan.generated.append(
-                GeneratedFile(
-                    dest_dir / f"{stem}.json",
-                    json.dumps(to_json(records), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                )
-            )
-            plan.generated.append(
-                GeneratedFile(
-                    dest_dir / f"{stem}.md",
-                    to_md(records),
-                )
-            )
-
-    for node in regular_nodes:
-        if node.export_collector is not None:
-            plan.merge(node.export_collector(root))
-            continue
-        if node.is_dir and node.children_loader is not None:
-            child_root = _node_export_dir(node, root)
-            try:
-                children = node.load_children()
-            except E3Error as exc:
-                plan.skipped.append(f"{node.label} ({exc})")
+        grouped_batches: dict[tuple[str, str], tuple[Mapping[str, Any], list[dict[str, Any]]]] = {}
+        regular_nodes: list[VfsNode] = []
+        for node in pruned:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("Planning cancelled.")
+            if not node.downloadable:
+                reason = node.meta.get("skipped_reason") or "not downloadable"
+                plan.skipped.append(f"{node.label} ({reason})")
                 continue
-            plan.merge(collect_export_plan(children, child_root))
-    return _deduplicate_plan(plan)
+            batch_meta = node.meta.get("batch_export")
+            if not node.is_dir and isinstance(batch_meta, Mapping):
+                key = (str(batch_meta["kind"]), str(batch_meta["group_id"]))
+                if key not in grouped_batches:
+                    grouped_batches[key] = (batch_meta, [])
+                grouped_batches[key][1].append(batch_meta["record"])
+                counter[0] += 1
+                if on_progress is not None:
+                    on_progress(counter[0], node.label)
+                continue
+            regular_nodes.append(node)
+
+        if grouped_batches:
+            stem_counts: dict[str, int] = {}
+            for meta, _records in grouped_batches.values():
+                stem = str(meta["stem"])
+                stem_counts[stem] = stem_counts.get(stem, 0) + 1
+            for (_kind, group_id), (meta, records) in grouped_batches.items():
+                stem = str(meta["stem"])
+                title = str(meta["title"])
+                dest_dir = target_root / _safe_segment(title, group_id) if stem_counts[stem] > 1 else target_root
+                to_json: Callable[[Sequence[dict[str, Any]]], Any] = meta["to_json"]
+                to_md: Callable[[Sequence[dict[str, Any]]], str] = meta["to_md"]
+                plan.generated.append(
+                    GeneratedFile(
+                        dest_dir / f"{stem}.json",
+                        json.dumps(to_json(records), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                    )
+                )
+                plan.generated.append(
+                    GeneratedFile(
+                        dest_dir / f"{stem}.md",
+                        to_md(records),
+                    )
+                )
+
+        for node in regular_nodes:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelledError("Planning cancelled.")
+            if node.export_collector is not None:
+                collected = node.export_collector(target_root)
+                plan.merge(collected)
+                counter[0] += len(collected.downloads) + len(collected.generated)
+                if on_progress is not None:
+                    on_progress(counter[0], node.label)
+                continue
+            if node.is_dir and node.children_loader is not None:
+                child_root = _node_export_dir(node, target_root)
+                if on_progress is not None:
+                    on_progress(counter[0], node.label)
+                try:
+                    children = node.load_children()
+                except E3Error as exc:
+                    plan.skipped.append(f"{node.label} ({exc})")
+                    continue
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCancelledError("Planning cancelled.")
+                plan.merge(_collect(children, child_root))
+        return plan
+
+    return _deduplicate_plan(_collect(nodes, Path(output_dir)))
 
 
 def execute_export_plan(
@@ -535,10 +561,14 @@ def execute_export_plan(
     max_workers: int = 4,
     skip_existing: bool = True,
     progress_callback: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> ExportResult:
     """Write generated files and download remote assets using :class:`ConcurrentDownloader`."""
     result = ExportResult(output_dir=Path(output_dir).resolve(), skipped_items=list(plan.skipped))
     for gen in plan.generated:
+        if cancel_event is not None and cancel_event.is_set():
+            result.cancelled += 1
+            continue
         try:
             gen.dest_path.parent.mkdir(parents=True, exist_ok=True)
             gen.dest_path.write_text(gen.content, encoding="utf-8")
@@ -555,6 +585,7 @@ def execute_export_plan(
             skip_existing=skip_existing,
             chunk_size=256 * 1024 if progress_callback else 1024 * 1024,
             progress_callback=progress_callback,
+            cancel_event=cancel_event,
         )
         dl_results: list[DownloadResult] = downloader.download_all(plan.downloads, deduplicate=False)
         for res in dl_results:
@@ -563,6 +594,8 @@ def execute_export_plan(
                 result.downloaded_paths.append(res.task.dest_path.resolve())
             elif res.status == "skipped":
                 result.skipped_existing += 1
+            elif res.status == "cancelled":
+                result.cancelled += 1
             else:
                 result.failed += 1
                 result.errors.append(f"{res.task.dest_path.name}: {res.error}")

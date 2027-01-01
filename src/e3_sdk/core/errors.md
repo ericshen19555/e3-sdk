@@ -10,7 +10,7 @@ Adapted from EM3 commit `bca683c05101d1ab11494aab4adf8e5e6ba99d2d`:
 
 ## Design Decisions & Trade-offs
 
-- **Typed exception hierarchy**: Uses dedicated Python subclasses (`AuthError`, `ReadOnlyViolationError`, `InvalidSiteError`) instead of a single error class plus boolean getter.
+- **Typed exception hierarchy**: Uses dedicated Python subclasses (`AuthError`, `ReadOnlyViolationError`, `InvalidSiteError`, `DownloadCancelledError`) instead of a single error class plus boolean getter.
 - **Full diagnostic context**: Preserves the raw payload dict and `exception` class name on `MoodleError`.
 - **Broader auth detection**: Treats `requireloginerror` as an auth error in addition to `invalidtoken`.
 

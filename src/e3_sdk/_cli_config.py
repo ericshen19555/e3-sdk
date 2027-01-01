@@ -107,6 +107,11 @@ CONFIG_SCHEMA: tuple[ConfigField, ...] = (
         "Clipboard staging cache budget in MiB", env_var="E3_COPY_CACHE_MB",
     ),
     ConfigField(
+        "tui.download_dir", "tui", "download_dir", "path", None,
+        "Default download directory for interactive browser",
+        env_var="E3_DOWNLOAD_DIR", comment_hint="defaults to ~/Downloads",
+    ),
+    ConfigField(
         "tui.copy_on_download", "tui", "copy_on_download", "bool", True,
         "Copy downloaded file/folder refs to clipboard", env_var="E3_COPY_ON_DOWNLOAD",
     ),
@@ -620,6 +625,31 @@ def resolve_tui_overview_include(
     return tuple(include_items)
 
 
+def resolve_tui_download_dir(
+    loaded: LoadedConfig | None = None,
+    *,
+    toml_values: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve ``tui.download_dir`` respecting ``E3_DOWNLOAD_DIR > config.toml > None``."""
+    proc = os.environ if environ is None else environ
+    sec: Mapping[str, Any]
+    if toml_values is not None:
+        sec = toml_values
+    elif loaded is not None:
+        sec = loaded.sections.get("tui", {})
+    else:
+        sec = {}
+
+    raw_env = proc.get("E3_DOWNLOAD_DIR")
+    if raw_env is not None and raw_env.strip():
+        return Path(raw_env.strip()).expanduser()
+    raw_toml = sec.get("download_dir")
+    if isinstance(raw_toml, str) and raw_toml.strip():
+        return Path(raw_toml.strip()).expanduser()
+    return None
+
+
 def resolve_tui_overview_terms(
     loaded: LoadedConfig | None = None,
     *,
@@ -743,6 +773,8 @@ def resolve_effective_entries(
                     cand = raw_env.strip().lower()
                     if cand in cfg_field.choices:
                         parsed_env = cand
+                elif cfg_field.value_type == "path":
+                    parsed_env = str(Path(raw_env.strip()).expanduser())
                 if parsed_env is not None:
                     value = parsed_env
                     source = f"env ({env_name})"
