@@ -57,6 +57,8 @@ uv sync --extra cookies      # optional browser-cookie3 support
 
 Runtime dependencies are intentionally minimal: `requests` and `beautifulsoup4`.
 
+> **Windows / WSL2**: Running `e3` inside WSL2 with Windows Terminal is recommended for the full interactive TUI. When WSL interop is enabled, clipboard copy (text and files) and opening URLs/files integrate with the Windows host automatically. Keep `e3 archive` repositories on the native Linux filesystem (e.g., `~/...`) rather than `/mnt/c/...` for fast Git I/O.
+
 ## Quick Start
 
 ```sh

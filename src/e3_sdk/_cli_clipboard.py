@@ -35,6 +35,20 @@ from e3_sdk.archive.paths import sanitize_filename
 CLIPBOARD_TEXT_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
 OSC52_MAX_BYTES = 74 * 1024  # 74 KiB raw UTF-8 before base64
 CLIPBOARD_SUBPROCESS_TIMEOUT = 3.0
+WSL_CLIPBOARD_SUBPROCESS_TIMEOUT = 5.0
+
+_WSL_SET_CLIPBOARD_TEXT_PS = (
+    "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; "
+    "Set-Clipboard -Value ([Console]::In.ReadToEnd())"
+)
+_WSL_SET_CLIPBOARD_FILES_PS = (
+    "Add-Type -AssemblyName System.Windows.Forms; "
+    "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; "
+    "$c = New-Object System.Collections.Specialized.StringCollection; "
+    "while ($null -ne ($line = [Console]::In.ReadLine())) { "
+    "if ($line -ne '') { [void]$c.Add($line) } }; "
+    "if ($c.Count -gt 0) { [System.Windows.Forms.Clipboard]::SetFileDropList($c) }"
+)
 
 DEFAULT_COPY_MAX_MB = 50
 DEFAULT_COPY_CACHE_MB = 256
@@ -60,7 +74,7 @@ class ClipboardResult:
     """Outcome of a clipboard copy attempt."""
 
     ok: bool
-    backend: str  # "pbcopy" | "wl-copy" | "xclip" | "xsel" | "osascript" | "osc52" | "none"
+    backend: str  # "pbcopy" | "wl-copy" | "xclip" | "xsel" | "osascript" | "powershell.exe" | "clip.exe" | "osc52" | "none"
     message: str
     bytes_copied: int = 0
 
@@ -209,17 +223,77 @@ def is_ssh_session(env: Mapping[str, str] | None = None) -> bool:
     return any(bool(env_map.get(name)) for name in ("SSH_TTY", "SSH_CLIENT", "SSH_CONNECTION"))
 
 
+def is_wsl_session(
+    env: Mapping[str, str] | None = None,
+    *,
+    platform: str | None = None,
+) -> bool:
+    """Return True when running on Linux inside WSL (based on environment variables)."""
+    env_map = os.environ if env is None else env
+    plat = sys.platform if platform is None else platform
+    if plat != "linux":
+        return False
+    return bool(env_map.get("WSL_DISTRO_NAME") or env_map.get("WSL_INTEROP"))
+
+
+def _ps_single_quote(value: str) -> str:
+    """Escape *value* as a single-quoted PowerShell literal."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _wsl_to_windows_path(
+    path: Path,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+) -> str | None:
+    """Convert a WSL Linux path to a Windows path via ``wslpath -w``."""
+    if not which("wslpath"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["wslpath", "-w", str(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=CLIPBOARD_SUBPROCESS_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    converted = proc.stdout.strip()
+    return converted or None
+
+
 def detect_text_clipboard_command(
     *,
     env: Mapping[str, str] | None = None,
     platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
 ) -> tuple[str, list[str]] | None:
-    """Return ``(backend_name, argv)`` for a local POSIX text clipboard tool, or ``None``."""
+    """Return ``(backend_name, argv)`` for a local POSIX/WSL text clipboard tool, or ``None``."""
     env_map = os.environ if env is None else env
     plat = sys.platform if platform is None else platform
     if plat == "darwin":
         return ("pbcopy", ["pbcopy"]) if which("pbcopy") else None
+    if is_wsl_session(env_map, platform=plat):
+        if which("powershell.exe"):
+            return (
+                "powershell.exe",
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    _WSL_SET_CLIPBOARD_TEXT_PS,
+                ],
+            )
+        if which("clip.exe"):
+            return ("clip.exe", ["clip.exe"])
     if env_map.get("WAYLAND_DISPLAY") and which("wl-copy"):
         return ("wl-copy", ["wl-copy"])
     if env_map.get("DISPLAY"):
@@ -236,7 +310,7 @@ def detect_file_clipboard_command(
     platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
 ) -> tuple[str, list[str]] | None:
-    """Return ``(backend_name, argv)`` for copying file refs on POSIX, or ``None``."""
+    """Return ``(backend_name, argv)`` for copying file refs on POSIX/WSL, or ``None``."""
     env_map = os.environ if env is None else env
     plat = sys.platform if platform is None else platform
     if plat == "darwin":
@@ -246,6 +320,19 @@ def detect_file_clipboard_command(
                 ["osascript", "-l", "JavaScript", "-e", _MACOS_COPY_FILES_JXA, "--"],
             )
         return None
+    if is_wsl_session(env_map, platform=plat):
+        if which("powershell.exe") and which("wslpath"):
+            return (
+                "powershell.exe",
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-STA",
+                    "-Command",
+                    _WSL_SET_CLIPBOARD_FILES_PS,
+                ],
+            )
     if env_map.get("WAYLAND_DISPLAY") and which("wl-copy"):
         return ("wl-copy", ["wl-copy", "--type", "text/uri-list"])
     if env_map.get("DISPLAY") and which("xclip"):
@@ -345,7 +432,12 @@ def copy_text(
         detected = detect_text_clipboard_command(env=env_map, platform=plat, which=which)
         if detected is not None:
             name, cmd = detected
-            ok, err = _run_clipboard_command(cmd, raw)
+            timeout = (
+                WSL_CLIPBOARD_SUBPROCESS_TIMEOUT
+                if name == "powershell.exe"
+                else CLIPBOARD_SUBPROCESS_TIMEOUT
+            )
+            ok, err = _run_clipboard_command(cmd, raw, timeout=timeout)
             if ok:
                 return ClipboardResult(
                     True,
@@ -419,6 +511,19 @@ def copy_files(
     name, cmd = detected
     if name == "osascript":
         ok, err = _run_clipboard_command(cmd + [str(p) for p in resolved], b"")
+    elif name == "powershell.exe":
+        win_paths: list[str] = []
+        for p in resolved:
+            converted = _wsl_to_windows_path(p, which=which)
+            if converted is None:
+                return ClipboardResult(
+                    False,
+                    name,
+                    f"File copy failed ({name}): wslpath conversion failed.",
+                )
+            win_paths.append(converted)
+        payload = ("\n".join(win_paths) + "\n").encode("utf-8")
+        ok, err = _run_clipboard_command(cmd, payload, timeout=WSL_CLIPBOARD_SUBPROCESS_TIMEOUT)
     else:
         uri_payload = ("\r\n".join(p.as_uri() for p in resolved) + "\r\n").encode("utf-8")
         ok, err = _run_clipboard_command(cmd, uri_payload)
@@ -437,19 +542,43 @@ def open_path(
     platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
 ) -> tuple[bool, str]:
-    """Open a local file or directory detached via ``open`` (macOS) or ``xdg-open`` (Linux)."""
+    """Open a local file or directory detached via macOS/WSL/Linux system opener."""
     target = Path(path).resolve()
     env_map = os.environ if env is None else env
     if is_ssh_session(env_map):
         return (False, "Skipped open (SSH session).")
 
     plat = sys.platform if platform is None else platform
+    cmd: list[str] | None = None
+    wsl = is_wsl_session(env_map, platform=plat)
     if plat == "darwin":
         cmd = ["open", str(target)] if which("open") else None
     else:
-        if not (env_map.get("WAYLAND_DISPLAY") or env_map.get("DISPLAY")):
-            return (False, "Skipped open (no display).")
-        cmd = ["xdg-open", str(target)] if which("xdg-open") else None
+        if wsl:
+            if which("wslview"):
+                cmd = ["wslview", str(target)]
+            elif which("wslpath") and (which("powershell.exe") or which("explorer.exe")):
+                win_target = _wsl_to_windows_path(target, which=which)
+                if win_target:
+                    if which("powershell.exe"):
+                        cmd = [
+                            "powershell.exe",
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            f"Start-Process -FilePath {_ps_single_quote(win_target)}",
+                        ]
+                    else:
+                        cmd = ["explorer.exe", win_target]
+        if cmd is None:
+            if not (env_map.get("WAYLAND_DISPLAY") or env_map.get("DISPLAY")):
+                if wsl:
+                    return (
+                        False,
+                        "Skipped open (no wslview/powershell.exe/xdg-open command found).",
+                    )
+                return (False, "Skipped open (no display).")
+            cmd = ["xdg-open", str(target)] if which("xdg-open") else None
 
     if cmd is None:
         return (False, "Skipped open (no open/xdg-open command found).")
@@ -477,7 +606,7 @@ def open_url(
     platform: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
 ) -> tuple[bool, str]:
-    """Open an ``http(s)`` or ``mailto`` URL detached via ``open`` (macOS) or ``xdg-open`` (Linux)."""
+    """Open an ``http(s)`` or ``mailto`` URL detached via macOS/WSL/Linux system opener."""
     clean_url = (url or "").strip()
     parsed = urlsplit(clean_url)
     scheme = parsed.scheme.casefold()
@@ -485,18 +614,36 @@ def open_url(
         return (False, f"Blocked unsupported URL scheme: {scheme or '(none)'}.")
     if scheme in ("http", "https") and not parsed.hostname:
         return (False, f"Blocked invalid {scheme} URL (missing host).")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean_url):
+        return (False, "Blocked invalid URL (control characters).")
 
     env_map = os.environ if env is None else env
     if is_ssh_session(env_map):
         return (False, "Skipped open (SSH session). Press y to copy URL.")
 
     plat = sys.platform if platform is None else platform
+    cmd: list[str] | None = None
+    wsl = is_wsl_session(env_map, platform=plat)
     if plat == "darwin":
         cmd = ["open", clean_url] if which("open") else None
     else:
-        if not (env_map.get("WAYLAND_DISPLAY") or env_map.get("DISPLAY")):
-            return (False, "Skipped open (no display). Press y to copy URL.")
-        cmd = ["xdg-open", clean_url] if which("xdg-open") else None
+        if wsl:
+            if which("wslview"):
+                cmd = ["wslview", clean_url]
+            elif which("powershell.exe"):
+                cmd = [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    f"Start-Process -FilePath {_ps_single_quote(clean_url)}",
+                ]
+            elif which("explorer.exe"):
+                cmd = ["explorer.exe", clean_url]
+        if cmd is None:
+            if not (env_map.get("WAYLAND_DISPLAY") or env_map.get("DISPLAY")):
+                return (False, "Skipped open (no display). Press y to copy URL.")
+            cmd = ["xdg-open", clean_url] if which("xdg-open") else None
 
     if cmd is None:
         return (False, "Skipped open (no open/xdg-open command found).")

@@ -57,6 +57,8 @@ uv sync --extra cookies      # 選用：安裝 browser-cookie3 讀取瀏覽器 c
 
 執行期核心依賴僅包含 `requests` 與 `beautifulsoup4`。
 
+> **Windows / WSL2**：建議在 WSL2 搭配 Windows Terminal 執行 `e3`，即可使用完整的互動式 TUI。開啟 WSL interop 時，剪貼簿複製（文字與檔案）及開啟網址／本機檔案會自動橋接至 Windows 宿主機。建議將 `e3 archive` 歸檔目錄放在 WSL 原生 Linux 檔案系統（例如 `~/...`）而非 `/mnt/c/...`，以維持最佳 Git 效能。
+
 ## 快速開始
 
 ```sh

@@ -33,6 +33,7 @@ from e3_sdk._cli_clipboard import (
     detect_file_clipboard_command,
     detect_text_clipboard_command,
     is_ssh_session,
+    is_wsl_session,
     load_browse_copy_config,
     open_path,
     open_url,
@@ -539,3 +540,247 @@ def test_clipboard_staging_cache_lifecycle_and_protection(tmp_path: Path) -> Non
     )
     assert staged_other is not None
     assert prot_other == []
+
+
+def test_is_wsl_session() -> None:
+    assert not is_wsl_session({}, platform="linux")
+    assert is_wsl_session({"WSL_DISTRO_NAME": "Ubuntu"}, platform="linux")
+    assert is_wsl_session({"WSL_INTEROP": "/run/WSL/1_interop"}, platform="linux")
+    assert not is_wsl_session({"WSL_DISTRO_NAME": "Ubuntu"}, platform="darwin")
+
+
+def test_wsl_text_clipboard_detection_and_copy() -> None:
+    wsl_env = {"WSL_DISTRO_NAME": "Ubuntu", "WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"}
+
+    # Prefers powershell.exe over WSLg Linux tools
+    detected_ps = detect_text_clipboard_command(
+        env=wsl_env,
+        platform="linux",
+        which=lambda n: f"/bin/{n}" if n in ("powershell.exe", "clip.exe", "wl-copy") else None,
+    )
+    assert detected_ps is not None
+    assert detected_ps[0] == "powershell.exe"
+    assert detected_ps[1][:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"]
+
+    # Falls back to clip.exe when powershell.exe is absent
+    assert detect_text_clipboard_command(
+        env=wsl_env,
+        platform="linux",
+        which=lambda n: f"/bin/{n}" if n in ("clip.exe", "wl-copy") else None,
+    ) == ("clip.exe", ["clip.exe"])
+
+    # Falls back to Linux wl-copy when WSL interop binaries are unavailable
+    assert detect_text_clipboard_command(
+        env=wsl_env,
+        platform="linux",
+        which=lambda n: "/usr/bin/wl-copy" if n == "wl-copy" else None,
+    ) == ("wl-copy", ["wl-copy"])
+
+    # Sends UTF-8 CJK text with DEVNULL stdio and falls back to OSC 52 on failure
+    seen: dict[str, Any] = {}
+    proc = _FakeProc(returncode=0)
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return proc
+
+    with patch("subprocess.Popen", side_effect=_fake_popen):
+        res = copy_text(
+            "講義 中文 123",
+            env={"WSL_DISTRO_NAME": "Ubuntu"},
+            platform="linux",
+            which=lambda n: "/mnt/c/Windows/System32/powershell.exe" if n == "powershell.exe" else None,
+        )
+    assert res.ok
+    assert res.backend == "powershell.exe"
+    assert proc.stdin_data == "講義 中文 123".encode("utf-8")
+    assert seen["kwargs"]["stdout"] is subprocess.DEVNULL
+    assert seen["kwargs"]["stderr"] is subprocess.DEVNULL
+
+    emitted: list[str] = []
+    fail_proc = _FakeProc(returncode=1)
+    with patch("subprocess.Popen", return_value=fail_proc):
+        res_fb = copy_text(
+            "fallback",
+            write_tty=emitted.append,
+            env={"WSL_INTEROP": "/run/WSL/1_interop"},
+            platform="linux",
+            which=lambda n: "/mnt/c/Windows/System32/powershell.exe" if n == "powershell.exe" else None,
+        )
+    assert res_fb.ok
+    assert res_fb.backend == "osc52"
+    assert emitted == [build_osc52_sequence(b"fallback")]
+
+
+def test_wsl_file_clipboard_detection_and_copy(tmp_path: Path) -> None:
+    sample = tmp_path / "講義 [1] 'draft'.pdf"
+    sample.write_bytes(b"%PDF-1.4")
+    wsl_env = {"WSL_DISTRO_NAME": "Ubuntu", "WAYLAND_DISPLAY": "wayland-0"}
+
+    detected = detect_file_clipboard_command(
+        env=wsl_env,
+        platform="linux",
+        which=lambda n: f"/bin/{n}" if n in ("powershell.exe", "wslpath", "wl-copy") else None,
+    )
+    assert detected is not None
+    assert detected[0] == "powershell.exe"
+    assert "-STA" in detected[1]
+
+    # SSH rejected even on WSL
+    ssh_res = copy_files([sample], env={**wsl_env, "SSH_TTY": "/dev/pts/0"}, platform="linux")
+    assert not ssh_res.ok
+    assert "SSH" in ssh_res.message
+
+    win_path = r"\\wsl.localhost\Ubuntu\tmp\講義 [1] 'draft'.pdf"
+    seen_run: dict[str, Any] = {}
+    ps_proc = _FakeProc(returncode=0)
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_run["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"{win_path}\n", stderr="")
+
+    with (
+        patch("subprocess.run", side_effect=_fake_run),
+        patch("subprocess.Popen", return_value=ps_proc),
+    ):
+        res = copy_files(
+            [sample],
+            env=wsl_env,
+            platform="linux",
+            which=lambda n: f"/bin/{n}" if n in ("powershell.exe", "wslpath") else None,
+        )
+    assert res.ok
+    assert res.backend == "powershell.exe"
+    assert seen_run["cmd"] == ["wslpath", "-w", str(sample.resolve())]
+    assert ps_proc.stdin_data == f"{win_path}\n".encode("utf-8")
+
+    # wslpath conversion failure reports an error without invoking powershell.exe
+    with (
+        patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(["wslpath"], 1, stdout="", stderr="err"),
+        ),
+        patch("subprocess.Popen") as popen_mock,
+    ):
+        res_fail = copy_files(
+            [sample],
+            env=wsl_env,
+            platform="linux",
+            which=lambda n: f"/bin/{n}" if n in ("powershell.exe", "wslpath") else None,
+        )
+    assert not res_fail.ok
+    assert res_fail.backend == "powershell.exe"
+    assert "wslpath" in res_fail.message
+    popen_mock.assert_not_called()
+
+
+def test_wsl_open_path_and_url(tmp_path: Path) -> None:
+    target = tmp_path / "note's [1].pdf"
+    target.write_bytes(b"pdf")
+    wsl_env = {"WSL_DISTRO_NAME": "Ubuntu"}
+
+    captured: dict[str, Any] = {}
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> object:
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return object()
+
+    # open_path prefers wslview even without DISPLAY/WAYLAND_DISPLAY
+    with patch("subprocess.Popen", side_effect=_fake_popen):
+        ok_wv, _ = open_path(
+            target,
+            env=wsl_env,
+            platform="linux",
+            which=lambda n: f"/usr/bin/{n}" if n in ("wslview", "powershell.exe") else None,
+        )
+    assert ok_wv
+    assert captured["cmd"] == ["wslview", str(target.resolve())]
+    assert captured["kwargs"]["start_new_session"] is True
+
+    # open_path uses wslpath -w + powershell.exe Start-Process with single-quote escaping
+    win_target = r"\\wsl.localhost\Ubuntu\tmp\note's [1].pdf"
+    with (
+        patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(["wslpath"], 0, stdout=f"{win_target}\n", stderr=""),
+        ),
+        patch("subprocess.Popen", side_effect=_fake_popen),
+    ):
+        ok_ps, _ = open_path(
+            target,
+            env=wsl_env,
+            platform="linux",
+            which=lambda n: f"/bin/{n}" if n in ("wslpath", "powershell.exe") else None,
+        )
+    assert ok_ps
+    assert captured["cmd"][0] == "powershell.exe"
+    assert "Start-Process -FilePath" in captured["cmd"][-1]
+    assert "note''s [1].pdf" in captured["cmd"][-1]
+
+    # open_path falls back to explorer.exe
+    with (
+        patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(["wslpath"], 0, stdout=f"{win_target}\n", stderr=""),
+        ),
+        patch("subprocess.Popen", side_effect=_fake_popen),
+    ):
+        ok_exp, _ = open_path(
+            target,
+            env=wsl_env,
+            platform="linux",
+            which=lambda n: f"/bin/{n}" if n in ("wslpath", "explorer.exe") else None,
+        )
+    assert ok_exp
+    assert captured["cmd"] == ["explorer.exe", win_target]
+
+    # open_path without WSL tools or display reports clear WSL message
+    ok_none, msg_none = open_path(target, env=wsl_env, platform="linux", which=lambda _n: None)
+    assert not ok_none
+    assert "wslview" in msg_none
+
+    # open_url blocks control characters
+    ok_ctrl, msg_ctrl = open_url("https://e3.nycu.edu.tw/\nfoo", env=wsl_env, platform="linux")
+    assert not ok_ctrl
+    assert "control" in msg_ctrl.lower()
+
+    # open_url prefers wslview without DISPLAY
+    url = "https://e3.nycu.edu.tw/mod/page/view.php?id=1&lang='zh'"
+    with patch("subprocess.Popen", side_effect=_fake_popen):
+        ok_url_wv, _ = open_url(
+            url,
+            env=wsl_env,
+            platform="linux",
+            which=lambda n: f"/usr/bin/{n}" if n in ("wslview", "powershell.exe") else None,
+        )
+    assert ok_url_wv
+    assert captured["cmd"] == ["wslview", url]
+
+    # open_url uses powershell.exe Start-Process preserving & and escaping '
+    with patch("subprocess.Popen", side_effect=_fake_popen):
+        ok_url_ps, msg_url_ps = open_url(
+            url,
+            env=wsl_env,
+            platform="linux",
+            which=lambda n: "/bin/powershell.exe" if n == "powershell.exe" else None,
+        )
+    assert ok_url_ps
+    assert "e3.nycu.edu.tw" in msg_url_ps
+    assert captured["cmd"][0] == "powershell.exe"
+    assert (
+        captured["cmd"][-1]
+        == "Start-Process -FilePath 'https://e3.nycu.edu.tw/mod/page/view.php?id=1&lang=''zh'''"
+    )
+
+    # open_url falls back to explorer.exe
+    with patch("subprocess.Popen", side_effect=_fake_popen):
+        ok_url_exp, _ = open_url(
+            url,
+            env=wsl_env,
+            platform="linux",
+            which=lambda n: "/bin/explorer.exe" if n == "explorer.exe" else None,
+        )
+    assert ok_url_exp
+    assert captured["cmd"] == ["explorer.exe", url]
