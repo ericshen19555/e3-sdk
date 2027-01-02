@@ -422,7 +422,8 @@ def test_tui_status_error_level_renders_red_sticky_and_open_passes_startup_error
     assert state.status_level == "error"
 
     console = Console(force_terminal=True, color_system="standard", width=80, height=24)
-    rows, _ = _build_frame_rows(state, console, size=(80, 24))
+    res = _build_frame_rows(state, console, size=(80, 24))
+    rows = res.rows
     joined = "\n".join(rows)
     assert "Config error in config.toml: bad value" in joined
     assert "\x1b[1;31m" in joined  # bold red ANSI SGR

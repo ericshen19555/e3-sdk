@@ -197,6 +197,70 @@ class _KittyPlacement:
     rows: int
 
 
+@dataclass
+class _RenderCache:
+    """Session-scoped LRU caches owned by the render layer (decoupled from BrowserState)."""
+
+    preview: OrderedDict[tuple[str, int, str | None, bool], list[list[Any]]] = field(
+        default_factory=OrderedDict
+    )
+    syntax: OrderedDict[tuple[str, str, int, str | None, bool], list[list[Any]]] = field(
+        default_factory=OrderedDict
+    )
+    pdf_halfblock: OrderedDict[tuple[str, int, str, int, int, str | None, bool], list[str]] = field(
+        default_factory=OrderedDict
+    )
+    pdf_png: OrderedDict[tuple[str, int, int], bytes] = field(default_factory=OrderedDict)
+    image_halfblock: OrderedDict[tuple[str, str, int, int, str | None, bool], list[str]] = field(
+        default_factory=OrderedDict
+    )
+    image_png: OrderedDict[tuple[str, int], bytes] = field(default_factory=OrderedDict)
+
+
+@dataclass(frozen=True)
+class _FrameLayoutFeedback:
+    """Layout/reconcile updates computed during read-only frame prep for caller to apply."""
+
+    last_term_w: int
+    last_inner_h: int
+    last_preview_node_id: str
+    clear_status: bool = False
+    status_set_at: float | None = None
+    update_status_set_at: bool = False
+    exit_link_mode: bool = False
+    link_cursor: int | None = None
+    link_list_cursor: int | None = None
+    link_list_scroll: int | None = None
+    link_scroll_needed: bool | None = None
+    preview_links: tuple[_PreviewLink, ...] | None = None
+    unique_links: tuple[_UniqueLink, ...] | None = None
+    visible_link_hints: tuple[tuple[str, int], ...] | None = None
+    preview_links_synced_key: tuple[str, bool, int] | None = None
+    update_preview_links_synced_key: bool = False
+    last_preview_max_scroll: int | None = None
+    update_last_preview_max_scroll: bool = False
+    preview_scroll: int | None = None
+    pdf_page: int | None = None
+    last_help_max_scroll: int | None = None
+    help_scroll: int | None = None
+    downloads_cursor: int | None = None
+    downloads_scroll: int | None = None
+    frame_cursor: int | None = None
+    frame_scroll: int | None = None
+    frame_anchor_id: str | None = None
+    update_frame_anchor_id: bool = False
+
+
+@dataclass(frozen=True)
+class _FrameResult:
+    """Output of strictly read-only :func:`_build_frame_rows`."""
+
+    rows: list[str]
+    size: tuple[int, int]
+    kitty_overlay: str
+    feedback: _FrameLayoutFeedback
+
+
 @dataclass(frozen=True)
 class _PreviewLink:
     """Single link occurrence mapped to rendered preview coordinates."""
@@ -1832,25 +1896,7 @@ class BrowserState:
     _errors: dict[str, str] = field(default_factory=dict, repr=False)
     _cursor_history: dict[str, _CursorMemory] = field(default_factory=dict, repr=False)
     _refresh_anchor_id: str | None = field(default=None, repr=False)
-    _preview_render_cache: OrderedDict[tuple[str, int, str | None, bool], list[list[Any]]] = field(
-        default_factory=OrderedDict, repr=False
-    )
-    _syntax_render_cache: OrderedDict[tuple[str, str, int, str | None, bool], list[list[Any]]] = field(
-        default_factory=OrderedDict, repr=False
-    )
-    _pdf_render_cache: OrderedDict[tuple[str, int, str, int, int, str | None, bool], list[str]] = field(
-        default_factory=OrderedDict, repr=False
-    )
-    _pdf_png_cache: OrderedDict[tuple[str, int, int], bytes] = field(
-        default_factory=OrderedDict, repr=False
-    )
-    _image_render_cache: OrderedDict[tuple[str, str, int, int, str | None, bool], list[str]] = field(
-        default_factory=OrderedDict, repr=False
-    )
-    _image_png_cache: OrderedDict[tuple[str, int], bytes] = field(
-        default_factory=OrderedDict, repr=False
-    )
-    _kitty_overlay: str = field(default="", repr=False)
+
 
     def __post_init__(self) -> None:
         if not self.stack:
@@ -1916,14 +1962,63 @@ class BrowserState:
         if status != "loading":
             self.clear_status()
 
-    def current_dir_progress(self) -> str | None:
+    def apply_frame_feedback(self, fb: _FrameLayoutFeedback) -> None:
+        """Apply layout/reconcile feedback produced by read-only :func:`_build_frame_rows`."""
+        self._last_term_w = fb.last_term_w
+        self._last_inner_h = fb.last_inner_h
+        self._last_preview_node_id = fb.last_preview_node_id
+        if fb.clear_status:
+            self.clear_status()
+        elif fb.update_status_set_at:
+            self.status_set_at = fb.status_set_at
+        if fb.exit_link_mode:
+            self.exit_link_mode()
+        if fb.link_cursor is not None:
+            self.link_cursor = fb.link_cursor
+        if fb.link_list_cursor is not None:
+            self.link_list_cursor = fb.link_list_cursor
+        if fb.link_list_scroll is not None:
+            self.link_list_scroll = fb.link_list_scroll
+        if fb.link_scroll_needed is not None:
+            self._link_scroll_needed = fb.link_scroll_needed
+        if fb.preview_links is not None:
+            self._preview_links = list(fb.preview_links)
+        if fb.unique_links is not None:
+            self._unique_links = list(fb.unique_links)
+        if fb.visible_link_hints is not None:
+            self._visible_link_hints = dict(fb.visible_link_hints)
+        if fb.update_preview_links_synced_key:
+            self._preview_links_synced_key = fb.preview_links_synced_key
+        if fb.update_last_preview_max_scroll:
+            self._last_preview_max_scroll = fb.last_preview_max_scroll
+        if fb.preview_scroll is not None:
+            self.preview_scroll = fb.preview_scroll
+        if fb.pdf_page is not None:
+            self.pdf_page = fb.pdf_page
+        if fb.last_help_max_scroll is not None:
+            self._last_help_max_scroll = fb.last_help_max_scroll
+        if fb.help_scroll is not None:
+            self.help_scroll = fb.help_scroll
+        if fb.downloads_cursor is not None:
+            self.downloads_cursor = fb.downloads_cursor
+        if fb.downloads_scroll is not None:
+            self.downloads_scroll = fb.downloads_scroll
+        if fb.frame_cursor is not None:
+            self.frame.cursor = fb.frame_cursor
+        if fb.frame_scroll is not None:
+            self.frame.scroll = fb.frame_scroll
+        if fb.update_frame_anchor_id:
+            self.frame.anchor_id = fb.frame_anchor_id
+
+    def current_dir_progress(self, *, target: VfsNode | None = None) -> str | None:
         if self.loader is None or not hasattr(self.loader, "get_dir_progress"):
             return None
         prog = self.loader.get_dir_progress(self.current_node)
         if prog:
             return str(prog)
-        if self.highlighted is not None:
-            prog = self.loader.get_dir_progress(self.highlighted)
+        node = target if target is not None else self.highlighted
+        if node is not None:
+            prog = self.loader.get_dir_progress(node)
             if prog:
                 return str(prog)
         return None
@@ -2566,43 +2661,49 @@ class BrowserState:
                     return (cleaned, None)
         return (None, "No browser URL for this item.")
 
-    def current_preview_payload(self) -> PreviewPayload | None:
+    def current_preview_payload(self, *, target: VfsNode | None = None) -> PreviewPayload | None:
         if self.loader is None or not hasattr(self.loader, "get_preview_payload"):
             return None
-        target = self.highlighted or self.current_node
-        return self.loader.get_preview_payload(target)
+        node = target if target is not None else (self.highlighted or self.current_node)
+        return self.loader.get_preview_payload(node)
 
-    def current_preview_dir_children(self) -> list[VfsNode] | None:
-        target = self.highlighted or self.current_node
-        dir_target = target.preview_dir_target()
-        if target.preview_loader is not None or not dir_target.is_dir or dir_target.children_loader is None:
+    def current_preview_dir_children(self, *, target: VfsNode | None = None) -> list[VfsNode] | None:
+        node = target if target is not None else (self.highlighted or self.current_node)
+        dir_target = node.preview_dir_target()
+        if node.preview_loader is not None or not dir_target.is_dir or dir_target.children_loader is None:
             return None
         if self.loader is not None:
             if hasattr(self.loader, "get_preview_dir_children"):
-                return self.loader.get_preview_dir_children(target)
+                return self.loader.get_preview_dir_children(node)
             return None
         return list(dir_target._children_cache) if dir_target._children_cache is not None else None
 
-    def current_preview_text(self) -> str:
-        target = self.highlighted or self.current_node
+    def current_preview_text(
+        self,
+        *,
+        target: VfsNode | None = None,
+        allow_side_effects: bool = True,
+    ) -> str:
+        node = target if target is not None else (self.highlighted or self.current_node)
         if self.loader is not None:
-            status, payload = self.loader.get_preview_state(target)
+            status, payload = self.loader.get_preview_state(node)
             if status == "loading":
-                prog = self.current_dir_progress()
+                prog = self.current_dir_progress(target=node)
                 msg = prog if prog else "Loading preview..."
-                return f"{target.default_preview()}\n\n{self.spinner_char()} {msg}"
-            self._clear_completed_refresh_status()
+                return f"{node.default_preview()}\n\n{self.spinner_char()} {msg}"
+            if allow_side_effects:
+                self._clear_completed_refresh_status()
             return payload
-        dir_target = target.preview_dir_target()
+        dir_target = node.preview_dir_target()
         if (
-            target.preview_loader is None
-            and not target.wants_dir_preview()
+            node.preview_loader is None
+            and not node.wants_dir_preview()
             and dir_target.is_dir
             and dir_target._children_cache is not None
         ):
-            return format_dir_preview(target, dir_target._children_cache)
+            return format_dir_preview(node, dir_target._children_cache)
         try:
-            return target.load_preview()
+            return node.load_preview()
         except E3Error as exc:
             return f"Preview unavailable: {exc}"
 
@@ -4361,15 +4462,20 @@ def _format_url_for_footer(url: str, max_w: int, console: Console) -> str:
     return _truncate_cells(clean, max_w)
 
 
-def _format_link_footer_bar(state: BrowserState, max_w: int, console: Console) -> str:
-    """Render the inline Link URL Bar inside the footer without modal confirmation dialogs."""
-    lnk = state.focused_link()
-    if lnk is None:
+def _format_link_footer_bar_from_parts(
+    link_mode: str | None,
+    lnk: _PreviewLink | None,
+    idx: int,
+    total: int,
+    base_url: str,
+    max_w: int,
+    console: Console,
+) -> str:
+    """Render the inline Link URL Bar purely from finalized link mode values."""
+    if lnk is None or total <= 0:
         return _style_str(_truncate_cells("No links in preview.", max_w), _THEME.text_muted, console)
     has_local = lnk.local_path is not None
-    if state.link_mode == "list":
-        idx = state.link_list_cursor + 1
-        total = len(state._unique_links)
+    if link_mode == "list":
         if has_local:
             full_controls = "  ·  Enter open · O local · y copy · u focus · Esc"
             short_controls = "  ·  Enter/O/y/u/Esc"
@@ -4377,8 +4483,6 @@ def _format_link_footer_bar(state: BrowserState, max_w: int, console: Console) -
             full_controls = "  ·  Enter open · y copy · u focus · Esc"
             short_controls = "  ·  Enter/y/u/Esc"
     else:
-        idx = state.link_cursor + 1
-        total = len(state._preview_links)
         if has_local:
             full_controls = "  ·  Enter open · O local · y copy · u list · Esc"
             short_controls = "  ·  Enter/O/y/u/Esc"
@@ -4387,7 +4491,7 @@ def _format_link_footer_bar(state: BrowserState, max_w: int, console: Console) -
             short_controls = "  ·  Enter/y/u/Esc"
 
     counter = f"[{idx}/{total}] "
-    badge, badge_style, _allowed = _classify_url(lnk.url, state.base_url)
+    badge, badge_style, _allowed = _classify_url(lnk.url, base_url)
     lead = (
         _style_str(counter, _THEME.status_info_strong, console)
         + _style_str(badge, badge_style, console)
@@ -4408,33 +4512,50 @@ def _format_link_footer_bar(state: BrowserState, max_w: int, console: Console) -
     return lead + url_part
 
 
+def _format_link_footer_bar(state: BrowserState, max_w: int, console: Console) -> str:
+    """Render the inline Link URL Bar inside the footer without modal confirmation dialogs."""
+    lnk = state.focused_link()
+    if state.link_mode == "list":
+        idx = state.link_list_cursor + 1
+        total = len(state._unique_links)
+    else:
+        idx = state.link_cursor + 1
+        total = len(state._preview_links)
+    return _format_link_footer_bar_from_parts(
+        state.link_mode, lnk, idx, total, state.base_url, max_w, console
+    )
+
+
 def _render_unique_links_lines(
-    state: BrowserState,
+    items: Sequence[_UniqueLink],
+    cursor: int,
+    scroll: int,
+    base_url: str,
     width: int,
     inner_h: int,
     console: Console,
-) -> tuple[list[str], int, int]:
-    """Render Unique Links View rows and return ``(visible_lines, total, max_scroll)``."""
-    items = state._unique_links
+) -> tuple[list[str], int, int, int, int]:
+    """Render Unique Links View rows purely and return ``(lines, total, max_scroll, cursor, scroll)``."""
     total = len(items)
     if total == 0:
-        return ([_style_str("(no links)", _THEME.text_muted, console)], 0, 0)
-    state.link_list_cursor = max(0, min(state.link_list_cursor, total - 1))
+        return ([_style_str("(no links)", _THEME.text_muted, console)], 0, 0, 0, 0)
+    new_cursor = max(0, min(cursor, total - 1))
     max_scroll = max(0, total - inner_h)
-    if state.link_list_cursor < state.link_list_scroll:
-        state.link_list_scroll = state.link_list_cursor
-    elif state.link_list_cursor >= state.link_list_scroll + inner_h:
-        state.link_list_scroll = state.link_list_cursor - inner_h + 1
-    state.link_list_scroll = max(0, min(state.link_list_scroll, max_scroll))
+    new_scroll = scroll
+    if new_cursor < new_scroll:
+        new_scroll = new_cursor
+    elif new_cursor >= new_scroll + inner_h:
+        new_scroll = new_cursor - inner_h + 1
+    new_scroll = max(0, min(new_scroll, max_scroll))
 
     visible: list[str] = []
-    window = items[state.link_list_scroll : state.link_list_scroll + inner_h]
+    window = items[new_scroll : new_scroll + inner_h]
     for offset, u in enumerate(window):
-        idx = state.link_list_scroll + offset
-        is_cur = idx == state.link_list_cursor
+        idx = new_scroll + offset
+        is_cur = idx == new_cursor
         marker = _style_str("▎ ", _THEME.cursor_link, console) if is_cur else "  "
         num = f"{idx + 1}. "
-        badge, badge_style, _allowed = _classify_url(u.url, state.base_url)
+        badge, badge_style, _allowed = _classify_url(u.url, base_url)
         count_txt = f" ×{u.count}" if u.count > 1 else ""
         prefix_w = 2 + _display_width(num)
         badge_w = _display_width(badge) + 1
@@ -4461,7 +4582,7 @@ def _render_unique_links_lines(
         num_str = _style_str(num, _THEME.cursor_link if is_cur else _THEME.text_muted, console)
         tail = _style_str(count_txt, _THEME.text_muted, console) if count_txt else ""
         visible.append(marker + num_str + body + tail)
-    return visible, total, max_scroll
+    return visible, total, max_scroll, new_cursor, new_scroll
 
 
 def _box_top_row(
@@ -4609,7 +4730,7 @@ def _build_image_visual_block(
     max_cols: int,
     max_rows: int,
     caps: TerminalCapabilities,
-    state: BrowserState,
+    render_cache: _RenderCache,
     console: Console,
 ) -> tuple[list[str], _KittyPlacement | None]:
     """Build caption + ANSI image rows and an optional Kitty placement."""
@@ -4640,30 +4761,30 @@ def _build_image_visual_block(
             console.color_system,
             console.no_color,
         )
-        if hb_key in state._image_render_cache:
-            state._image_render_cache.move_to_end(hb_key)
-            return state._image_render_cache[hb_key]
+        if hb_key in render_cache.image_halfblock:
+            render_cache.image_halfblock.move_to_end(hb_key)
+            return render_cache.image_halfblock[hb_key]
         rendered = render_image_halfblock(
             image_path, max_cols=max_cols, max_rows=max_rows, caps=caps
         )
         if rendered:
-            state._image_render_cache[hb_key] = rendered
-            while len(state._image_render_cache) > _PREVIEW_CACHE_MAX:
-                state._image_render_cache.popitem(last=False)
+            render_cache.image_halfblock[hb_key] = rendered
+            while len(render_cache.image_halfblock) > _PREVIEW_CACHE_MAX:
+                render_cache.image_halfblock.popitem(last=False)
         return rendered
 
     if level == "kitty":
         max_px = max(240, max_cols * 12)
         png_key = (str(image_path), max_px)
-        if png_key in state._image_png_cache:
-            state._image_png_cache.move_to_end(png_key)
-            png_bytes: bytes | None = state._image_png_cache[png_key]
+        if png_key in render_cache.image_png:
+            render_cache.image_png.move_to_end(png_key)
+            png_bytes: bytes | None = render_cache.image_png[png_key]
         else:
             png_bytes = render_image_png(image_path, max_px=max_px, caps=caps)
             if png_bytes:
-                state._image_png_cache[png_key] = png_bytes
-                while len(state._image_png_cache) > 16:
-                    state._image_png_cache.popitem(last=False)
+                render_cache.image_png[png_key] = png_bytes
+                while len(render_cache.image_png) > 16:
+                    render_cache.image_png.popitem(last=False)
         if png_bytes:
             if img_w > 0 and img_h > 0:
                 p_cols, p_rows = fit_image_cells(img_w, img_h, max_cols=max_cols, max_rows=max_rows)
@@ -4743,13 +4864,87 @@ class _PreparedFrame:
     kitty_overlay: str = ""
 
 
+def _compute_clamped_cursor(
+    frame: _Frame,
+    entries: Sequence[VfsNode],
+    *,
+    is_loading: bool,
+) -> tuple[int, int, str | None]:
+    """Pure equivalent of :meth:`BrowserState._clamp_cursor_for`."""
+    if is_loading:
+        return (frame.cursor, frame.scroll, frame.anchor_id)
+    if not entries:
+        return (0, 0, frame.anchor_id)
+    if frame.anchor_id is not None:
+        if 0 <= frame.cursor < len(entries) and entries[frame.cursor].id == frame.anchor_id:
+            return (frame.cursor, frame.scroll, frame.anchor_id)
+        for idx, node in enumerate(entries):
+            if node.id == frame.anchor_id:
+                return (idx, frame.scroll, frame.anchor_id)
+    cur = max(0, min(frame.cursor, len(entries) - 1))
+    return (cur, frame.scroll, entries[cur].id)
+
+
+def _evaluate_status_for_frame(state: BrowserState) -> tuple[str, str, bool, float | None, bool]:
+    """Pure equivalent of refresh-clear + ``expire_status(on_keypress=False)``.
+
+    Returns ``(status, status_level, clear_status, status_set_at, update_status_set_at)``.
+    """
+    if not state.status:
+        return ("", state.status_level, False, state.status_set_at, False)
+    if state.status == "Refreshing..." and state.loader is not None:
+        if hasattr(state.loader, "has_active_loads"):
+            if not state.loader.has_active_loads():
+                return ("", "normal", True, None, False)
+        else:
+            st, _, _ = state.loader.get_children_state(state.current_node)
+            if st != "loading":
+                return ("", "normal", True, None, False)
+    if state.status_kind == "busy":
+        return (state.status, state.status_level, False, state.status_set_at, False)
+    if state.status_set_at is None:
+        return (state.status, state.status_level, False, state._clock(), True)
+    age = state._clock() - state.status_set_at
+    if state.status_kind == "light":
+        if age >= _STATUS_LIGHT_TTL:
+            return ("", "normal", True, None, False)
+    elif age >= _STATUS_STICKY_MAX_TTL:
+        return ("", "normal", True, None, False)
+    return (state.status, state.status_level, False, state.status_set_at, False)
+
+
+def _read_entries_for_frame(state: BrowserState) -> tuple[list[VfsNode], bool, str | None]:
+    """Read current directory entries without mutating ``state`` caches or errors."""
+    node = state.current_node
+    if state.loader is not None:
+        st, raw, err = state.loader.get_children_state(node)
+        if st == "ready":
+            return (state._filter_entries(list(raw)), False, None)
+        if st == "error":
+            return ([], False, err or "Failed to load")
+        return ([], True, None)
+    if node.id in state._entries_cache:
+        return (
+            state._filter_entries(list(state._entries_cache[node.id])),
+            False,
+            state._errors.get(node.id),
+        )
+    try:
+        loaded = node.load_children()
+    except E3Error as exc:
+        return ([], False, str(exc))
+    return (state._filter_entries(list(loaded)), False, None)
+
+
 def _prepare_frame(
     state: BrowserState,
     console: Console,
     *,
     size: tuple[int, int] | None = None,
-) -> _PreparedFrame:
-    """Reconcile state, layout active panes/overlays, and return an immutable frame snapshot."""
+    render_cache: _RenderCache | None = None,
+) -> tuple[_PreparedFrame, _FrameLayoutFeedback]:
+    """Read-only frame preparation: compute immutable snapshot + layout feedback."""
+    cache = render_cache if render_cache is not None else _RenderCache()
     if size is None:
         term_sz = shutil.get_terminal_size((console.size.width, console.size.height))
         cols, lines = term_sz.columns, term_sz.lines
@@ -4757,31 +4952,65 @@ def _prepare_frame(
         cols, lines = size
     term_w = max(24, cols)
     term_h = max(12, lines)
-    state._last_term_w = term_w
     header_h = 3
     footer_h = 3
     body_h = max(6, term_h - header_h - footer_h)
     inner_h = max(4, body_h - 2)  # top + bottom panel border
-    state._last_inner_h = inner_h
     body_top_row = header_h + 1
     body_bot_row = body_top_row + body_h - 1
 
-    # Reconcile status lifecycle and target changes upfront before layout/painting.
-    state._clear_completed_refresh_status()
-    state.expire_status(on_keypress=False)
-    current_target_id = (state.highlighted or state.current_node).id
+    # Read status and directory entries without mutating state.
+    eff_status, eff_status_level, eff_clear_status, eff_status_set_at, eff_update_status_set_at = (
+        _evaluate_status_for_frame(state)
+    )
+    entries, loading_entries, current_err = _read_entries_for_frame(state)
+    eff_frame_cursor, eff_frame_scroll, eff_frame_anchor_id = _compute_clamped_cursor(
+        state.frame, entries, is_loading=loading_entries
+    )
+    target = entries[eff_frame_cursor] if (entries and not loading_entries) else state.current_node
+
+    # Working copies of reconciled link/layout fields (never mutating state directly).
+    eff_link_mode = state.link_mode
+    eff_wide_preview = state.wide_preview
+    eff_link_auto_expanded = state._link_auto_expanded
+    eff_link_cursor = state.link_cursor
+    eff_link_list_cursor = state.link_list_cursor
+    eff_link_list_scroll = state.link_list_scroll
+    eff_link_scroll_needed = state._link_scroll_needed
+    eff_preview_links: list[_PreviewLink] = list(state._preview_links)
+    eff_unique_links: list[_UniqueLink] = list(state._unique_links)
+    eff_visible_link_hints: dict[str, int] = dict(state._visible_link_hints)
+    eff_preview_links_synced_key = state._preview_links_synced_key
+    eff_update_preview_links_synced_key = False
+    eff_exit_link_mode = False
+    eff_preview_scroll = state.preview_scroll
+    eff_pdf_page = state.pdf_page
+    eff_last_preview_max_scroll = state._last_preview_max_scroll
+    eff_update_last_preview_max_scroll = False
+    eff_last_help_max_scroll: int | None = None
+    eff_help_scroll: int | None = None
+    eff_downloads_cursor: int | None = None
+    eff_downloads_scroll: int | None = None
+
+    current_target_id = target.id
     if state._last_preview_node_id is not None and current_target_id != state._last_preview_node_id:
-        state.exit_link_mode()
-        state.link_cursor = 0
-        state.link_list_cursor = 0
-        state.link_list_scroll = 0
-        state._preview_links = []
-        state._unique_links = []
-        state._preview_links_synced_key = None
-    state._last_preview_node_id = current_target_id
+        eff_link_mode = None
+        eff_link_scroll_needed = False
+        eff_visible_link_hints = {}
+        eff_exit_link_mode = True
+        if eff_link_auto_expanded:
+            eff_wide_preview = False
+            eff_link_auto_expanded = False
+        eff_link_cursor = 0
+        eff_link_list_cursor = 0
+        eff_link_list_scroll = 0
+        eff_preview_links = []
+        eff_unique_links = []
+        eff_preview_links_synced_key = None
+        eff_update_preview_links_synced_key = True
 
     left_w, right_w = _compute_pane_widths(
-        term_w, wide_preview=state.wide_preview, show_help=state.show_help
+        term_w, wide_preview=eff_wide_preview, show_help=state.show_help
     )
     dl_jobs: tuple[DownloadJob, ...] = tuple(
         state.download_manager.snapshot() if state.download_manager is not None else ()
@@ -4799,8 +5028,8 @@ def _prepare_frame(
     rendered_preview: tuple[str, ...] = ()
     list_title_raw = ""
     list_window: tuple[VfsNode, ...] = ()
-    list_scroll = 0
-    list_cursor = 0
+    list_scroll = eff_frame_scroll
+    list_cursor = eff_frame_cursor
     list_highlight_ids: frozenset[str] = frozenset()
     left_special: tuple[str, str] | None = None
     kitty_overlay = ""
@@ -4809,12 +5038,12 @@ def _prepare_frame(
         body_kind = "help"
         all_help_lines = _render_help_lines(_content_budget(term_w), console)
         help_max_scroll = max(0, len(all_help_lines) - inner_h)
-        state._last_help_max_scroll = help_max_scroll
-        state.help_scroll = max(0, min(state.help_scroll, help_max_scroll))
-        overlay_lines = tuple(all_help_lines[state.help_scroll : state.help_scroll + inner_h])
+        eff_last_help_max_scroll = help_max_scroll
+        eff_help_scroll = max(0, min(state.help_scroll, help_max_scroll))
+        overlay_lines = tuple(all_help_lines[eff_help_scroll : eff_help_scroll + inner_h])
         overlay_title = "Keybindings (↑/↓ scroll, Esc/? close)"
         if help_max_scroll > 0:
-            overlay_title += f" ({state.help_scroll + 1}/{len(all_help_lines)})"
+            overlay_title += f" ({eff_help_scroll + 1}/{len(all_help_lines)})"
         overlay_border = _THEME.border_help
     elif state.download_confirm is not None:
         body_kind = "download_confirm"
@@ -4846,23 +5075,26 @@ def _prepare_frame(
             sanitize=lambda s: _sanitize_terminal_text(s, multiline=False),
             style=lambda t, st: _style_str(t, st, console) if st else t,
         )
-        state.downloads_cursor = new_cur
-        state.downloads_scroll = new_scroll
+        eff_downloads_cursor = new_cur
+        eff_downloads_scroll = new_scroll
         overlay_title = ov_title
         overlay_lines = tuple(ov_lines)
         overlay_hints = ov_hints
         overlay_border = _THEME.border_primary
     else:
-        loading_entries = state.is_loading_entries()
-
         def _layout_preview(cur_left_w: int, cur_right_w: int) -> tuple[list[str], str, str, bool]:
+            nonlocal eff_link_mode, eff_link_cursor, eff_link_list_cursor, eff_link_list_scroll
+            nonlocal eff_link_scroll_needed, eff_preview_links, eff_unique_links, eff_visible_link_hints
+            nonlocal eff_preview_links_synced_key, eff_update_preview_links_synced_key
+            nonlocal eff_last_preview_max_scroll, eff_update_last_preview_max_scroll
+            nonlocal eff_preview_scroll, eff_pdf_page, eff_exit_link_mode
+            nonlocal eff_wide_preview, eff_link_auto_expanded
             local_kitty_overlay = ""
             preview_content_w = _content_budget(cur_right_w)
             right_x = cur_left_w + 1
-            target = state.highlighted or state.current_node
-            loading_preview = state.is_loading_preview(target)
-            payload = state.current_preview_payload()
-            preview_text = state.current_preview_text()
+            loading_preview = (state.loader is not None and state.loader.get_preview_state(target)[0] == "loading")
+            payload = state.current_preview_payload(target=target)
+            preview_text = state.current_preview_text(target=target, allow_side_effects=False)
             rendered_preview = None
             total_lines = 0
             max_scroll = 0
@@ -4887,46 +5119,49 @@ def _prepare_frame(
                 mixed_lines: list[tuple[str, Any]] | None = None,
             ) -> list[str]:
                 nonlocal total_lines, max_scroll, last_vis_start, last_vis_end
+                nonlocal eff_last_preview_max_scroll, eff_update_last_preview_max_scroll
+                nonlocal eff_link_cursor, eff_preview_scroll, eff_link_scroll_needed, eff_visible_link_hints
                 total_lines = all_lines_count
                 max_scroll = max(0, total_lines - inner_h)
-                state._last_preview_max_scroll = max_scroll
-                if state.link_mode == "focus" and state._preview_links:
-                    state.link_cursor = max(0, min(state.link_cursor, len(state._preview_links) - 1))
-                    if state._link_scroll_needed:
-                        t_line = state._preview_links[state.link_cursor].line
-                        if t_line < state.preview_scroll:
-                            state.preview_scroll = t_line
-                        elif t_line >= state.preview_scroll + inner_h:
-                            state.preview_scroll = t_line - inner_h + 1
-                        state._link_scroll_needed = False
+                eff_last_preview_max_scroll = max_scroll
+                eff_update_last_preview_max_scroll = True
+                if eff_link_mode == "focus" and eff_preview_links:
+                    eff_link_cursor = max(0, min(eff_link_cursor, len(eff_preview_links) - 1))
+                    if eff_link_scroll_needed:
+                        t_line = eff_preview_links[eff_link_cursor].line
+                        if t_line < eff_preview_scroll:
+                            eff_preview_scroll = t_line
+                        elif t_line >= eff_preview_scroll + inner_h:
+                            eff_preview_scroll = t_line - inner_h + 1
+                        eff_link_scroll_needed = False
                 if loading_preview or loading_entries:
                     vis_start = 0
                 else:
-                    if state.preview_scroll > max_scroll:
-                        state.preview_scroll = max_scroll
-                    vis_start = state.preview_scroll
+                    if eff_preview_scroll > max_scroll:
+                        eff_preview_scroll = max_scroll
+                    vis_start = eff_preview_scroll
                 vis_end = vis_start + inner_h
                 last_vis_start = vis_start
                 last_vis_end = vis_end
 
                 hint_map: dict[int, dict[int, tuple[str, bool]]] = {}
                 focused: _PreviewLink | None = None
-                if state.link_mode == "focus" and state._preview_links:
-                    focused = state._preview_links[state.link_cursor]
+                if eff_link_mode == "focus" and eff_preview_links:
+                    focused = eff_preview_links[eff_link_cursor]
                     new_hints: dict[str, int] = {}
                     hint_num = 1
-                    for l_idx, lnk in enumerate(state._preview_links):
+                    for l_idx, lnk in enumerate(eff_preview_links):
                         if vis_start <= lnk.line < vis_end and hint_num <= 9:
                             key_ch = str(hint_num)
                             new_hints[key_ch] = l_idx
                             hint_map.setdefault(lnk.line, {})[lnk.col_start] = (
                                 key_ch,
-                                l_idx == state.link_cursor,
+                                l_idx == eff_link_cursor,
                             )
                             hint_num += 1
-                    state._visible_link_hints = new_hints
+                    eff_visible_link_hints = new_hints
                 else:
-                    state._visible_link_hints = {}
+                    eff_visible_link_hints = {}
 
                 p_len = len(prefix_lines) if prefix_lines else 0
                 out_vis: list[str] = []
@@ -4985,7 +5220,7 @@ def _prepare_frame(
                 return _apply_focus_and_hints(len(all_lines), text_lines=all_lines)
 
             if not state.raw_preview:
-                dir_children = state.current_preview_dir_children()
+                dir_children = state.current_preview_dir_children(target=target)
                 if loading_preview:
                     text_lines_for_render = [
                         _style_str(line, _THEME.status_info, console)
@@ -5007,7 +5242,7 @@ def _prepare_frame(
                         dir_children,
                         preview_content_w,
                         console,
-                        state._preview_render_cache,
+                        cache.preview,
                         max_rows=inner_h,
                         base_url=state.base_url,
                     )
@@ -5034,7 +5269,7 @@ def _prepare_frame(
                         max_cols=preview_content_w,
                         max_rows=img_rows_h,
                         caps=caps,
-                        state=state,
+                        render_cache=cache,
                         console=console,
                     )
                     prefix_lines_for_render = [*vis_lines, ""]
@@ -5045,7 +5280,7 @@ def _prepare_frame(
                             payload.text,
                             preview_content_w,
                             console,
-                            state._preview_render_cache,
+                            cache.preview,
                             base_url=state.base_url,
                         )
                         img_text_fallback: list[str] | None = None
@@ -5070,14 +5305,14 @@ def _prepare_frame(
                     )
                     level = detect_pdf_preview_level(caps)
                     total_pages = max(1, payload.pdf_pages)
-                    state.pdf_page = max(1, min(state.pdf_page, total_pages))
-                    title_badge = f" [PDF p.{state.pdf_page}/{total_pages} · {level}]"
+                    eff_pdf_page = max(1, min(eff_pdf_page, total_pages))
+                    title_badge = f" [PDF p.{eff_pdf_page}/{total_pages} · {level}]"
                     try:
                         pdf_segs: list[list[Any]] | None = _render_markdown_lines(
                             payload.text,
                             preview_content_w,
                             console,
-                            state._preview_render_cache,
+                            cache.preview,
                             base_url=state.base_url,
                         )
                         pdf_text_fallback: list[str] | None = None
@@ -5089,57 +5324,57 @@ def _prepare_frame(
                         img_rows_h = min(max(6, inner_h - 4), 24)
                         pdf_key = (
                             str(payload.pdf_path),
-                            state.pdf_page,
+                            eff_pdf_page,
                             "halfblock",
                             preview_content_w,
                             img_rows_h,
                             console.color_system,
                             console.no_color,
                         )
-                        if pdf_key in state._pdf_render_cache:
-                            state._pdf_render_cache.move_to_end(pdf_key)
-                            img_rows: list[str] | None = state._pdf_render_cache[pdf_key]
+                        if pdf_key in cache.pdf_halfblock:
+                            cache.pdf_halfblock.move_to_end(pdf_key)
+                            img_rows: list[str] | None = cache.pdf_halfblock[pdf_key]
                         else:
                             img_rows = render_pdf_page_halfblock(
                                 payload.pdf_path,
-                                state.pdf_page,
+                                eff_pdf_page,
                                 max_cols=preview_content_w,
                                 max_rows=img_rows_h,
                                 caps=caps,
                             )
                             if img_rows:
-                                state._pdf_render_cache[pdf_key] = img_rows
-                                while len(state._pdf_render_cache) > _PREVIEW_CACHE_MAX:
-                                    state._pdf_render_cache.popitem(last=False)
+                                cache.pdf_halfblock[pdf_key] = img_rows
+                                while len(cache.pdf_halfblock) > _PREVIEW_CACHE_MAX:
+                                    cache.pdf_halfblock.popitem(last=False)
                         if img_rows:
                             hdr = _format_preview_media_header(
-                                f"PDF p.{state.pdf_page}/{total_pages}",
+                                f"PDF p.{eff_pdf_page}/{total_pages}",
                                 "halfblock · [/] page, m raw",
                                 preview_content_w,
                                 console,
                             )
                             prefix_list = [hdr, *img_rows, ""]
-                    elif level == "kitty" and state.preview_scroll == 0 and state.link_mode is None:
+                    elif level == "kitty" and eff_preview_scroll == 0 and eff_link_mode is None:
                         img_rows_h = min(max(6, inner_h - 4), 22)
                         max_px = max(240, preview_content_w * 12)
-                        png_key = (str(payload.pdf_path), state.pdf_page, max_px)
-                        if png_key in state._pdf_png_cache:
-                            state._pdf_png_cache.move_to_end(png_key)
-                            png_bytes: bytes | None = state._pdf_png_cache[png_key]
+                        png_key = (str(payload.pdf_path), eff_pdf_page, max_px)
+                        if png_key in cache.pdf_png:
+                            cache.pdf_png.move_to_end(png_key)
+                            png_bytes: bytes | None = cache.pdf_png[png_key]
                         else:
                             png_bytes = render_pdf_page_png(
                                 payload.pdf_path,
-                                state.pdf_page,
+                                eff_pdf_page,
                                 max_px=max_px,
                                 caps=caps,
                             )
                             if png_bytes:
-                                state._pdf_png_cache[png_key] = png_bytes
-                                while len(state._pdf_png_cache) > 16:
-                                    state._pdf_png_cache.popitem(last=False)
+                                cache.pdf_png[png_key] = png_bytes
+                                while len(cache.pdf_png) > 16:
+                                    cache.pdf_png.popitem(last=False)
                         if png_bytes:
                             hdr = _format_preview_media_header(
-                                f"PDF p.{state.pdf_page}/{total_pages}",
+                                f"PDF p.{eff_pdf_page}/{total_pages}",
                                 "kitty · [/] page, m raw, J text",
                                 preview_content_w,
                                 console,
@@ -5185,7 +5420,7 @@ def _prepare_frame(
                                 formatted_card,
                                 preview_content_w,
                                 console,
-                                state._preview_render_cache,
+                                cache.preview,
                                 base_url=state.base_url,
                             )
                             extracted_links = _extract_links_from_segment_lines(seg_lines_for_render)
@@ -5216,7 +5451,7 @@ def _prepare_frame(
                                     syntax_lexer,
                                     preview_content_w,
                                     console,
-                                    state._syntax_render_cache,
+                                    cache.syntax,
                                 )
                                 extracted_links = _extract_links_from_segment_lines(seg_lines_for_render)
                             except Exception:
@@ -5250,7 +5485,7 @@ def _prepare_frame(
                                                 str(p_val),
                                                 preview_content_w,
                                                 console,
-                                                state._preview_render_cache,
+                                                cache.preview,
                                                 base_url=state.base_url,
                                             )
                                             built_links.extend(
@@ -5268,7 +5503,7 @@ def _prepare_frame(
                                                     f"![{alt_txt}]({p_val.url})",
                                                     preview_content_w,
                                                     console,
-                                                    state._preview_render_cache,
+                                                    cache.preview,
                                                     base_url=state.base_url,
                                                 )
                                                 built_links.extend(
@@ -5296,7 +5531,7 @@ def _prepare_frame(
                                                 max_cols=preview_content_w,
                                                 max_rows=inline_max_h,
                                                 caps=caps,
-                                                state=state,
+                                                render_cache=cache,
                                                 console=console,
                                             )
                                             img_level = detect_image_preview_level(caps)
@@ -5361,7 +5596,7 @@ def _prepare_frame(
                                         preview_text,
                                         preview_content_w,
                                         console,
-                                        state._preview_render_cache,
+                                        cache.preview,
                                         base_url=state.base_url,
                                     )
                                     extracted_links = _extract_links_from_segment_lines(
@@ -5388,18 +5623,37 @@ def _prepare_frame(
                     text_lines_for_render = wrapped_lines
                     extracted_links = _extract_links_from_text_lines(text_lines_for_render)
 
-            state._preview_links = extracted_links
-            state._unique_links = _build_unique_links(extracted_links)
+            eff_preview_links = extracted_links
+            eff_unique_links = _build_unique_links(extracted_links)
             if not loading_preview:
-                state._preview_links_synced_key = (target.id, state.raw_preview, state.pdf_page)
-            if state.link_mode is not None and not extracted_links:
-                state.exit_link_mode()
+                eff_preview_links_synced_key = (target.id, state.raw_preview, eff_pdf_page)
+                eff_update_preview_links_synced_key = True
+            if eff_link_mode is not None and not extracted_links:
+                eff_link_mode = None
+                eff_link_scroll_needed = False
+                eff_visible_link_hints = {}
+                eff_exit_link_mode = True
+                if eff_link_auto_expanded:
+                    eff_wide_preview = False
+                    eff_link_auto_expanded = False
                 return ([], "", "", True)
 
-            if state.link_mode == "list":
+            if eff_link_mode == "list":
                 local_kitty_overlay = ""
-                rendered_preview, total_lines, max_scroll = _render_unique_links_lines(
-                    state, preview_content_w, inner_h, console
+                (
+                    rendered_preview,
+                    total_lines,
+                    max_scroll,
+                    eff_link_list_cursor,
+                    eff_link_list_scroll,
+                ) = _render_unique_links_lines(
+                    eff_unique_links,
+                    eff_link_list_cursor,
+                    eff_link_list_scroll,
+                    state.base_url,
+                    preview_content_w,
+                    inner_h,
+                    console,
                 )
                 raw_preview_title = f"Links: {_node_full_label(target)} ({total_lines} unique)"
             else:
@@ -5423,7 +5677,7 @@ def _prepare_frame(
                     suffix_lines=suffix_lines_for_render,
                     mixed_lines=mixed_lines_for_render,
                 )
-                if kitty_placements and state.link_mode is None:
+                if kitty_placements and eff_link_mode is None:
                     kitty_col = (right_x + 2) if cur_left_w else 3
                     overlay_parts: list[str] = []
                     for p in kitty_placements:
@@ -5448,16 +5702,17 @@ def _prepare_frame(
                 if loading_preview:
                     raw_preview_title += " (loading...)"
                 elif max_scroll > 0:
-                    raw_preview_title += f" ({state.preview_scroll + 1}/{total_lines})"
+                    raw_preview_title += f" ({eff_preview_scroll + 1}/{total_lines})"
 
             return (rendered_preview or [], raw_preview_title, local_kitty_overlay, False)
+
 
         if right_w > 0:
             prev_lines, raw_preview_title, kitty_overlay, exited_link_mode = _layout_preview(left_w, right_w)
             rendered_preview = tuple(prev_lines)
             if exited_link_mode:
                 left_w, right_w = _compute_pane_widths(
-                    term_w, wide_preview=state.wide_preview, show_help=state.show_help
+                    term_w, wide_preview=eff_wide_preview, show_help=state.show_help
                 )
                 if right_w > 0:
                     prev_lines, raw_preview_title, kitty_overlay, _ = _layout_preview(left_w, right_w)
@@ -5467,18 +5722,16 @@ def _prepare_frame(
                     kitty_overlay = ""
                     rendered_preview = ()
 
-        preview_border = _THEME.border_active_mode if state.link_mode is not None else _THEME.border_secondary
+        preview_border = _THEME.border_active_mode if eff_link_mode is not None else _THEME.border_secondary
 
         if left_w > 0:
-            entries = state.current_entries()
-            state.clamp_cursor()
-            if entries:
-                if state.frame.cursor < state.frame.scroll:
-                    state.frame.scroll = state.frame.cursor
-                elif state.frame.cursor >= state.frame.scroll + inner_h:
-                    state.frame.scroll = state.frame.cursor - inner_h + 1
-            list_scroll = state.frame.scroll
-            list_cursor = state.frame.cursor
+            if entries and not loading_entries:
+                if eff_frame_cursor < eff_frame_scroll:
+                    eff_frame_scroll = eff_frame_cursor
+                elif eff_frame_cursor >= eff_frame_scroll + inner_h:
+                    eff_frame_scroll = eff_frame_cursor - inner_h + 1
+            list_scroll = eff_frame_scroll
+            list_cursor = eff_frame_cursor
             list_window = tuple(entries[list_scroll : list_scroll + inner_h])
             list_highlight_ids = state.frame.highlight_ids
             list_title_raw = (
@@ -5487,13 +5740,13 @@ def _prepare_frame(
                 else f"{state.current_node.label} ({len(entries)})"
             )
             left_msg_w = max(8, _content_budget(left_w) - 1)
-            if state.current_error:
+            if current_err:
                 left_special = (
-                    _truncate_cells(f"Error: {state.current_error}", left_msg_w),
+                    _truncate_cells(f"Error: {current_err}", left_msg_w),
                     _THEME.status_error_strong,
                 )
             elif loading_entries:
-                prog = state.current_dir_progress()
+                prog = state.current_dir_progress(target=target)
                 msg = (
                     f"{spinner} {prog}"
                     if prog
@@ -5510,18 +5763,42 @@ def _prepare_frame(
                 )
 
     footer_inner_w = _content_budget(term_w)
-    link_footer_text = (
-        _format_link_footer_bar(state, footer_inner_w, console)
-        if state.link_mode is not None
-        else ""
-    )
+    link_footer_text = ""
+    if eff_link_mode is not None:
+        if eff_link_mode == "list":
+            if eff_unique_links:
+                u_idx = max(0, min(eff_link_list_cursor, len(eff_unique_links) - 1))
+                u = eff_unique_links[u_idx]
+                foc_lnk: _PreviewLink | None = _PreviewLink(
+                    url=u.url, label=u.label, line=0, col_start=0, col_end=0, local_path=u.local_path
+                )
+                link_footer_text = _format_link_footer_bar_from_parts(
+                    eff_link_mode, foc_lnk, u_idx + 1, len(eff_unique_links), state.base_url, footer_inner_w, console
+                )
+            else:
+                link_footer_text = _format_link_footer_bar_from_parts(
+                    eff_link_mode, None, 0, 0, state.base_url, footer_inner_w, console
+                )
+        else:
+            if eff_preview_links:
+                p_idx = max(0, min(eff_link_cursor, len(eff_preview_links) - 1))
+                foc_lnk = eff_preview_links[p_idx]
+                link_footer_text = _format_link_footer_bar_from_parts(
+                    eff_link_mode, foc_lnk, p_idx + 1, len(eff_preview_links), state.base_url, footer_inner_w, console
+                )
+            else:
+                link_footer_text = _format_link_footer_bar_from_parts(
+                    eff_link_mode, None, 0, 0, state.base_url, footer_inner_w, console
+                )
+
     copy_evict_names = (
         state.pending_copy_confirm.evict_names
         if state.pending_copy_confirm is not None
         else ()
     )
+    dir_prog_str = state.current_dir_progress(target=target) or ""
 
-    return _PreparedFrame(
+    prepared = _PreparedFrame(
         term_w=term_w,
         term_h=term_h,
         header_h=header_h,
@@ -5532,7 +5809,7 @@ def _prepare_frame(
         left_w=left_w,
         right_w=right_w,
         breadcrumbs=state.breadcrumbs,
-        link_mode=state.link_mode,
+        link_mode=eff_link_mode,
         filter_query=state.frame.filter_query,
         filtering=state.filtering,
         sel_count=len(state.selected),
@@ -5556,15 +5833,56 @@ def _prepare_frame(
         left_special=left_special,
         pending_quit_confirm=state.pending_quit_confirm,
         pending_copy_evict_names=copy_evict_names,
-        status=state.status,
-        status_level=state.status_level,
+        status=eff_status,
+        status_level=eff_status_level,
         link_footer_text=link_footer_text,
-        dir_progress=state.current_dir_progress() or "",
+        dir_progress=dir_prog_str,
         spinner_char=spinner,
-        wide_preview=state.wide_preview,
+        wide_preview=eff_wide_preview,
         kitty_overlay=kitty_overlay,
     )
 
+    feedback = _FrameLayoutFeedback(
+        last_term_w=term_w,
+        last_inner_h=inner_h,
+        last_preview_node_id=current_target_id,
+        clear_status=eff_clear_status,
+        status_set_at=eff_status_set_at,
+        update_status_set_at=eff_update_status_set_at,
+        exit_link_mode=eff_exit_link_mode,
+        link_cursor=eff_link_cursor if (eff_link_cursor != state.link_cursor or eff_exit_link_mode) else None,
+        link_list_cursor=(
+            eff_link_list_cursor
+            if (eff_link_list_cursor != state.link_list_cursor or eff_exit_link_mode)
+            else None
+        ),
+        link_list_scroll=(
+            eff_link_list_scroll
+            if (eff_link_list_scroll != state.link_list_scroll or eff_exit_link_mode)
+            else None
+        ),
+        link_scroll_needed=(
+            eff_link_scroll_needed if eff_link_scroll_needed != state._link_scroll_needed else None
+        ),
+        preview_links=tuple(eff_preview_links) if body_kind == "browser" else None,
+        unique_links=tuple(eff_unique_links) if body_kind == "browser" else None,
+        visible_link_hints=tuple(eff_visible_link_hints.items()) if body_kind == "browser" else None,
+        preview_links_synced_key=eff_preview_links_synced_key,
+        update_preview_links_synced_key=eff_update_preview_links_synced_key,
+        last_preview_max_scroll=eff_last_preview_max_scroll,
+        update_last_preview_max_scroll=eff_update_last_preview_max_scroll,
+        preview_scroll=eff_preview_scroll if eff_preview_scroll != state.preview_scroll else None,
+        pdf_page=eff_pdf_page if eff_pdf_page != state.pdf_page else None,
+        last_help_max_scroll=eff_last_help_max_scroll,
+        help_scroll=eff_help_scroll,
+        downloads_cursor=eff_downloads_cursor,
+        downloads_scroll=eff_downloads_scroll,
+        frame_cursor=eff_frame_cursor if eff_frame_cursor != state.frame.cursor else None,
+        frame_scroll=eff_frame_scroll if eff_frame_scroll != state.frame.scroll else None,
+        frame_anchor_id=eff_frame_anchor_id,
+        update_frame_anchor_id=(eff_frame_anchor_id != state.frame.anchor_id),
+    )
+    return (prepared, feedback)
 
 def _paint_frame(frame: _PreparedFrame, console: Console) -> list[str]:
     """Render absolute-positioned ANSI rows purely from an immutable :class:`_PreparedFrame`."""
@@ -5906,12 +6224,18 @@ def _build_frame_rows(
     console: Console,
     *,
     size: tuple[int, int] | None = None,
-) -> tuple[list[str], tuple[int, int]]:
-    """Build self-contained absolute-positioned ANSI row strings for the current frame."""
-    prepared = _prepare_frame(state, console, size=size)
-    state._kitty_overlay = prepared.kitty_overlay
+    render_cache: _RenderCache | None = None,
+) -> _FrameResult:
+    """Build self-contained ANSI rows strictly read-only on ``state``."""
+    prepared, feedback = _prepare_frame(state, console, size=size, render_cache=render_cache)
     rows = _paint_frame(prepared, console)
-    return rows, (prepared.term_w, prepared.term_h)
+    return _FrameResult(
+        rows=rows,
+        size=(prepared.term_w, prepared.term_h),
+        kitty_overlay=prepared.kitty_overlay,
+        feedback=feedback,
+    )
+
 
 def _render_frame(
     state: BrowserState,
@@ -5919,12 +6243,15 @@ def _render_frame(
     *,
     size: tuple[int, int] | None = None,
     clear_screen: bool = False,
+    render_cache: _RenderCache | None = None,
 ) -> str:
-    """Render one complete synchronized ANSI frame with DECAWM disabled during drawing."""
-    rows, _ = _build_frame_rows(state, console, size=size)
+    """Render one complete synchronized ANSI frame and commit its layout feedback."""
+    state.current_entries()
+    res = _build_frame_rows(state, console, size=size, render_cache=render_cache)
+    state.apply_frame_feedback(res.feedback)
     prefix = "\x1b[?2026h\x1b[?7l\x1b[?25l" + ("\x1b[2J" if clear_screen else "")
     suffix = "\x1b[0m\x1b[?7h\x1b[?2026l"
-    return prefix + "".join(rows) + suffix
+    return prefix + "".join(res.rows) + suffix
 
 
 @dataclass
@@ -7409,12 +7736,12 @@ def run_browser(
 
             update_check.set_listener(_on_update)
         differ = _FrameDiffer()
+        render_cache = _RenderCache()
         kitty_active = False
         last_kitty_overlay = ""
 
-        def _flush(payload: str) -> None:
+        def _flush(payload: str, cur_overlay: str = "") -> None:
             nonlocal kitty_active, last_kitty_overlay
-            cur_overlay = state._kitty_overlay
             if payload:
                 if kitty_active:
                     _write_frame(KITTY_DELETE_ALL)
@@ -7433,6 +7760,17 @@ def run_browser(
                     kitty_active = True
                 last_kitty_overlay = cur_overlay
 
+        def _render_and_flush(sz: os.terminal_size, *, force_full: bool = False) -> None:
+            state.current_entries()
+            res = _build_frame_rows(
+                state,
+                console,
+                size=(sz.columns, sz.lines),
+                render_cache=render_cache,
+            )
+            state.apply_frame_feedback(res.feedback)
+            _flush(differ.diff(res.rows, res.size, force_full=force_full), res.kitty_overlay)
+
         while True:
             action: str | None = None
             last_size = shutil.get_terminal_size((console.size.width, console.size.height))
@@ -7443,20 +7781,14 @@ def run_browser(
             last_kitty_overlay = ""
             last_spin = time.monotonic()
             try:
-                rows, sz = _build_frame_rows(
-                    state, console, size=(last_size.columns, last_size.lines)
-                )
-                _flush(differ.diff(rows, sz, force_full=False))
+                _render_and_flush(last_size, force_full=False)
                 while True:
                     key = _read_key(fd, timeout=0.08, wake_fd=wake_r)
                     cur_size = shutil.get_terminal_size((console.size.width, console.size.height))
                     if resized.is_set() or cur_size != last_size:
                         resized.clear()
                         last_size = cur_size
-                        rows, sz = _build_frame_rows(
-                            state, console, size=(cur_size.columns, cur_size.lines)
-                        )
-                        _flush(differ.diff(rows, sz, force_full=True))
+                        _render_and_flush(cur_size, force_full=True)
                     if key is None:
                         _apply_copy_events(state, loader)
                         _apply_open_events(state, loader)
@@ -7476,10 +7808,7 @@ def run_browser(
                             last_spin = now_m
                             spin_ticked = True
                         if dirty or spin_ticked:
-                            rows, sz = _build_frame_rows(
-                                state, console, size=(cur_size.columns, cur_size.lines)
-                            )
-                            _flush(differ.diff(rows, sz, force_full=False))
+                            _render_and_flush(cur_size, force_full=False)
                         continue
                     if key == "EOF":
                         return 0
@@ -7557,10 +7886,7 @@ def run_browser(
                     download_mgr.consume_dirty()
                     if loader is not None and loader.consume_dirty():
                         pass
-                    rows, sz = _build_frame_rows(
-                        state, console, size=(cur_size.columns, cur_size.lines)
-                    )
-                    _flush(differ.diff(rows, sz, force_full=False))
+                    _render_and_flush(cur_size, force_full=False)
             finally:
                 if kitty_active:
                     _write_frame(KITTY_DELETE_ALL)

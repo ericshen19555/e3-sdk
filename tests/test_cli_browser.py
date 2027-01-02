@@ -611,7 +611,8 @@ def test_narrow_terminal_shows_list_pane_by_default(monkeypatch):
     assert "Lecture01.pdf" in rendered_text
     assert "Preview:" not in rendered_text
     assert "PREVIEW_BODY_MARKER" not in rendered_text
-    assert state._kitty_overlay == ""
+    narrow_res = _cli_browser._build_frame_rows(state, console, size=(cols, lines))
+    assert narrow_res.kitty_overlay == ""
 
     # Pressing 'Tab' toggles full-width preview on narrow terminals.
     state.handle_key("TAB")
@@ -1376,14 +1377,15 @@ def test_markdown_preview_cache_reuses_rendered_lines(monkeypatch):
     state = BrowserState(root=root)
     console = Console(width=80, height=20, force_terminal=True, color_system=None)
 
-    _cli_browser._render_frame(state, console)
+    render_cache = _cli_browser._RenderCache()
+    _cli_browser._render_frame(state, console, render_cache=render_cache)
     assert calls == 1
-    assert len(state._preview_render_cache) == 1
+    assert len(render_cache.preview) == 1
 
     state.handle_key("J")
-    _cli_browser._render_frame(state, console)
+    _cli_browser._render_frame(state, console, render_cache=render_cache)
     state.handle_key("K")
-    _cli_browser._render_frame(state, console)
+    _cli_browser._render_frame(state, console, render_cache=render_cache)
     assert calls == 1
 
 
@@ -1587,8 +1589,8 @@ def test_row_diff_matches_full_render_across_interactions():
 
     def _step(size: tuple[int, int], *, force_full: bool = False, prev_grid: list[list[str]] | None = None):
         cols, lines = size
-        rows, sz = _cli_browser._build_frame_rows(state, console, size=size)
-        patch = differ.diff(rows, sz, force_full=force_full)
+        res = _cli_browser._build_frame_rows(state, console, size=size)
+        patch = differ.diff(res.rows, res.size, force_full=force_full)
         inc_grid = _apply_ansi_to_grid(patch, cols, lines, grid=prev_grid)
         full_grid = _apply_ansi_to_grid(
             _cli_browser._render_frame(state, console, size=size, clear_screen=force_full),
@@ -1603,8 +1605,8 @@ def test_row_diff_matches_full_render_across_interactions():
     assert _emitted_row_count(patch) == 24
 
     # Identical re-render emits 0 bytes.
-    rows, sz = _cli_browser._build_frame_rows(state, console, size=size)
-    assert differ.diff(rows, sz) == ""
+    res_same = _cli_browser._build_frame_rows(state, console, size=size)
+    assert differ.diff(res_same.rows, res_same.size) == ""
 
     # Cursor move DOWN/UP updates strictly fewer rows than term_h.
     state.handle_key("DOWN")
@@ -2158,9 +2160,10 @@ def test_pdf_capabilities_and_multilevel_preview(monkeypatch, tmp_path: Path):
             has_chafa=False,
         )
         state_k = BrowserState(root=root, loader=_StaticPdfLoader(kitty_caps))  # type: ignore[arg-type]
-        _cli_browser._render_frame(state_k, tc_console)
-        assert state_k._kitty_overlay.startswith("\x1b[")
-        assert "\x1b_Ga=T,f=100," in state_k._kitty_overlay
+        k_res = _cli_browser._build_frame_rows(state_k, tc_console)
+        state_k.apply_frame_feedback(k_res.feedback)
+        assert k_res.kitty_overlay.startswith("\x1b[")
+        assert "\x1b_Ga=T,f=100," in k_res.kitty_overlay
 
         # Page navigation [ and ] clamps to 1..3
         state_k.handle_key("[")
@@ -2175,8 +2178,8 @@ def test_pdf_capabilities_and_multilevel_preview(monkeypatch, tmp_path: Path):
         assert state_k.pdf_page == 2
 
         state_k.preview_scroll = 2
-        _cli_browser._render_frame(state_k, tc_console)
-        assert state_k._kitty_overlay == ""
+        k_res_scrolled = _cli_browser._build_frame_rows(state_k, tc_console)
+        assert k_res_scrolled.kitty_overlay == ""
     finally:
         cache.close()
 
@@ -3567,7 +3570,7 @@ def test_build_frame_rows_dir_preview_and_raw_toggle():
     state.current_entries()
     ann_dir.load_children()
 
-    rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    rows = _cli_browser._build_frame_rows(state, console, size=(100, 20)).rows
     frame_plain = ansi_re.sub("", "\n".join(rows))
     assert "[2 items]" in frame_plain
     assert "announcements/" in frame_plain
@@ -3577,7 +3580,7 @@ def test_build_frame_rows_dir_preview_and_raw_toggle():
 
     # Toggling raw mode switches back to raw Markdown format_dir_preview text.
     state.raw_preview = True
-    raw_rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    raw_rows = _cli_browser._build_frame_rows(state, console, size=(100, 20)).rows
     raw_plain = ansi_re.sub("", "\n".join(raw_rows))
     assert "[RAW]" in raw_plain
     assert "# announcements" in raw_plain
@@ -4264,7 +4267,7 @@ def test_build_frame_rows_hides_checkboxes_when_none_selected():
 
     # When nothing is selected: no [ ] / [x] / ·, no prefix icons, '▎' cursor bar at col 3
     # on active row only, text at col 4, and trailing '/' on directories.
-    rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    rows = _cli_browser._build_frame_rows(state, console, size=(100, 20)).rows
     body_rows = rows[4:7]
     for idx, (node, row) in enumerate(zip((f1, f2, f3), body_rows, strict=True)):
         plain = ansi_re.sub("", row)
@@ -4281,14 +4284,14 @@ def test_build_frame_rows_hides_checkboxes_when_none_selected():
 
     # Active row uses left cursor indicator rather than reverse-video ANSI styling.
     color_console = Console(width=100, height=20, force_terminal=True, color_system="truecolor")
-    color_rows, _ = _cli_browser._build_frame_rows(state, color_console, size=(100, 20))
+    color_rows = _cli_browser._build_frame_rows(state, color_console, size=(100, 20)).rows
     assert "▎" in ansi_re.sub("", color_rows[4])
     assert "\x1b[7" not in color_rows[4]
     assert ";7m" not in color_rows[4]
 
     # Selecting an item in the current folder shows [x] / [ ] / · at col 4.
     state.selected[f1.id] = f1
-    sel_rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    sel_rows = _cli_browser._build_frame_rows(state, console, size=(100, 20)).rows
     assert "\x1b[5;4H[x] Alpha.pdf" in ansi_re.sub("", sel_rows[4])
     assert "\x1b[6;4H[ ] BetaDir/" in ansi_re.sub("", sel_rows[5])
     assert "\x1b[7;4H ·  Locked.mp4" in ansi_re.sub("", sel_rows[6])
@@ -4296,13 +4299,13 @@ def test_build_frame_rows_hides_checkboxes_when_none_selected():
     # Cross-folder / filtered-out selection keeps checkboxes visible globally.
     state.selected.clear()
     state.selected[other.id] = other
-    cross_rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    cross_rows = _cli_browser._build_frame_rows(state, console, size=(100, 20)).rows
     assert "[ ]" in ansi_re.sub("", cross_rows[4])
     assert "[ ]" in ansi_re.sub("", cross_rows[5])
     assert " · " in ansi_re.sub("", cross_rows[6])
 
     state.frame.filter_query = "Beta"
-    filtered_rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    filtered_rows = _cli_browser._build_frame_rows(state, console, size=(100, 20)).rows
     assert "[ ]" in ansi_re.sub("", filtered_rows[4])
     assert "BetaDir/" in ansi_re.sub("", filtered_rows[4])
 
@@ -4489,7 +4492,8 @@ def test_link_mode_navigation_view_toggle_auto_expand_and_exit_on_open():
     # 1. Default config: no auto-expand, stays in link mode after open.
     state = BrowserState(root=root, base_url="https://e3.nycu.edu.tw", loader=None)
     state.current_entries()
-    rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 18))
+    res = _cli_browser._build_frame_rows(state, console, size=(100, 18))
+    state.apply_frame_feedback(res.feedback)
     assert len(state._preview_links) == 4
     assert len(state._unique_links) == 3
 
@@ -4498,8 +4502,9 @@ def test_link_mode_navigation_view_toggle_auto_expand_and_exit_on_open():
     assert state.wide_preview is False
     assert state.link_cursor == 0
 
-    rows_foc, _ = _cli_browser._build_frame_rows(state, console, size=(100, 18))
-    plain_foc = ansi_re.sub("", "\n".join(rows_foc))
+    res_foc = _cli_browser._build_frame_rows(state, console, size=(100, 18))
+    state.apply_frame_feedback(res_foc.feedback)
+    plain_foc = ansi_re.sub("", "\n".join(res_foc.rows))
     assert "[LINKS]" in plain_foc
     assert "[1/4] [E3]" in plain_foc
     assert "e3.nycu.edu.tw" in plain_foc
@@ -4513,8 +4518,9 @@ def test_link_mode_navigation_view_toggle_auto_expand_and_exit_on_open():
     assert state.handle_key("u") is None
     assert state.link_mode == "list"
     assert state.link_list_cursor == 1
-    rows_list, _ = _cli_browser._build_frame_rows(state, console, size=(100, 18))
-    plain_list = ansi_re.sub("", "\n".join(rows_list))
+    res_list = _cli_browser._build_frame_rows(state, console, size=(100, 18))
+    state.apply_frame_feedback(res_list.feedback)
+    plain_list = ansi_re.sub("", "\n".join(res_list.rows))
     assert "[LINKS:LIST]" in plain_list
     assert "3 unique" in plain_list
     assert "×2" in plain_list
@@ -4527,7 +4533,8 @@ def test_link_mode_navigation_view_toggle_auto_expand_and_exit_on_open():
 
     assert state.handle_key("G") is None
     assert state.link_cursor == 3
-    _cli_browser._build_frame_rows(state, console, size=(100, 18))
+    res_bottom = _cli_browser._build_frame_rows(state, console, size=(100, 18))
+    state.apply_frame_feedback(res_bottom.feedback)
     assert state.preview_scroll > 0
 
     # Open link stays in link mode when link_exit_on_open is False.
@@ -4550,7 +4557,8 @@ def test_link_mode_navigation_view_toggle_auto_expand_and_exit_on_open():
     # Moving to a linkless node shows status on f.
     state.wide_preview = False
     state.handle_key("DOWN")
-    _cli_browser._build_frame_rows(state, console, size=(100, 18))
+    res_empty = _cli_browser._build_frame_rows(state, console, size=(100, 18))
+    state.apply_frame_feedback(res_empty.feedback)
     state.handle_key("f")
     assert state.link_mode is None
     assert "No links" in state.status
@@ -4559,7 +4567,8 @@ def test_link_mode_navigation_view_toggle_auto_expand_and_exit_on_open():
     cfg_auto = BrowseCopyConfig(link_auto_expand=True, link_exit_on_open=True)
     state2 = BrowserState(root=root, base_url="https://e3.nycu.edu.tw", copy_config=cfg_auto, loader=None)
     state2.current_entries()
-    _cli_browser._build_frame_rows(state2, console, size=(100, 18))
+    res2 = _cli_browser._build_frame_rows(state2, console, size=(100, 18))
+    state2.apply_frame_feedback(res2.feedback)
     state2.handle_key("f")
     assert state2.link_mode == "focus"
     assert state2.wide_preview is True
@@ -4686,13 +4695,14 @@ def test_dir_preview_header_links_extracted_and_focusable():
     state.current_entries()
     folder.load_children()
 
-    _cli_browser._build_frame_rows(state, console, size=(90, 18))
+    res_dir = _cli_browser._build_frame_rows(state, console, size=(90, 18))
+    state.apply_frame_feedback(res_dir.feedback)
     assert len(state._preview_links) == 1
     assert state._preview_links[0].url == "https://e3.nycu.edu.tw/notes"
     assert state._preview_links[0].label == "Course Notes"
 
     state.handle_key("f")
-    rows, _ = _cli_browser._build_frame_rows(state, console, size=(90, 18))
+    rows = _cli_browser._build_frame_rows(state, console, size=(90, 18)).rows
     plain = ansi_re.sub("", "\n".join(rows))
     assert "[1/1] [E3]" in plain
     assert "e3.nycu.edu.tw" in plain
@@ -4750,13 +4760,13 @@ def test_left_pane_folder_badge_and_prefix_coloring():
         return next(r for r in rows_list if ";46H" in r and needle in r.split(";46H", 1)[0])
 
     # Cursor on folder -> bold cyan
-    rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    rows = _cli_browser._build_frame_rows(state, console, size=(100, 20)).rows
     dir_row_cur = _left_row(rows, "Lectures/")
     assert "\x1b[1;36mLectures/\x1b[0m" in dir_row_cur
 
     # Move cursor off folder -> cyan; check semantic badges & [prefix]
     state.move(1)
-    rows, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    rows = _cli_browser._build_frame_rows(state, console, size=(100, 20)).rows
     dir_row = _left_row(rows, "Lectures/")
     late_row = _left_row(rows, "HW1")
     graded_row = _left_row(rows, "HW2")
@@ -4772,12 +4782,12 @@ def test_left_pane_folder_badge_and_prefix_coloring():
 
     # Selection green & highlight yellow override folder cyan
     state.selected[dir_node.id] = dir_node
-    rows_sel, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    rows_sel = _cli_browser._build_frame_rows(state, console, size=(100, 20)).rows
     dir_row_sel = _left_row(rows_sel, "Lectures/")
     assert "\x1b[32mLectures/\x1b[0m" in dir_row_sel
     state.selected.clear()
     state.frame.highlight_ids = frozenset({dir_node.id})
-    rows_hl, _ = _cli_browser._build_frame_rows(state, console, size=(100, 20))
+    rows_hl = _cli_browser._build_frame_rows(state, console, size=(100, 20)).rows
     dir_row_hl = _left_row(rows_hl, "Lectures/")
     assert "\x1b[33mLectures/\x1b[0m" in dir_row_hl
 
@@ -5987,14 +5997,18 @@ def test_standalone_image_preview_halfblock_and_kitty(
         has_chafa=False,
     )
     state_k = BrowserState(root=root, loader=_StaticImgLoader(kitty_caps))  # type: ignore[arg-type]
-    k_frame = _cli_browser._render_frame(state_k, tc_console)
-    assert "\x1b_Ga=T,f=100," in state_k._kitty_overlay
+    k_res = _cli_browser._build_frame_rows(state_k, tc_console)
+    state_k.apply_frame_feedback(k_res.feedback)
+    k_frame = "".join(k_res.rows)
+    assert "\x1b_Ga=T,f=100," in k_res.kitty_overlay
     assert "▀" in k_frame  # fallback pixels remain underneath
 
     # Raw mode suppresses image visualization
     state_k.raw_preview = True
-    raw_frame = _cli_browser._render_frame(state_k, tc_console)
-    assert state_k._kitty_overlay == ""
+    raw_res = _cli_browser._build_frame_rows(state_k, tc_console)
+    state_k.apply_frame_feedback(raw_res.feedback)
+    raw_frame = "".join(raw_res.rows)
+    assert raw_res.kitty_overlay == ""
     assert "[RAW]" in raw_frame
 
 
@@ -6082,11 +6096,13 @@ def test_markdown_inline_images_scroll_clipping_and_links(
     )
     tc_console = Console(width=90, height=22, force_terminal=True, color_system="truecolor")
     state = BrowserState(root=root, loader=_StaticMdLoader(kitty_caps))  # type: ignore[arg-type]
-    frame0 = _cli_browser._render_frame(state, tc_console)
+    res0 = _cli_browser._build_frame_rows(state, tc_console, size=(90, 22))
+    state.apply_frame_feedback(res0.feedback)
+    frame0 = "".join(res0.rows)
     assert "2 img" in frame0
     assert "▀" in frame0
     # At scroll=0, first image is fully visible -> Kitty placement emitted
-    placements_0 = re.findall(r"\x1b\[(\d+);(\d+)H\x1b_Ga=T,f=100,", state._kitty_overlay)
+    placements_0 = re.findall(r"\x1b\[(\d+);(\d+)H\x1b_Ga=T,f=100,", res0.kitty_overlay)
     assert len(placements_0) >= 1
     first_row_0 = int(placements_0[0][0])
 
@@ -6097,15 +6113,16 @@ def test_markdown_inline_images_scroll_clipping_and_links(
 
     # Scroll down by 1 -> placement screen row shifts up by 1 (or gets clipped cleanly)
     state.preview_scroll = 1
-    _cli_browser._render_frame(state, tc_console)
-    placements_1 = re.findall(r"\x1b\[(\d+);(\d+)H\x1b_Ga=T,f=100,", state._kitty_overlay)
+    res1 = _cli_browser._build_frame_rows(state, tc_console, size=(90, 22))
+    state.apply_frame_feedback(res1.feedback)
+    placements_1 = re.findall(r"\x1b\[(\d+);(\d+)H\x1b_Ga=T,f=100,", res1.kitty_overlay)
     if placements_1:
         assert int(placements_1[0][0]) == first_row_0 - 1
 
     # Partial clip of top image (scroll past its caption + 1 row) omits top image from Kitty overlay
     state.preview_scroll = 4
-    _cli_browser._render_frame(state, tc_console)
-    placements_clipped = re.findall(r"\x1b\[(\d+);(\d+)H\x1b_Ga=T,f=100,", state._kitty_overlay)
+    res_clipped = _cli_browser._build_frame_rows(state, tc_console, size=(90, 22))
+    placements_clipped = re.findall(r"\x1b\[(\d+);(\d+)H\x1b_Ga=T,f=100,", res_clipped.kitty_overlay)
     for row_str, _col_str in placements_clipped:
         assert int(row_str) >= 5  # never above body_top_row + 1
 
@@ -6634,7 +6651,8 @@ def test_inline_image_link_mode_focus_and_open_local(tmp_path):
     console = Console(width=120, height=30, force_terminal=True, color_system="truecolor")
 
     # Initial frame registers hydrated inline image header as a focusable link.
-    _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    init_res = _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    state.apply_frame_feedback(init_res.feedback)
     assert len(state._preview_links) == 1
     lnk = state._preview_links[0]
     assert lnk.url == browser_img
@@ -6643,11 +6661,13 @@ def test_inline_image_link_mode_focus_and_open_local(tmp_path):
 
     # Pressing f stays in focus mode after re-render and shows O in footer controls.
     state.handle_key("f")
-    rows_focus, _ = _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    res_focus = _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    state.apply_frame_feedback(res_focus.feedback)
+    rows_focus = res_focus.rows
     assert state.link_mode == "focus"
     assert "[LINKS]" in rows_focus[1]
     assert "Enter/O/y/u/Esc" in rows_focus[-2]
-    rows_wide, _ = _cli_browser._build_frame_rows(state, console, size=(160, 30))
+    rows_wide = _cli_browser._build_frame_rows(state, console, size=(160, 30)).rows
     assert "O local" in rows_wide[-2]
 
     # Pressing O in focus mode stages the image read-only (0o444) and opens it.
@@ -6732,7 +6752,8 @@ def test_link_mode_no_fallback_after_zero_link_render_and_rebuild_on_exit():
 
     # 1. After rendering a 0-link preview, even if underlying raw text has markdown links,
     #    _ensure_preview_links_fallback must NOT override the synced 0-link result.
-    _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    res_zero = _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    state.apply_frame_feedback(res_zero.feedback)
     assert state._preview_links == []
     assert state._preview_links_synced_key == ("item1", False, 1)
     # Force preview text to contain a link without re-rendering first:
@@ -6749,16 +6770,21 @@ def test_link_mode_no_fallback_after_zero_link_render_and_rebuild_on_exit():
     assert state.wide_preview is True
 
     # 3. If links disappear on the next rendered frame, _build_frame_rows exits link mode
-    #    and rebuilds so neither [LINKS] nor yellow border remains in the returned frame.
+    #    and recomputes layout so neither [LINKS] nor yellow border remains in the returned frame.
     current_payload["val"] = _cli_preview.PreviewPayload(mode="markdown", text="No links now.")
-    rows_rebuilt, _ = _cli_browser._build_frame_rows(state, console, size=(120, 30))
-    assert state.link_mode is None
-    assert state.wide_preview is False
+    res_rebuilt = _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    # _build_frame_rows itself is strictly read-only until feedback is applied:
+    assert state.link_mode == "focus"
+    assert state.wide_preview is True
+    rows_rebuilt = res_rebuilt.rows
     assert "[LINKS]" not in rows_rebuilt[1]
     assert "\x1b[33m╭" not in rows_rebuilt[3]
     # Dual-pane restored (both announcements list border and Preview border appear on row 3).
     assert "announcements (1)" in rows_rebuilt[3]
     assert "Preview: Notice" in rows_rebuilt[3]
+    state.apply_frame_feedback(res_rebuilt.feedback)
+    assert state.link_mode is None
+    assert state.wide_preview is False
 
 
 def test_target_change_restores_auto_expanded_wide_preview_before_layout():
@@ -6777,7 +6803,8 @@ def test_target_change_restores_auto_expanded_wide_preview_before_layout():
     )
     console = Console(width=120, height=30, force_terminal=True, color_system="truecolor")
 
-    _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    init_res = _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    state.apply_frame_feedback(init_res.feedback)
     assert state.enter_link_mode("focus") is True
     assert state.wide_preview is True
     assert state._link_auto_expanded is True
@@ -6785,7 +6812,9 @@ def test_target_change_restores_auto_expanded_wide_preview_before_layout():
     # Move cursor to leaf2 and render; frame must already be dual-pane (not wide_preview).
     state.move(1)
     assert state.highlighted is leaf2
-    rows, _ = _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    res = _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    rows = res.rows
+    state.apply_frame_feedback(res.feedback)
     assert state.link_mode is None
     assert state.wide_preview is False
     assert state._link_auto_expanded is False
@@ -6808,17 +6837,104 @@ def test_prepare_frame_and_pure_paint_frame_contract():
     console = Console(width=120, height=30, force_terminal=True, color_system="truecolor")
 
     assert state.enter_link_mode("focus") is True
-    prepared = _cli_browser._prepare_frame(state, console, size=(120, 30))
+    prepared, feedback = _cli_browser._prepare_frame(state, console, size=(120, 30))
     assert prepared.link_mode == "focus"
     assert prepared.wide_preview is True
     assert prepared.preview_border == _cli_browser._THEME.border_active_mode
     with pytest.raises(FrozenInstanceError):
         prepared.link_mode = None  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        feedback.last_term_w = 1  # type: ignore[misc]
 
     painted = _cli_browser._paint_frame(prepared, console)
-    built, sz = _cli_browser._build_frame_rows(state, console, size=(120, 30))
-    assert sz == (120, 30)
-    assert painted == built
+    res = _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    assert res.size == (120, 30)
+    assert painted == res.rows
+
+
+def test_build_frame_rows_is_strictly_read_only_on_state():
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_clipboard import BrowseCopyConfig
+
+    now = [100.0]
+    leaf1 = VfsNode(id="a1", label="First", kind="discussion", preview_loader=lambda: "See https://example.org")
+    leaf2 = VfsNode(id="a2", label="Second", kind="discussion", preview_loader=lambda: "No links")
+    root = VfsNode(id="root", label="announcements", kind="dir", is_dir=True, children_loader=lambda: [leaf1, leaf2])
+    state = BrowserState(
+        root=root,
+        copy_config=BrowseCopyConfig(link_auto_expand=True),
+        _clock=lambda: now[0],
+    )
+    console = Console(width=120, height=20, force_terminal=True, color_system="truecolor")
+
+    # Seed initial state via normal commit.
+    state.current_entries()
+    init = _cli_browser._build_frame_rows(state, console, size=(120, 20))
+    state.apply_frame_feedback(init.feedback)
+    assert state.enter_link_mode("focus") is True
+
+    # Set an expired status, oversized scroll, and move to leaf2 (target change).
+    state.set_status("Transient note", kind="light")
+    now[0] += 10.0  # past _STATUS_LIGHT_TTL
+    state.preview_scroll = 99
+    state.move(1)
+
+    snapshot = (
+        state.status,
+        state.status_set_at,
+        state.link_mode,
+        state.wide_preview,
+        state._link_auto_expanded,
+        state.preview_scroll,
+        state._last_preview_node_id,
+        state._last_term_w,
+        state._last_inner_h,
+        list(state._preview_links),
+        list(state._unique_links),
+        state._preview_links_synced_key,
+        state.frame.cursor,
+        state.frame.scroll,
+        state.frame.anchor_id,
+    )
+
+    res = _cli_browser._build_frame_rows(state, console, size=(100, 18))
+
+    # Zero mutation to state or state.frame during _build_frame_rows.
+    assert (
+        state.status,
+        state.status_set_at,
+        state.link_mode,
+        state.wide_preview,
+        state._link_auto_expanded,
+        state.preview_scroll,
+        state._last_preview_node_id,
+        state._last_term_w,
+        state._last_inner_h,
+        list(state._preview_links),
+        list(state._unique_links),
+        state._preview_links_synced_key,
+        state.frame.cursor,
+        state.frame.scroll,
+        state.frame.anchor_id,
+    ) == snapshot
+
+    # Rendered output already reflects reconciled state (no stale note, no [LINKS], dual-pane).
+    assert "Transient note" not in res.rows[-2]
+    assert "[LINKS]" not in res.rows[1]
+    assert "announcements (2)" in res.rows[3]
+
+    # Applying feedback commits every reconciled field cleanly.
+    state.apply_frame_feedback(res.feedback)
+    assert state.status == ""
+    assert state.link_mode is None
+    assert state.wide_preview is False
+    assert state._link_auto_expanded is False
+    assert state._last_preview_node_id == "a2"
+    assert state._last_term_w == 100
+    assert state.preview_scroll == 0
+    assert state._preview_links_synced_key == ("a2", False, 1)
 
 
 

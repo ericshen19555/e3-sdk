@@ -437,7 +437,8 @@ def test_tui_header_renders_update_badge() -> None:
     state = _cli_browser.BrowserState(root=root, update_notice="[update: e3 update]")
     if _cli_browser.HAS_RICH:
         console = _cli_browser.Console(markup=False, highlight=False, force_terminal=False)
-        rows, _sz = _cli_browser._build_frame_rows(state, console, size=(90, 24))
+        res = _cli_browser._build_frame_rows(state, console, size=(90, 24))
+        rows = res.rows
         assert "[update: e3 update]" in rows[1]
-        narrow_rows, _ = _cli_browser._build_frame_rows(state, console, size=(48, 24))
+        narrow_rows = _cli_browser._build_frame_rows(state, console, size=(48, 24)).rows
         assert "[update: e3 update]" not in narrow_rows[1]

@@ -687,7 +687,8 @@ def test_overview_left_pane_highlights_upcoming_metadata_yellow():
     )
     state = BrowserState(root=ov)
     console = Console(width=100, height=20, force_terminal=True, color_system="truecolor")
-    rows, _ = _build_frame_rows(state, console, size=(100, 20))
+    res = _build_frame_rows(state, console, size=(100, 20))
+    rows = res.rows
     up_row = next(r for r in rows if "Due Soon" in r and "Preview:" not in r)
     rec_row = next(r for r in rows if "Past Post" in r and "Preview:" not in r)
     assert "\x1b[33m" in up_row
@@ -696,7 +697,8 @@ def test_overview_left_pane_highlights_upcoming_metadata_yellow():
 
     # Also verify non-current upcoming row stays yellow
     state.move(1)
-    rows_after, _ = _build_frame_rows(state, console, size=(100, 20))
+    res_after = _build_frame_rows(state, console, size=(100, 20))
+    rows_after = res_after.rows
     up_row_inactive = next(r for r in rows_after if "Due Soon" in r and "Preview:" not in r)
     assert "\x1b[33m" in up_row_inactive
 
@@ -1549,7 +1551,8 @@ def test_locate_from_overview_grade_batch_subtree_and_root_domains():
 
     # Verify non-cursor highlighted row renders yellow bullet marker `•`
     console = Console(force_terminal=True, color_system="truecolor", width=100, markup=False, highlight=False)
-    rows, _ = _build_frame_rows(st_hl, console, size=(100, 20))
+    res = _build_frame_rows(st_hl, console, size=(100, 20))
+    rows = res.rows
     hw_row = next(r for r in rows if "HW 2" in r)
     assert "•" in hw_row
     assert "\x1b[1;33m" in hw_row or "\x1b[33m" in hw_row

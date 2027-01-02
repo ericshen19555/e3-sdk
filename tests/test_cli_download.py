@@ -422,9 +422,10 @@ def test_browser_state_confirm_and_downloads_overlays(tmp_path: Path) -> None:
     # Frame compositor renders confirm overlay cleanly and hides kitty overlay
     console = Console(width=100, height=24, force_terminal=True, color_system=None)
     state.download_confirm = confirm
-    rows, sz = _build_frame_rows(state, console, size=(100, 24))
+    res = _build_frame_rows(state, console, size=(100, 24))
+    rows, sz = res.rows, res.size
     assert sz == (100, 24)
-    assert state._kitty_overlay == ""
+    assert res.kitty_overlay == ""
     assert any("Download Confirmation" in r for r in rows)
 
 
