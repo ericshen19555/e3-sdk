@@ -575,7 +575,7 @@ def test_login_captures_private_token_and_get_autologin_url():
 
     class FakeSession:
         def post(self, url: str, data: Any = None, headers: Any = None, timeout: float | None = None):
-            calls.append((url, {"data": data}, timeout))
+            calls.append((url, {"data": data, "headers": headers}, timeout))
             if url.endswith("login/token.php"):
                 return FakeResp({"token": "TOK_MAIN", "privatetoken": "PRIV_SECRET_999"})
             if "wsfunction=core_webservice_get_site_info" in url:
@@ -623,6 +623,27 @@ def test_login_captures_private_token_and_get_autologin_url():
     assert qs["urltogo"] == [target]
     assert client.timeout == 60.0
     assert calls[-1][2] == 3.0
+    assert "MoodleMobile" in (calls[-1][1]["headers"] or {}).get("User-Agent", "")
+
+    # Caller-supplied User-Agent already containing MoodleMobile is preserved.
+    custom_ua = "CustomApp/1.0 MoodleMobile/4.5"
+    custom_calls: list[dict[str, str]] = []
+
+    class CustomUaSession(FakeSession):
+        def post(self, url: str, data: Any = None, headers: Any = None, timeout: float | None = None):
+            if "wsfunction=tool_mobile_get_autologin_key" in url:
+                custom_calls.append(dict(headers or {}))
+            return super().post(url, data=data, headers=headers, timeout=timeout)
+
+    ua_client = MoodleClient(
+        "https://e3p.nycu.edu.tw",
+        token="T",
+        private_token="P",
+        user_agent=custom_ua,
+        session=CustomUaSession(),  # type: ignore[arg-type]
+    )
+    ua_client.get_autologin_url(target, user_id=7)
+    assert custom_calls[-1].get("User-Agent") == custom_ua
 
     # Cross-origin autologinurl returned by server falls back to default same-site path.
     class EvilResp(FakeResp):

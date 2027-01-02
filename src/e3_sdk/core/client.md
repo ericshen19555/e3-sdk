@@ -23,3 +23,4 @@ Adapted from EM3 commit `bca683c05101d1ab11494aab4adf8e5e6ba99d2d`:
 - Without a token (or with an expired token), `/webservice/pluginfile.php` returns HTTP `200` with a JSON body (`missingparam` / `invalidtoken`) instead of `401`/`403`; `download_stream()` and `fetch_bytes()` sniff `Content-Type` and leading `{` bytes before saving.
 - `tool_mobile_call_external_functions` expects each request's `arguments` field as a JSON-encoded string, with `settingfilter=1` and `settingfileurl=1`.
 - Error objects inside `tool_mobile_call_external_functions` responses arrive with `error: true` and `exception` as a JSON string (or dict/plain text).
+- `tool_mobile_get_autologin_key` checks `core_useragent::is_moodle_app()` and rejects requests lacking `MoodleMobile` in `User-Agent` with `errorcode=apprequired`; `get_autologin_url()` supplies `Mozilla/5.0 MoodleMobile` when `self.user_agent` does not already include `MoodleMobile`.

@@ -47,6 +47,7 @@ _JSON_SNIFF_LIMIT = 65536
 _TOKEN_QUERY_RE = re.compile(r"([?&](?:ws|private)?token=)[^&\s'\"<>]+", re.IGNORECASE)
 _AUTOLOGIN_WSFUNCTION = "tool_mobile_get_autologin_key"
 _AUTOLOGIN_PATH = "admin/tool/mobile/autologin.php"
+_MOODLE_APP_USER_AGENT = "Mozilla/5.0 MoodleMobile"
 
 
 def _redact_token(
@@ -282,6 +283,7 @@ class MoodleClient:
         params: Mapping[str, Any] | None = None,
         *,
         timeout: float | None = None,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> Any:
         if not self.token:
             raise AuthError("Not authenticated: missing Moodle token.", errorcode="notloggedin")
@@ -292,13 +294,16 @@ class MoodleClient:
         payload["moodlewsrestformat"] = "json"
         body = urlencode_moodle_params(payload)
         req_timeout = self.timeout if timeout is None else timeout
+        req_headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        if extra_headers:
+            req_headers.update(extra_headers)
 
         endpoint = f"{join_site_url(self.base_url, 'webservice/rest/server.php')}?wsfunction={wsfunction}"
         try:
             response = self._get_session().post(
                 endpoint,
                 data=body,
-                headers=self._headers({"Content-Type": "application/x-www-form-urlencoded"}),
+                headers=self._headers(req_headers),
                 timeout=req_timeout,
             )
         except requests.RequestException as exc:
@@ -601,10 +606,15 @@ class MoodleClient:
         else:
             uid = int(user_id)
 
+        extra_headers: dict[str, str] | None = None
+        if not (self.user_agent and "MoodleMobile" in self.user_agent):
+            extra_headers = {"User-Agent": _MOODLE_APP_USER_AGENT}
+
         result = self._call_unchecked(
             _AUTOLOGIN_WSFUNCTION,
             {"privatetoken": pt},
             timeout=timeout,
+            extra_headers=extra_headers,
         )
         if not isinstance(result, dict):
             raise MoodleError(
