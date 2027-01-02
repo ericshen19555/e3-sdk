@@ -5888,3 +5888,403 @@ def test_read_key_decodes_ctrl_d_ctrl_u_and_home_end():
         os.close(r_fd)
         os.close(w_fd)
 
+
+def _make_test_png(width: int, height: int, rgb: tuple[int, int, int] = (40, 160, 220)) -> bytes:
+    import struct
+    import zlib
+
+    def chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    raw = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+def test_standalone_image_preview_halfblock_and_kitty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_preview import PreviewPayload, TerminalCapabilities, inspect_image_basic
+
+    png_bytes = _make_test_png(20, 10)
+    img_path = tmp_path / "photo.png"
+    img_path.write_bytes(png_bytes)
+    img_meta = inspect_image_basic(png_bytes, "photo.png")
+    payload = PreviewPayload(
+        text="# photo.png\n\n- Format: PNG\n- Dimensions: 20x10",
+        mode="image",
+        badge="IMG 20x10",
+        image_path=img_path,
+        image_meta=img_meta,
+    )
+    node = VfsNode(
+        id="img1",
+        label="photo.png",
+        kind="file",
+        rel_path="photo.png",
+        preview_loader=lambda: payload.text,
+    )
+    root = VfsNode(
+        id="root",
+        label="root",
+        kind="root",
+        rel_path="",
+        is_dir=True,
+        children_loader=lambda: [node],
+    )
+
+    class _StaticImgLoader:
+        def __init__(self, caps: TerminalCapabilities) -> None:
+            self._caps = caps
+
+        def get_children_state(self, n):
+            return ("ready", [node], None)
+
+        def get_preview_state(self, n):
+            return ("ready", payload.text)
+
+        def get_preview_payload(self, n):
+            return payload if n.id == "img1" else None
+
+        def schedule_preload(self, reqs):
+            pass
+
+    monkeypatch.setattr(
+        _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((90, 24))
+    )
+    hb_caps = TerminalCapabilities(
+        color_system="truecolor",
+        no_color=False,
+        kitty_graphics=False,
+        has_pdftoppm=False,
+        has_pdftotext=False,
+        has_pdfinfo=False,
+        has_mutool=False,
+        has_chafa=False,
+    )
+    tc_console = Console(width=90, height=24, force_terminal=True, color_system="truecolor")
+    state_hb = BrowserState(root=root, loader=_StaticImgLoader(hb_caps))  # type: ignore[arg-type]
+    hb_frame = _cli_browser._render_frame(state_hb, tc_console)
+    assert "IMG 20x10 · halfblock" in hb_frame
+    assert "▀" in hb_frame
+    _assert_frame_borders(_apply_ansi_to_grid(hb_frame, 90, 24), 90, 24, dual=True)
+
+    # Kitty mode emits APC placement AND halfblock fallback
+    kitty_caps = TerminalCapabilities(
+        color_system="truecolor",
+        no_color=False,
+        kitty_graphics=True,
+        has_pdftoppm=False,
+        has_pdftotext=False,
+        has_pdfinfo=False,
+        has_mutool=False,
+        has_chafa=False,
+    )
+    state_k = BrowserState(root=root, loader=_StaticImgLoader(kitty_caps))  # type: ignore[arg-type]
+    k_frame = _cli_browser._render_frame(state_k, tc_console)
+    assert "\x1b_Ga=T,f=100," in state_k._kitty_overlay
+    assert "▀" in k_frame  # fallback pixels remain underneath
+
+    # Raw mode suppresses image visualization
+    state_k.raw_preview = True
+    raw_frame = _cli_browser._render_frame(state_k, tc_console)
+    assert state_k._kitty_overlay == ""
+    assert "[RAW]" in raw_frame
+
+
+def test_markdown_inline_images_scroll_clipping_and_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import re
+
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_preview import PreviewPayload, TerminalCapabilities, inspect_image_basic
+
+    png_bytes = _make_test_png(16, 8, rgb=(220, 80, 40))
+    img_path = tmp_path / "diag.png"
+    img_path.write_bytes(png_bytes)
+    img_meta = inspect_image_basic(png_bytes, "diag.png")
+    url1 = "https://e3.example/img1.png"
+    url2 = "https://e3.example/img2.png"
+    md_text = "\n".join(
+        [
+            "# Notes",
+            "",
+            f"![First]({url1})",
+            "",
+            "Middle paragraph",
+            "",
+            f"![Second]({url2})",
+            "",
+            "See [Course Home](https://e3.example/course).",
+        ]
+    )
+    payload = PreviewPayload(
+        text=md_text,
+        mode="markdown",
+        badge="md",
+        inline_images={url1: img_path, url2: img_path},
+        inline_image_meta={url1: img_meta, url2: img_meta},
+    )
+    node = VfsNode(
+        id="md1",
+        label="notes.md",
+        kind="file",
+        rel_path="notes.md",
+        preview_loader=lambda: md_text,
+    )
+    root = VfsNode(
+        id="root",
+        label="root",
+        kind="root",
+        rel_path="",
+        is_dir=True,
+        children_loader=lambda: [node],
+    )
+
+    class _StaticMdLoader:
+        def __init__(self, caps: TerminalCapabilities) -> None:
+            self._caps = caps
+
+        def get_children_state(self, n):
+            return ("ready", [node], None)
+
+        def get_preview_state(self, n):
+            return ("ready", md_text)
+
+        def get_preview_payload(self, n):
+            return payload if n.id == "md1" else None
+
+        def schedule_preload(self, reqs):
+            pass
+
+    monkeypatch.setattr(
+        _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((90, 22))
+    )
+    kitty_caps = TerminalCapabilities(
+        color_system="truecolor",
+        no_color=False,
+        kitty_graphics=True,
+        has_pdftoppm=False,
+        has_pdftotext=False,
+        has_pdfinfo=False,
+        has_mutool=False,
+        has_chafa=False,
+    )
+    tc_console = Console(width=90, height=22, force_terminal=True, color_system="truecolor")
+    state = BrowserState(root=root, loader=_StaticMdLoader(kitty_caps))  # type: ignore[arg-type]
+    frame0 = _cli_browser._render_frame(state, tc_console)
+    assert "2 img" in frame0
+    assert "▀" in frame0
+    # At scroll=0, first image is fully visible -> Kitty placement emitted
+    placements_0 = re.findall(r"\x1b\[(\d+);(\d+)H\x1b_Ga=T,f=100,", state._kitty_overlay)
+    assert len(placements_0) >= 1
+    first_row_0 = int(placements_0[0][0])
+
+    # Link after inline images must have offset > 4 (shifted past image block rows)
+    assert state._preview_links
+    course_link = next(lnk for lnk in state._preview_links if "e3.example/course" in lnk.url)
+    assert course_link.line > 10
+
+    # Scroll down by 1 -> placement screen row shifts up by 1 (or gets clipped cleanly)
+    state.preview_scroll = 1
+    _cli_browser._render_frame(state, tc_console)
+    placements_1 = re.findall(r"\x1b\[(\d+);(\d+)H\x1b_Ga=T,f=100,", state._kitty_overlay)
+    if placements_1:
+        assert int(placements_1[0][0]) == first_row_0 - 1
+
+    # Partial clip of top image (scroll past its caption + 1 row) omits top image from Kitty overlay
+    state.preview_scroll = 4
+    _cli_browser._render_frame(state, tc_console)
+    placements_clipped = re.findall(r"\x1b\[(\d+);(\d+)H\x1b_Ga=T,f=100,", state._kitty_overlay)
+    for row_str, _col_str in placements_clipped:
+        assert int(row_str) >= 5  # never above body_top_row + 1
+
+
+def test_async_loader_progressively_hydrates_markdown_inline_images() -> None:
+    import time
+
+    from e3_sdk._cli_browser import _AsyncVfsLoader
+    from e3_sdk._cli_preview import TerminalCapabilities
+
+    png_bytes = _make_test_png(10, 6)
+    img_url = "https://e3.nycu.edu.tw/pluginfile.php/1/mod_page/content/0/chart.png"
+    md_text = f"# Report\n\n![Chart]({img_url})\n"
+
+    class _SlowImageClient:
+        base_url = "https://e3.nycu.edu.tw"
+
+        def fetch_bytes(self, url: str, *, max_bytes: int | None = None) -> bytes:
+            assert url == img_url
+            return png_bytes
+
+    caps = TerminalCapabilities(
+        color_system="truecolor",
+        no_color=False,
+        kitty_graphics=False,
+        has_pdftoppm=False,
+        has_pdftotext=False,
+        has_pdfinfo=False,
+        has_mutool=False,
+        has_chafa=False,
+    )
+    node = VfsNode(
+        id="page1",
+        label="report.md",
+        kind="page",
+        rel_path="report.md",
+        preview_loader=lambda: md_text,
+    )
+    loader = _AsyncVfsLoader(client=_SlowImageClient(), caps=caps, preview_debounce=0.0)
+    try:
+        loader.request_preview(node)
+        deadline = time.monotonic() + 3.0
+        hydrated = False
+        while time.monotonic() < deadline:
+            payload = loader.get_preview_payload(node)
+            if payload is not None and img_url in payload.inline_images:
+                hydrated = True
+                break
+            time.sleep(0.02)
+        assert hydrated is True
+        payload = loader.get_preview_payload(node)
+        assert payload is not None
+        assert payload.inline_images[img_url].exists()
+        assert payload.inline_image_meta[img_url]["dimensions"] == "10x6"
+    finally:
+        loader.close()
+
+
+def test_preview_chrome_media_headers_and_status_styles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_preview import PreviewPayload, TerminalCapabilities, inspect_image_basic
+
+    monkeypatch.setattr(
+        _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((90, 22))
+    )
+    tc_console = Console(width=90, height=22, force_terminal=True, color_system="truecolor")
+
+    # 1. Media header helper emits ruled dim + cyan [IMG] / [PDF p.1/3]
+    img_hdr = _cli_browser._format_preview_media_header("IMG", "photo.png · 20x10 · halfblock", 48, tc_console)
+    assert "\x1b[2m── \x1b[0m" in img_hdr
+    assert "\x1b[36m[IMG]\x1b[0m" in img_hdr
+    assert "\x1b[2m photo.png · 20x10 · halfblock\x1b[0m" in img_hdr
+
+    pdf_hdr = _cli_browser._format_preview_media_header("PDF p.1/3", "halfblock · [/] page, m raw", 48, tc_console)
+    assert "\x1b[36m[PDF p.1/3]\x1b[0m" in pdf_hdr
+    assert "\x1b[2m── \x1b[0m" in pdf_hdr
+
+    # Verify standalone image frame uses styled header
+    png_bytes = _make_test_png(20, 10)
+    img_path = tmp_path / "photo.png"
+    img_path.write_bytes(png_bytes)
+    img_payload = PreviewPayload(
+        text="# photo.png",
+        mode="image",
+        badge="IMG 20x10",
+        image_path=img_path,
+        image_meta=inspect_image_basic(png_bytes, "photo.png"),
+    )
+    img_node = VfsNode(id="img1", label="photo.png", kind="file", rel_path="photo.png", preview_loader=lambda: "# photo.png")
+    root = VfsNode(id="root", label="root", kind="root", rel_path="", is_dir=True, children_loader=lambda: [img_node])
+    caps = TerminalCapabilities(
+        color_system="truecolor",
+        no_color=False,
+        kitty_graphics=False,
+        has_pdftoppm=False,
+        has_pdftotext=False,
+        has_pdfinfo=False,
+        has_mutool=False,
+        has_chafa=False,
+    )
+
+    class _StatusLoader:
+        def __init__(self, mode: str) -> None:
+            self._caps = caps
+            self._mode = mode
+
+        def get_children_state(self, n):
+            return ("ready", [img_node], None)
+
+        def get_preview_state(self, n):
+            if self._mode == "loading":
+                return ("loading", "")
+            if self._mode == "error":
+                return ("error", "Preview unavailable: network timeout")
+            return ("ready", img_payload.text)
+
+        def get_preview_payload(self, n):
+            return img_payload if self._mode == "image" and n.id == "img1" else None
+
+        def schedule_preload(self, reqs):
+            pass
+
+    state_img = BrowserState(root=root, loader=_StatusLoader("image"))  # type: ignore[arg-type]
+    frame_img = _cli_browser._render_frame(state_img, tc_console)
+    assert "\x1b[36m[IMG]\x1b[0m" in frame_img
+    assert "\x1b[2m── \x1b[0m" in frame_img
+
+    # 2. PDF frame uses styled [PDF p.1/3] header
+    pdf_path = tmp_path / "doc.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n1 0 obj<</Type/Page>>endobj\n")
+    pdf_payload = PreviewPayload(text="# doc.pdf", mode="pdf", badge="PDF 3p", pdf_path=pdf_path, pdf_pages=3)
+    pdf_caps = TerminalCapabilities(
+        color_system="truecolor",
+        no_color=False,
+        kitty_graphics=False,
+        has_pdftoppm=True,
+        has_pdftotext=False,
+        has_pdfinfo=False,
+        has_mutool=False,
+        has_chafa=False,
+    )
+    monkeypatch.setattr(
+        _cli_browser, "render_pdf_page_halfblock", lambda *a, **kw: ["\x1b[38;2;1;2;3;48;2;4;5;6m▀\x1b[0m"]
+    )
+
+    class _PdfStyleLoader:
+        _caps = pdf_caps
+
+        def get_children_state(self, n):
+            return ("ready", [img_node], None)
+
+        def get_preview_state(self, n):
+            return ("ready", pdf_payload.text)
+
+        def get_preview_payload(self, n):
+            return pdf_payload
+
+        def schedule_preload(self, reqs):
+            pass
+
+    state_pdf = BrowserState(root=root, loader=_PdfStyleLoader())  # type: ignore[arg-type]
+    frame_pdf = _cli_browser._render_frame(state_pdf, tc_console)
+    assert "\x1b[36m[PDF p.1/3]\x1b[0m" in frame_pdf
+    assert "\x1b[2m── \x1b[0m" in frame_pdf
+
+    # 3. Right-pane loading renders in cyan
+    state_load = BrowserState(root=root, loader=_StatusLoader("loading"))  # type: ignore[arg-type]
+    frame_load = _cli_browser._render_frame(state_load, tc_console)
+    assert "\x1b[36m" in frame_load and "Loading preview..." in frame_load
+
+    # 4. Right-pane Preview unavailable renders in bold red
+    state_err = BrowserState(root=root, loader=_StatusLoader("error"))  # type: ignore[arg-type]
+    frame_err = _cli_browser._render_frame(state_err, tc_console)
+    assert "\x1b[1;31mPreview unavailable: network timeout\x1b[0m" in frame_err
+
+

@@ -93,6 +93,10 @@ class CliTheme:
     md_h6: str = "dim italic"
     syntax_theme: str = "ansi_dark"
 
+    # Preview chrome
+    preview_media_tag: str = "cyan"
+    preview_media_meta: str = "dim"
+
     # CLI tables & panels
     table_header: str = "bold cyan"
     panel_border: str = "cyan"

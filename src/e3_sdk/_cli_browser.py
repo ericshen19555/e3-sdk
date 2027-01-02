@@ -69,15 +69,22 @@ from e3_sdk._cli_preview import (
     PreviewPayload,
     PreviewTempCache,
     TerminalCapabilities,
+    detect_image_preview_level,
     detect_pdf_preview_level,
     detect_syntax_lexer,
     detect_terminal_capabilities,
     encode_kitty_graphics,
+    extract_markdown_image_urls,
+    fetch_markdown_inline_images,
+    fit_image_cells,
     is_pdf_filename,
     is_text_previewable,
     load_remote_file_preview,
+    render_image_halfblock,
+    render_image_png,
     render_pdf_page_halfblock,
     render_pdf_page_png,
+    split_markdown_inline_images,
 )
 from e3_sdk._cli_prompt import is_subsequence
 from e3_sdk._cli_theme import DEFAULT_THEME as _THEME
@@ -177,6 +184,16 @@ class _PendingCopyConfirm:
     staged_bytes: bytes | None = None
     nodes: tuple[VfsNode, ...] = ()
     staged_bytes_map: tuple[tuple[str, bytes], ...] = ()
+
+
+@dataclass(frozen=True)
+class _KittyPlacement:
+    """Deferred Kitty Graphics Protocol placement tied to preview line coordinates."""
+
+    png_bytes: bytes
+    abs_start_line: int
+    cols: int
+    rows: int
 
 
 @dataclass(frozen=True)
@@ -935,6 +952,60 @@ class _AsyncVfsLoader:
                     self._mark_dirty()
                 self._preload_cond.notify()
 
+            # Stage 2: progressively hydrate inline images referenced in Markdown previews.
+            if (
+                err is None
+                and not is_dir_preview
+                and self._client is not None
+                and (payload is None or payload.mode == "markdown")
+                and detect_image_preview_level(self._caps) != "basic"
+                and text
+            ):
+                img_urls = extract_markdown_image_urls(text)
+                if img_urls:
+                    cached_imgs: dict[str, Path] = {}
+                    for img_url in img_urls:
+                        existing = self._temp_cache.get_existing(f"img:{img_url}")
+                        if existing is not None:
+                            cached_imgs[img_url] = existing
+                    if cached_imgs:
+                        base_badge = payload.badge if payload is not None else ""
+                        with self._lock:
+                            if not self._stopped and self._prev_versions.get(node.id, 0) == version:
+                                self._prev_payloads[node.id] = PreviewPayload(
+                                    text=text,
+                                    mode="markdown",
+                                    badge=base_badge,
+                                    inline_images=dict(cached_imgs),
+                                )
+                                self._mark_dirty()
+                    needs_fetch = refresh or len(cached_imgs) < len(img_urls)
+                    if needs_fetch:
+                        base_url = str(getattr(self._client, "base_url", "") or "")
+                        def _should_continue(_nid: str = node.id, _ver: int = version) -> bool:
+                            return not self._stopped and self._prev_versions.get(_nid, 0) == _ver
+
+                        inline_imgs, inline_metas = fetch_markdown_inline_images(
+                            self._client,
+                            text,
+                            temp_cache=self._temp_cache,
+                            base_url=base_url,
+                            refresh=refresh,
+                            should_continue=_should_continue,
+                        )
+                        if inline_imgs:
+                            base_badge = payload.badge if payload is not None else ""
+                            with self._lock:
+                                if not self._stopped and self._prev_versions.get(node.id, 0) == version:
+                                    self._prev_payloads[node.id] = PreviewPayload(
+                                        text=text,
+                                        mode="markdown",
+                                        badge=base_badge,
+                                        inline_images=inline_imgs,
+                                        inline_image_meta=inline_metas,
+                                    )
+                                    self._mark_dirty()
+
     def _preload_worker(self) -> None:
         while True:
             with self._preload_cond:
@@ -1577,6 +1648,12 @@ class BrowserState:
         default_factory=OrderedDict, repr=False
     )
     _pdf_png_cache: OrderedDict[tuple[str, int, int], bytes] = field(
+        default_factory=OrderedDict, repr=False
+    )
+    _image_render_cache: OrderedDict[tuple[str, str, int, int, str | None, bool], list[str]] = field(
+        default_factory=OrderedDict, repr=False
+    )
+    _image_png_cache: OrderedDict[tuple[str, int], bytes] = field(
         default_factory=OrderedDict, repr=False
     )
     _kitty_overlay: str = field(default="", repr=False)
@@ -4211,6 +4288,129 @@ def _compute_pane_widths(
     return left_w, right_w
 
 
+def _format_preview_media_header(
+    tag: str,
+    meta: str,
+    width: int,
+    console: Console,
+) -> str:
+    """Render a ruled media chrome header: ``── [tag] meta ───``."""
+    lead = "── "
+    tag_txt = f"[{tag}]"
+    lead_w = _display_width(lead)
+    tag_w = _display_width(tag_txt)
+    if width <= lead_w + tag_w:
+        return _style_str(_truncate_cells(tag_txt, max(1, width)), _THEME.preview_media_tag, console)
+
+    meta_clean = meta.strip()
+    rem_after_tag = width - lead_w - tag_w
+    meta_part = ""
+    meta_w = 0
+    if meta_clean and rem_after_tag >= 2:
+        meta_truncated = _truncate_cells(meta_clean, rem_after_tag - 1)
+        meta_part = f" {meta_truncated}"
+        meta_w = _display_width(meta_part)
+
+    rem_w = width - lead_w - tag_w - meta_w
+    tail = (" " + ("─" * (rem_w - 1))) if rem_w >= 2 else ""
+    return (
+        _style_str(lead, _THEME.preview_media_meta, console)
+        + _style_str(tag_txt, _THEME.preview_media_tag, console)
+        + (_style_str(meta_part, _THEME.preview_media_meta, console) if meta_part else "")
+        + (_style_str(tail, _THEME.preview_media_meta, console) if tail else "")
+    )
+
+
+def _build_image_visual_block(
+    image_path: Path,
+    meta: Mapping[str, str],
+    *,
+    label: str,
+    max_cols: int,
+    max_rows: int,
+    caps: TerminalCapabilities,
+    state: BrowserState,
+    console: Console,
+) -> tuple[list[str], _KittyPlacement | None]:
+    """Build caption + ANSI image rows and an optional Kitty placement."""
+    level = detect_image_preview_level(caps)
+    dims = meta.get("dimensions", "")
+    caption_parts: list[str] = []
+    if label:
+        caption_parts.append(label)
+    if dims:
+        caption_parts.append(dims)
+    caption_parts.append(level)
+    caption = _format_preview_media_header("IMG", " · ".join(caption_parts), max_cols, console)
+    if level == "basic":
+        return ([caption], None)
+
+    w_raw = meta.get("width", "")
+    h_raw = meta.get("height", "")
+    img_w = int(w_raw) if w_raw.isdigit() else 0
+    img_h = int(h_raw) if h_raw.isdigit() else 0
+
+    def _get_halfblock() -> list[str] | None:
+        hb_level = "chafa" if caps.has_chafa else "halfblock"
+        hb_key = (
+            str(image_path),
+            hb_level,
+            max_cols,
+            max_rows,
+            console.color_system,
+            console.no_color,
+        )
+        if hb_key in state._image_render_cache:
+            state._image_render_cache.move_to_end(hb_key)
+            return state._image_render_cache[hb_key]
+        rendered = render_image_halfblock(
+            image_path, max_cols=max_cols, max_rows=max_rows, caps=caps
+        )
+        if rendered:
+            state._image_render_cache[hb_key] = rendered
+            while len(state._image_render_cache) > _PREVIEW_CACHE_MAX:
+                state._image_render_cache.popitem(last=False)
+        return rendered
+
+    if level == "kitty":
+        max_px = max(240, max_cols * 12)
+        png_key = (str(image_path), max_px)
+        if png_key in state._image_png_cache:
+            state._image_png_cache.move_to_end(png_key)
+            png_bytes: bytes | None = state._image_png_cache[png_key]
+        else:
+            png_bytes = render_image_png(image_path, max_px=max_px, caps=caps)
+            if png_bytes:
+                state._image_png_cache[png_key] = png_bytes
+                while len(state._image_png_cache) > 16:
+                    state._image_png_cache.popitem(last=False)
+        if png_bytes:
+            if img_w > 0 and img_h > 0:
+                p_cols, p_rows = fit_image_cells(img_w, img_h, max_cols=max_cols, max_rows=max_rows)
+            else:
+                p_cols, p_rows = max_cols, min(max_rows, max(4, max_cols // 4))
+            fallback_rows = _get_halfblock()
+            if fallback_rows:
+                # Pad/trim fallback lines to exact placement height so borders stay stable.
+                body_rows = list(fallback_rows[:p_rows])
+                while len(body_rows) < p_rows:
+                    body_rows.append("")
+            else:
+                body_rows = [""] * p_rows
+            placement = _KittyPlacement(
+                png_bytes=png_bytes,
+                abs_start_line=1,  # relative to start of this block (after caption line)
+                cols=p_cols,
+                rows=p_rows,
+            )
+            return ([caption, *body_rows], placement)
+
+    hb_rows = _get_halfblock()
+    if hb_rows:
+        return ([caption, *hb_rows], None)
+    return ([caption], None)
+
+
 def _build_frame_rows(
     state: BrowserState,
     console: Console,
@@ -4415,6 +4615,10 @@ def _build_frame_rows(
             text_lines_for_render: list[str] | None = None
             prefix_lines_for_render: list[str] | None = None
             suffix_lines_for_render: list[str] | None = None
+            mixed_lines_for_render: list[tuple[str, Any]] | None = None
+            kitty_placements: list[_KittyPlacement] = []
+            last_vis_start = 0
+            last_vis_end = 0
 
             def _apply_focus_and_hints(
                 all_lines_count: int,
@@ -4423,8 +4627,9 @@ def _build_frame_rows(
                 text_lines: list[str] | None = None,
                 prefix_lines: list[str] | None = None,
                 suffix_lines: list[str] | None = None,
+                mixed_lines: list[tuple[str, Any]] | None = None,
             ) -> list[str]:
-                nonlocal total_lines, max_scroll
+                nonlocal total_lines, max_scroll, last_vis_start, last_vis_end
                 total_lines = all_lines_count
                 max_scroll = max(0, total_lines - inner_h)
                 state._last_preview_max_scroll = max_scroll
@@ -4444,6 +4649,8 @@ def _build_frame_rows(
                         state.preview_scroll = max_scroll
                     vis_start = state.preview_scroll
                 vis_end = vis_start + inner_h
+                last_vis_start = vis_start
+                last_vis_end = vis_end
 
                 hint_map: dict[int, dict[int, tuple[str, bool]]] = {}
                 focused: _PreviewLink | None = None
@@ -4467,7 +4674,21 @@ def _build_frame_rows(
                 p_len = len(prefix_lines) if prefix_lines else 0
                 out_vis: list[str] = []
                 for abs_i in range(vis_start, min(vis_end, total_lines)):
-                    if prefix_lines is not None and abs_i < p_len:
+                    if mixed_lines is not None and abs_i < len(mixed_lines):
+                        m_kind, m_val = mixed_lines[abs_i]
+                        if m_kind == "seg":
+                            out_vis.append(
+                                _render_segment_line_with_links(
+                                    m_val,
+                                    console,
+                                    line_idx=abs_i,
+                                    focused_link=focused,
+                                    hint_overlays=hint_map.get(abs_i),
+                                )
+                            )
+                        else:
+                            out_vis.append(str(m_val))
+                    elif prefix_lines is not None and abs_i < p_len:
                         out_vis.append(prefix_lines[abs_i])
                     elif seg_lines is not None and (abs_i - p_len) < len(seg_lines):
                         out_vis.append(
@@ -4509,18 +4730,11 @@ def _build_frame_rows(
             if not state.raw_preview:
                 dir_children = state.current_preview_dir_children()
                 if loading_preview:
-                    try:
-                        seg_lines_for_render = _render_markdown_lines(
-                            preview_text,
-                            preview_content_w,
-                            console,
-                            state._preview_render_cache,
-                            base_url=state.base_url,
-                        )
-                        extracted_links = _extract_links_from_segment_lines(seg_lines_for_render)
-                    except Exception:
-                        text_lines_for_render = _wrap_visual_lines(preview_text, preview_content_w)
-                        extracted_links = _extract_links_from_text_lines(text_lines_for_render)
+                    text_lines_for_render = [
+                        _style_str(line, _THEME.status_info, console)
+                        for line in _wrap_visual_lines(preview_text, preview_content_w)
+                    ]
+                    extracted_links = []
                 elif (
                     dir_children is not None
                     and not preview_text.startswith("Preview unavailable:")
@@ -4546,6 +4760,51 @@ def _build_frame_rows(
                         extracted_links = _extract_links_from_segment_lines(header_segs)
                     else:
                         text_lines_for_render = body_dir_lines
+                elif payload is not None and payload.mode == "image" and payload.image_path is not None:
+                    caps = (
+                        state.loader._caps
+                        if state.loader is not None and hasattr(state.loader, "_caps")
+                        else detect_terminal_capabilities(console)
+                    )
+                    img_level = detect_image_preview_level(caps)
+                    dims = payload.image_meta.get("dimensions", "")
+                    title_badge = f" [IMG {dims} · {img_level}]" if dims else f" [IMG · {img_level}]"
+                    img_rows_h = min(max(6, inner_h - 4), 24)
+                    vis_lines, placement = _build_image_visual_block(
+                        payload.image_path,
+                        payload.image_meta,
+                        label=target.label,
+                        max_cols=preview_content_w,
+                        max_rows=img_rows_h,
+                        caps=caps,
+                        state=state,
+                        console=console,
+                    )
+                    prefix_lines_for_render = [*vis_lines, ""]
+                    if placement is not None:
+                        kitty_placements.append(placement)
+                    try:
+                        img_segs: list[list[Any]] | None = _render_markdown_lines(
+                            payload.text,
+                            preview_content_w,
+                            console,
+                            state._preview_render_cache,
+                            base_url=state.base_url,
+                        )
+                        img_text_fallback: list[str] | None = None
+                    except Exception:
+                        img_segs = None
+                        img_text_fallback = _wrap_visual_lines(payload.text, preview_content_w)
+                    if img_segs is not None:
+                        seg_lines_for_render = img_segs
+                        extracted_links = _extract_links_from_segment_lines(
+                            img_segs, line_offset=len(prefix_lines_for_render)
+                        )
+                    elif img_text_fallback is not None:
+                        text_lines_for_render = img_text_fallback
+                        extracted_links = _extract_links_from_text_lines(
+                            img_text_fallback, line_offset=len(prefix_lines_for_render)
+                        )
                 elif payload is not None and payload.mode == "pdf" and payload.pdf_path is not None:
                     caps = (
                         state.loader._caps
@@ -4596,9 +4855,11 @@ def _build_frame_rows(
                                 while len(state._pdf_render_cache) > _PREVIEW_CACHE_MAX:
                                     state._pdf_render_cache.popitem(last=False)
                         if img_rows:
-                            hdr = _truncate_cells(
-                                f"PDF p.{state.pdf_page}/{total_pages} · halfblock  ([/] page, m raw)",
+                            hdr = _format_preview_media_header(
+                                f"PDF p.{state.pdf_page}/{total_pages}",
+                                "halfblock · [/] page, m raw",
                                 preview_content_w,
+                                console,
                             )
                             prefix_list = [hdr, *img_rows, ""]
                     elif level == "kitty" and state.preview_scroll == 0 and state.link_mode is None:
@@ -4620,9 +4881,11 @@ def _build_frame_rows(
                                 while len(state._pdf_png_cache) > 16:
                                     state._pdf_png_cache.popitem(last=False)
                         if png_bytes:
-                            hdr = _truncate_cells(
-                                f"PDF p.{state.pdf_page}/{total_pages} · kitty  ([/] page, m raw, J text)",
+                            hdr = _format_preview_media_header(
+                                f"PDF p.{state.pdf_page}/{total_pages}",
+                                "kitty · [/] page, m raw, J text",
                                 preview_content_w,
+                                console,
                             )
                             prefix_list = [hdr, *([""] * img_rows_h), ""]
                             kitty_col = (right_x + 2) if left_w else 3
@@ -4706,23 +4969,131 @@ def _build_frame_rows(
                         ):
                             if payload and payload.badge:
                                 title_badge = f" [{payload.badge}]"
-                            try:
-                                seg_lines_for_render = _render_markdown_lines(
-                                    preview_text,
-                                    preview_content_w,
-                                    console,
-                                    state._preview_render_cache,
-                                    base_url=state.base_url,
+                            if (
+                                payload is not None
+                                and payload.mode == "markdown"
+                                and payload.inline_images
+                            ):
+                                caps = (
+                                    state.loader._caps
+                                    if state.loader is not None and hasattr(state.loader, "_caps")
+                                    else detect_terminal_capabilities(console)
                                 )
-                                extracted_links = _extract_links_from_segment_lines(seg_lines_for_render)
-                            except Exception:
-                                seg_lines_for_render = None
+                                inline_max_h = min(max(6, inner_h - 6), 14)
+                                built_mixed: list[tuple[str, Any]] = []
+                                built_links: list[_PreviewLink] = []
+                                rendered_img_count = 0
+                                md_parts = split_markdown_inline_images(preview_text)
+                                try:
+                                    for p_kind, p_val in md_parts:
+                                        if p_kind == "md":
+                                            if not str(p_val):
+                                                continue
+                                            chunk_segs = _render_markdown_lines(
+                                                str(p_val),
+                                                preview_content_w,
+                                                console,
+                                                state._preview_render_cache,
+                                                base_url=state.base_url,
+                                            )
+                                            built_links.extend(
+                                                _extract_links_from_segment_lines(
+                                                    chunk_segs, line_offset=len(built_mixed)
+                                                )
+                                            )
+                                            for seg_line in chunk_segs:
+                                                built_mixed.append(("seg", seg_line))
+                                        elif p_kind == "image":
+                                            img_path = payload.inline_images.get(p_val.url)
+                                            if img_path is None:
+                                                alt_txt = p_val.alt or p_val.url
+                                                fb_segs = _render_markdown_lines(
+                                                    f"![{alt_txt}]({p_val.url})",
+                                                    preview_content_w,
+                                                    console,
+                                                    state._preview_render_cache,
+                                                    base_url=state.base_url,
+                                                )
+                                                built_links.extend(
+                                                    _extract_links_from_segment_lines(
+                                                        fb_segs, line_offset=len(built_mixed)
+                                                    )
+                                                )
+                                                for seg_line in fb_segs:
+                                                    built_mixed.append(("seg", seg_line))
+                                                continue
+                                            i_meta = payload.inline_image_meta.get(p_val.url, {})
+                                            block_start = len(built_mixed)
+                                            block_lines, placement = _build_image_visual_block(
+                                                img_path,
+                                                i_meta,
+                                                label=p_val.alt or Path(p_val.url).name,
+                                                max_cols=preview_content_w,
+                                                max_rows=inline_max_h,
+                                                caps=caps,
+                                                state=state,
+                                                console=console,
+                                            )
+                                            for b_line in block_lines:
+                                                built_mixed.append(("ansi", b_line))
+                                            built_mixed.append(("ansi", ""))
+                                            if placement is not None:
+                                                kitty_placements.append(
+                                                    _KittyPlacement(
+                                                        png_bytes=placement.png_bytes,
+                                                        abs_start_line=block_start
+                                                        + placement.abs_start_line,
+                                                        cols=placement.cols,
+                                                        rows=placement.rows,
+                                                    )
+                                                )
+                                            rendered_img_count += 1
+                                    if built_mixed:
+                                        mixed_lines_for_render = built_mixed
+                                        extracted_links = built_links
+                                        if rendered_img_count > 0:
+                                            if title_badge:
+                                                title_badge = (
+                                                    f" [{title_badge.strip(' []')} · "
+                                                    f"{rendered_img_count} img]"
+                                                )
+                                            else:
+                                                title_badge = f" [{rendered_img_count} img]"
+                                except Exception:
+                                    mixed_lines_for_render = None
+                                    kitty_placements.clear()
+                            if mixed_lines_for_render is None:
+                                try:
+                                    seg_lines_for_render = _render_markdown_lines(
+                                        preview_text,
+                                        preview_content_w,
+                                        console,
+                                        state._preview_render_cache,
+                                        base_url=state.base_url,
+                                    )
+                                    extracted_links = _extract_links_from_segment_lines(
+                                        seg_lines_for_render
+                                    )
+                                except Exception:
+                                    seg_lines_for_render = None
                         elif payload is not None and payload.mode == "plain" and payload.badge:
                             title_badge = f" [{payload.badge}]"
 
-            if seg_lines_for_render is None and text_lines_for_render is None:
-                text_lines_for_render = _wrap_visual_lines(preview_text, preview_content_w)
-                extracted_links = _extract_links_from_text_lines(text_lines_for_render)
+            if (
+                mixed_lines_for_render is None
+                and seg_lines_for_render is None
+                and text_lines_for_render is None
+            ):
+                wrapped_lines = _wrap_visual_lines(preview_text, preview_content_w)
+                if not state.raw_preview and preview_text.startswith("Preview unavailable:"):
+                    text_lines_for_render = [
+                        _style_str(line, _THEME.status_error_strong, console)
+                        for line in wrapped_lines
+                    ]
+                    extracted_links = []
+                else:
+                    text_lines_for_render = wrapped_lines
+                    extracted_links = _extract_links_from_text_lines(text_lines_for_render)
 
             state._preview_links = extracted_links
             state._unique_links = _build_unique_links(extracted_links)
@@ -4736,22 +5107,43 @@ def _build_frame_rows(
                 )
                 raw_preview_title = f"Links: {_node_full_label(target)} ({total_lines} unique)"
             else:
-                total_count = (
-                    (len(prefix_lines_for_render) if prefix_lines_for_render else 0)
-                    + (
-                        len(seg_lines_for_render)
-                        if seg_lines_for_render is not None
-                        else (len(text_lines_for_render) if text_lines_for_render is not None else 0)
+                if mixed_lines_for_render is not None:
+                    total_count = len(mixed_lines_for_render)
+                else:
+                    total_count = (
+                        (len(prefix_lines_for_render) if prefix_lines_for_render else 0)
+                        + (
+                            len(seg_lines_for_render)
+                            if seg_lines_for_render is not None
+                            else (len(text_lines_for_render) if text_lines_for_render is not None else 0)
+                        )
+                        + (len(suffix_lines_for_render) if suffix_lines_for_render else 0)
                     )
-                    + (len(suffix_lines_for_render) if suffix_lines_for_render else 0)
-                )
                 rendered_preview = _apply_focus_and_hints(
                     total_count,
                     seg_lines=seg_lines_for_render,
                     text_lines=text_lines_for_render,
                     prefix_lines=prefix_lines_for_render,
                     suffix_lines=suffix_lines_for_render,
+                    mixed_lines=mixed_lines_for_render,
                 )
+                if kitty_placements and state.link_mode is None:
+                    kitty_col = (right_x + 2) if left_w else 3
+                    overlay_parts: list[str] = []
+                    for p in kitty_placements:
+                        if p.abs_start_line >= last_vis_start and (p.abs_start_line + p.rows) <= last_vis_end:
+                            screen_row = body_top_row + 1 + (p.abs_start_line - last_vis_start)
+                            overlay_parts.append(
+                                encode_kitty_graphics(
+                                    p.png_bytes,
+                                    row=screen_row,
+                                    col=kitty_col,
+                                    cols=p.cols,
+                                    rows=p.rows,
+                                )
+                            )
+                    if overlay_parts:
+                        state._kitty_overlay = "".join(overlay_parts)
                 raw_preview_title = f"Preview: {_node_full_label(target)}"
                 if state.raw_preview:
                     raw_preview_title += " [RAW]"
@@ -6325,23 +6717,28 @@ def run_browser(
             update_check.set_listener(_on_update)
         differ = _FrameDiffer()
         kitty_active = False
+        last_kitty_overlay = ""
 
         def _flush(payload: str) -> None:
-            nonlocal kitty_active
+            nonlocal kitty_active, last_kitty_overlay
+            cur_overlay = state._kitty_overlay
             if payload:
                 if kitty_active:
                     _write_frame(KITTY_DELETE_ALL)
                     kitty_active = False
                 _write_frame(payload)
-                if state._kitty_overlay:
-                    _write_frame(state._kitty_overlay)
+                if cur_overlay:
+                    _write_frame(cur_overlay)
                     kitty_active = True
-            elif kitty_active and not state._kitty_overlay:
-                _write_frame(KITTY_DELETE_ALL)
-                kitty_active = False
-            elif not kitty_active and state._kitty_overlay:
-                _write_frame(state._kitty_overlay)
-                kitty_active = True
+                last_kitty_overlay = cur_overlay
+            elif cur_overlay != last_kitty_overlay:
+                if kitty_active:
+                    _write_frame(KITTY_DELETE_ALL)
+                    kitty_active = False
+                if cur_overlay:
+                    _write_frame(cur_overlay)
+                    kitty_active = True
+                last_kitty_overlay = cur_overlay
 
         while True:
             action: str | None = None
@@ -6350,6 +6747,7 @@ def run_browser(
             _write_frame("\x1b[?1049h\x1b[?25l\x1b[2J")
             differ.reset()
             kitty_active = False
+            last_kitty_overlay = ""
             last_spin = time.monotonic()
             try:
                 rows, sz = _build_frame_rows(
