@@ -610,7 +610,7 @@ def test_markdown_inline_image_split_and_fetch() -> None:
     )
     cache = PreviewTempCache()
     try:
-        imgs, metas = fetch_markdown_inline_images(
+        imgs = fetch_markdown_inline_images(
             client,
             md,
             temp_cache=cache,
@@ -621,6 +621,6 @@ def test_markdown_inline_image_split_and_fetch() -> None:
         assert "http://e3.nycu.edu.tw/same.png" not in imgs
         assert "http://evil.example/x.png" not in imgs
         assert "file:///etc/passwd" not in imgs
-        assert metas["https://e3.nycu.edu.tw/diag.png"]["dimensions"] == "8x6"
+        assert imgs["https://e3.nycu.edu.tw/diag.png"].meta["dimensions"] == "8x6"
     finally:
         cache.close()

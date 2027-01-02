@@ -5920,7 +5920,7 @@ def test_standalone_image_preview_halfblock_and_kitty(
     from rich.console import Console
 
     from e3_sdk import _cli_browser
-    from e3_sdk._cli_preview import PreviewPayload, TerminalCapabilities, inspect_image_basic
+    from e3_sdk._cli_preview import HydratedImage, PreviewPayload, TerminalCapabilities, inspect_image_basic
 
     png_bytes = _make_test_png(20, 10)
     img_path = tmp_path / "photo.png"
@@ -6021,7 +6021,7 @@ def test_markdown_inline_images_scroll_clipping_and_links(
     from rich.console import Console
 
     from e3_sdk import _cli_browser
-    from e3_sdk._cli_preview import PreviewPayload, TerminalCapabilities, inspect_image_basic
+    from e3_sdk._cli_preview import HydratedImage, PreviewPayload, TerminalCapabilities, inspect_image_basic
 
     png_bytes = _make_test_png(16, 8, rgb=(220, 80, 40))
     img_path = tmp_path / "diag.png"
@@ -6046,8 +6046,10 @@ def test_markdown_inline_images_scroll_clipping_and_links(
         text=md_text,
         mode="markdown",
         badge="md",
-        inline_images={url1: img_path, url2: img_path},
-        inline_image_meta={url1: img_meta, url2: img_meta},
+        inline_images={
+            url1: HydratedImage(path=img_path, meta=img_meta),
+            url2: HydratedImage(path=img_path, meta=img_meta),
+        },
     )
     node = VfsNode(
         id="md1",
@@ -6175,8 +6177,8 @@ def test_async_loader_progressively_hydrates_markdown_inline_images() -> None:
         assert hydrated is True
         payload = loader.get_preview_payload(node)
         assert payload is not None
-        assert payload.inline_images[img_url].exists()
-        assert payload.inline_image_meta[img_url]["dimensions"] == "10x6"
+        assert payload.inline_images[img_url].path.exists()
+        assert payload.inline_images[img_url].meta["dimensions"] == "10x6"
     finally:
         loader.close()
 
@@ -6189,7 +6191,7 @@ def test_preview_chrome_media_headers_and_status_styles(
     from rich.console import Console
 
     from e3_sdk import _cli_browser
-    from e3_sdk._cli_preview import PreviewPayload, TerminalCapabilities, inspect_image_basic
+    from e3_sdk._cli_preview import HydratedImage, PreviewPayload, TerminalCapabilities, inspect_image_basic
 
     monkeypatch.setattr(
         _cli_browser.shutil, "get_terminal_size", lambda fallback: os.terminal_size((90, 22))
@@ -6628,8 +6630,9 @@ def test_inline_image_link_mode_focus_and_open_local(tmp_path):
     payload = _cli_preview.PreviewPayload(
         mode="markdown",
         text=md,
-        inline_images={ws_img: img_path},
-        inline_image_meta={ws_img: {"dimensions": "280x497"}},
+        inline_images={
+            ws_img: _cli_preview.HydratedImage(path=img_path, meta={"dimensions": "280x497"})
+        },
     )
 
     class _PayloadLoader:
@@ -6979,8 +6982,7 @@ def test_async_loader_cached_markdown_inline_image_preserves_meta() -> None:
             time.sleep(0.02)
         assert payload is not None
         assert img_url in payload.inline_images
-        meta = payload.inline_image_meta.get(img_url)
-        assert meta is not None
+        meta = payload.inline_images[img_url].meta
         assert meta.get("width") == "12"
         assert meta.get("height") == "8"
         assert meta.get("dimensions") == "12x8"

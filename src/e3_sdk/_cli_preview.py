@@ -37,7 +37,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from e3_sdk._cli_ui import HAS_RICH
@@ -332,12 +332,23 @@ _PDF_INFO_HEX_RE = {
 }
 
 
+PreviewMode = Literal["markdown", "syntax", "plain", "pdf", "image"]
+
+
+@dataclass(frozen=True)
+class HydratedImage:
+    """Resolved local image path paired with its inspected metadata."""
+
+    path: Path
+    meta: Mapping[str, str] = field(default_factory=dict)
+
+
 @dataclass
 class PreviewPayload:
     """Resolved preview content and rendering metadata for a VFS node."""
 
     text: str
-    mode: str  # "markdown" | "syntax" | "plain" | "pdf" | "image"
+    mode: PreviewMode
     lexer: str | None = None
     badge: str = ""
     pdf_path: Path | None = None
@@ -346,8 +357,7 @@ class PreviewPayload:
     pdf_text: str = ""
     image_path: Path | None = None
     image_meta: dict[str, str] = field(default_factory=dict)
-    inline_images: dict[str, Path] = field(default_factory=dict)
-    inline_image_meta: dict[str, dict[str, str]] = field(default_factory=dict)
+    inline_images: dict[str, HydratedImage] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -2309,13 +2319,12 @@ def fetch_markdown_inline_images(
     base_url: str = "",
     refresh: bool = False,
     should_continue: Callable[[], bool] | None = None,
-) -> tuple[dict[str, Path], dict[str, dict[str, str]]]:
+) -> dict[str, HydratedImage]:
     """Fetch eligible inline images referenced by *md_text* into *temp_cache*."""
     urls = extract_markdown_image_urls(md_text)
-    images: dict[str, Path] = {}
-    metas: dict[str, dict[str, str]] = {}
+    hydrated: dict[str, HydratedImage] = {}
     if not urls:
-        return images, metas
+        return hydrated
 
     for url in urls:
         if should_continue is not None and not should_continue():
@@ -2363,14 +2372,14 @@ def fetch_markdown_inline_images(
             continue
 
         if local_path is not None and local_path.exists():
-            images[url] = local_path
             try:
                 raw_bytes = local_path.read_bytes()
-                metas[url] = inspect_image_basic(raw_bytes, filename=local_path.name)
+                meta = inspect_image_basic(raw_bytes, filename=local_path.name)
             except OSError:
-                metas[url] = {}
+                meta = {}
+            hydrated[url] = HydratedImage(path=local_path, meta=meta)
 
-    return images, metas
+    return hydrated
 
 
 def _format_image_markdown(

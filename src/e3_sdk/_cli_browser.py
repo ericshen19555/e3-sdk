@@ -38,7 +38,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
 from e3_sdk._cli_cache import CachingMoodleClient
@@ -67,6 +67,7 @@ from e3_sdk._cli_download import (
 )
 from e3_sdk._cli_preview import (
     KITTY_DELETE_ALL,
+    HydratedImage,
     PreviewPayload,
     PreviewTempCache,
     TerminalCapabilities,
@@ -186,6 +187,30 @@ class _PendingCopyConfirm:
     staged_bytes: bytes | None = None
     nodes: tuple[VfsNode, ...] = ()
     staged_bytes_map: tuple[tuple[str, bytes], ...] = ()
+
+
+LinkMode = Literal["focus", "list"]
+StatusKind = Literal["light", "sticky", "busy"]
+StatusLevel = Literal["normal", "error"]
+BodyKind = Literal["help", "download_confirm", "downloads", "browser"]
+LoaderState = Literal["ready", "loading", "error"]
+
+
+@dataclass(frozen=True)
+class _MixedSegLine:
+    """Rich segment line inside a mixed Markdown/media preview."""
+
+    segments: Sequence[Any]
+
+
+@dataclass(frozen=True)
+class _MixedAnsiLine:
+    """Pre-rendered ANSI line inside a mixed Markdown/media preview."""
+
+    text: str
+
+
+_MixedPreviewLine = _MixedSegLine | _MixedAnsiLine
 
 
 @dataclass(frozen=True)
@@ -724,12 +749,12 @@ class _AsyncVfsLoader:
         self._desired_copy: (
             tuple[tuple[VfsNode, ...], int, int, str, bool, dict[str, bytes]] | None
         ) = None
-        self._copy_events: list[tuple[str | None, str, _PendingCopyConfirm | None]] = []
+        self._copy_events: list[tuple[str | None, StatusKind, _PendingCopyConfirm | None]] = []
 
         self._open_cond = threading.Condition()
         self._open_inflight = False
         self._desired_open: tuple[Any, ...] | None = None
-        self._open_events: list[tuple[str, str, str]] = []
+        self._open_events: list[tuple[str, StatusKind, StatusLevel]] = []
 
         self._dir_thread = threading.Thread(
             target=self._dir_worker, name="e3-vfs-dir", daemon=True
@@ -1091,18 +1116,17 @@ class _AsyncVfsLoader:
             ):
                 img_urls = extract_markdown_image_urls(text)
                 if img_urls:
-                    cached_imgs: dict[str, Path] = {}
-                    cached_metas: dict[str, dict[str, str]] = {}
+                    cached_imgs: dict[str, HydratedImage] = {}
                     for img_url in img_urls:
                         existing = self._temp_cache.get_existing(f"img:{img_url}")
                         if existing is not None:
-                            cached_imgs[img_url] = existing
                             try:
-                                cached_metas[img_url] = inspect_image_basic(
+                                meta = inspect_image_basic(
                                     existing.read_bytes(), filename=existing.name
                                 )
                             except OSError:
-                                cached_metas[img_url] = {}
+                                meta = {}
+                            cached_imgs[img_url] = HydratedImage(path=existing, meta=meta)
                     if cached_imgs:
                         base_badge = payload.badge if payload is not None else ""
                         with self._lock:
@@ -1112,7 +1136,6 @@ class _AsyncVfsLoader:
                                     mode="markdown",
                                     badge=base_badge,
                                     inline_images=dict(cached_imgs),
-                                    inline_image_meta=dict(cached_metas),
                                 )
                                 self._mark_dirty()
                     needs_fetch = refresh or len(cached_imgs) < len(img_urls)
@@ -1121,7 +1144,7 @@ class _AsyncVfsLoader:
                         def _should_continue(_nid: str = node.id, _ver: int = version) -> bool:
                             return not self._stopped and self._prev_versions.get(_nid, 0) == _ver
 
-                        inline_imgs, inline_metas = fetch_markdown_inline_images(
+                        inline_imgs = fetch_markdown_inline_images(
                             self._client,
                             text,
                             temp_cache=self._temp_cache,
@@ -1138,7 +1161,6 @@ class _AsyncVfsLoader:
                                         mode="markdown",
                                         badge=base_badge,
                                         inline_images=inline_imgs,
-                                        inline_image_meta=inline_metas,
                                     )
                                     self._mark_dirty()
 
@@ -1171,7 +1193,7 @@ class _AsyncVfsLoader:
         status: str | None,
         confirm: _PendingCopyConfirm | None = None,
         *,
-        kind: str = "sticky",
+        kind: StatusKind = "sticky",
     ) -> None:
         with self._copy_cond:
             if not self._stopped and self._copy_gen == gen:
@@ -1400,7 +1422,7 @@ class _AsyncVfsLoader:
             prefetched_map=prefetched_map,
         )
 
-    def consume_copy_events(self) -> list[tuple[str | None, str, _PendingCopyConfirm | None]]:
+    def consume_copy_events(self) -> list[tuple[str | None, StatusKind, _PendingCopyConfirm | None]]:
         with self._copy_cond:
             if not self._copy_events:
                 return []
@@ -1447,7 +1469,7 @@ class _AsyncVfsLoader:
             self._desired_open = ("local_file", node, max_file_bytes, opener)
             self._open_cond.notify()
 
-    def consume_open_events(self) -> list[tuple[str, str, str]]:
+    def consume_open_events(self) -> list[tuple[str, StatusKind, StatusLevel]]:
         with self._open_cond:
             if not self._open_events:
                 return []
@@ -1461,7 +1483,7 @@ class _AsyncVfsLoader:
         *,
         max_file_bytes: int,
         opener: Callable[[Path], tuple[bool, str]] | None = None,
-    ) -> tuple[str, str, str]:
+    ) -> tuple[str, StatusKind, StatusLevel]:
         if _is_rich_attachment_dir(node):
             with self._lock:
                 cached = self._dir_results.get(node.id)
@@ -1572,6 +1594,8 @@ class _AsyncVfsLoader:
                 self._open_inflight = True
             assert req is not None
             kind_tag = req[0]
+            status_kind: StatusKind
+            level: StatusLevel
             if kind_tag == "local_file":
                 _, node, max_file_bytes, local_opener = req
                 msg, status_kind, level = self._execute_local_file_open(
@@ -1580,6 +1604,7 @@ class _AsyncVfsLoader:
             else:
                 _, url, base_url, client, opener, cooldown_sec, state_path, now_fn = req
                 status_kind = "light"
+                level = "normal"
                 try:
                     _ok, msg, level = _open_url_with_autologin(
                         url,
@@ -1623,7 +1648,7 @@ class _AsyncVfsLoader:
     def notify_revalidated(self) -> None:
         self._mark_dirty()
 
-    def get_children_state(self, node: VfsNode) -> tuple[str, list[VfsNode], str | None]:
+    def get_children_state(self, node: VfsNode) -> tuple[LoaderState, list[VfsNode], str | None]:
         if not node.is_dir or node.children_loader is None:
             return ("ready", [], None)
         with self._lock:
@@ -1666,7 +1691,7 @@ class _AsyncVfsLoader:
         dir_target = node.preview_dir_target()
         return bool(dir_target.is_dir and dir_target.children_loader is not None)
 
-    def get_preview_state(self, node: VfsNode) -> tuple[str, str]:
+    def get_preview_state(self, node: VfsNode) -> tuple[LoaderState, str]:
         wants_dir = node.wants_dir_preview()
         can_dir = self._can_dir_preview(node)
         if node.preview_loader is None and not wants_dir and not can_dir:
@@ -1868,8 +1893,8 @@ class BrowserState:
     show_help: bool = False
     help_scroll: int = 0
     status: str = ""
-    status_kind: str = "light"
-    status_level: str = "normal"
+    status_kind: StatusKind = "light"
+    status_level: StatusLevel = "normal"
     status_set_at: float | None = None
     update_notice: str | None = None
     pending_action: str | None = None
@@ -1883,7 +1908,7 @@ class BrowserState:
     download_manager: DownloadManager | None = field(default=None, repr=False)
     _downloads_badge_seen: bool = False
     base_url: str = ""
-    link_mode: str | None = None  # None | "focus" | "list"
+    link_mode: LinkMode | None = None
     link_cursor: int = 0
     link_list_cursor: int = 0
     link_list_scroll: int = 0
@@ -1926,7 +1951,7 @@ class BrowserState:
     def breadcrumbs(self) -> str:
         return " / ".join(f.node.label for f in self.stack)
 
-    def set_status(self, message: str, *, kind: str = "light", level: str = "normal") -> None:
+    def set_status(self, message: str, *, kind: StatusKind = "light", level: StatusLevel = "normal") -> None:
         """Set status text with lifecycle *kind* (``light``, ``sticky``, or ``busy``) and *level*."""
         if not message:
             self.clear_status()
@@ -2580,7 +2605,7 @@ class BrowserState:
             self._preview_links = _extract_links_from_markdown_text(combined)
             self._unique_links = _build_unique_links(self._preview_links)
 
-    def enter_link_mode(self, mode: str = "focus") -> bool:
+    def enter_link_mode(self, mode: LinkMode = "focus") -> bool:
         """Enter link navigation mode (``'focus'`` or ``'list'``); return False if no links."""
         target = self.highlighted or self.current_node
         if target.id != self._last_preview_node_id:
@@ -4472,7 +4497,7 @@ def _format_url_for_footer(url: str, max_w: int, console: Console) -> str:
 
 
 def _format_link_footer_bar_from_parts(
-    link_mode: str | None,
+    link_mode: LinkMode | None,
     lnk: _PreviewLink | None,
     idx: int,
     total: int,
@@ -4836,7 +4861,7 @@ class _PreparedFrame:
     right_w: int
     # Header
     breadcrumbs: str
-    link_mode: str | None
+    link_mode: LinkMode | None
     filter_query: str
     filtering: bool
     sel_count: int
@@ -4844,7 +4869,7 @@ class _PreparedFrame:
     downloads_badge_seen: bool
     update_notice: str | None
     # Body mode & overlays
-    body_kind: str  # "help" | "download_confirm" | "downloads" | "browser"
+    body_kind: BodyKind
     overlay_title: str = ""
     overlay_border: str = ""
     overlay_lines: tuple[str, ...] = ()
@@ -4864,7 +4889,7 @@ class _PreparedFrame:
     pending_quit_confirm: bool = False
     pending_copy_evict_names: tuple[str, ...] = ()
     status: str = ""
-    status_level: str = "normal"
+    status_level: StatusLevel = "normal"
     link_footer_text: str = ""
     dir_progress: str = ""
     spinner_char: str = ""
@@ -4894,7 +4919,7 @@ def _compute_clamped_cursor(
     return (cur, frame.scroll, entries[cur].id)
 
 
-def _evaluate_status_for_frame(state: BrowserState) -> tuple[str, str, bool, float | None, bool]:
+def _evaluate_status_for_frame(state: BrowserState) -> tuple[str, StatusLevel, bool, float | None, bool]:
     """Pure equivalent of refresh-clear + ``expire_status(on_keypress=False)``.
 
     Returns ``(status, status_level, clear_status, status_set_at, update_status_set_at)``.
@@ -5026,7 +5051,7 @@ def _prepare_frame(
     )
     spinner = state.spinner_char()
 
-    body_kind = "browser"
+    body_kind: BodyKind = "browser"
     overlay_title = ""
     overlay_border = ""
     overlay_lines: tuple[str, ...] = ()
@@ -5113,7 +5138,7 @@ def _prepare_frame(
             text_lines_for_render: list[str] | None = None
             prefix_lines_for_render: list[str] | None = None
             suffix_lines_for_render: list[str] | None = None
-            mixed_lines_for_render: list[tuple[str, Any]] | None = None
+            mixed_lines_for_render: list[_MixedPreviewLine] | None = None
             kitty_placements: list[_KittyPlacement] = []
             last_vis_start = 0
             last_vis_end = 0
@@ -5125,7 +5150,7 @@ def _prepare_frame(
                 text_lines: list[str] | None = None,
                 prefix_lines: list[str] | None = None,
                 suffix_lines: list[str] | None = None,
-                mixed_lines: list[tuple[str, Any]] | None = None,
+                mixed_lines: list[_MixedPreviewLine] | None = None,
             ) -> list[str]:
                 nonlocal total_lines, max_scroll, last_vis_start, last_vis_end
                 nonlocal eff_last_preview_max_scroll, eff_update_last_preview_max_scroll
@@ -5176,11 +5201,11 @@ def _prepare_frame(
                 out_vis: list[str] = []
                 for abs_i in range(vis_start, min(vis_end, total_lines)):
                     if mixed_lines is not None and abs_i < len(mixed_lines):
-                        m_kind, m_val = mixed_lines[abs_i]
-                        if m_kind == "seg":
+                        m_line = mixed_lines[abs_i]
+                        if isinstance(m_line, _MixedSegLine):
                             out_vis.append(
                                 _render_segment_line_with_links(
-                                    m_val,
+                                    m_line.segments,
                                     console,
                                     line_idx=abs_i,
                                     focused_link=focused,
@@ -5188,7 +5213,7 @@ def _prepare_frame(
                                 )
                             )
                         else:
-                            out_vis.append(str(m_val))
+                            out_vis.append(m_line.text)
                     elif prefix_lines is not None and abs_i < p_len:
                         out_vis.append(prefix_lines[abs_i])
                     elif seg_lines is not None and (abs_i - p_len) < len(seg_lines):
@@ -5499,7 +5524,7 @@ def _prepare_frame(
                                     else detect_terminal_capabilities(console)
                                 )
                                 inline_max_h = min(max(6, inner_h - 6), 14)
-                                built_mixed: list[tuple[str, Any]] = []
+                                built_mixed: list[_MixedPreviewLine] = []
                                 built_links: list[_PreviewLink] = []
                                 rendered_img_count = 0
                                 md_parts = split_markdown_inline_images(preview_text)
@@ -5521,10 +5546,10 @@ def _prepare_frame(
                                                 )
                                             )
                                             for seg_line in chunk_segs:
-                                                built_mixed.append(("seg", seg_line))
+                                                built_mixed.append(_MixedSegLine(seg_line))
                                         elif p_kind == "image":
-                                            img_path = payload.inline_images.get(p_val.url)
-                                            if img_path is None:
+                                            hydrated = payload.inline_images.get(p_val.url)
+                                            if hydrated is None:
                                                 alt_txt = p_val.alt or p_val.url
                                                 fb_segs = _render_markdown_lines(
                                                     f"![{alt_txt}]({p_val.url})",
@@ -5539,9 +5564,10 @@ def _prepare_frame(
                                                     )
                                                 )
                                                 for seg_line in fb_segs:
-                                                    built_mixed.append(("seg", seg_line))
+                                                    built_mixed.append(_MixedSegLine(seg_line))
                                                 continue
-                                            i_meta = payload.inline_image_meta.get(p_val.url, {})
+                                            img_path = hydrated.path
+                                            i_meta = hydrated.meta
                                             block_start = len(built_mixed)
                                             browser_img_url = to_browser_pluginfile_url(
                                                 p_val.url, state.base_url or None
@@ -5578,10 +5604,10 @@ def _prepare_frame(
                                                     link_url=browser_img_url,
                                                 )
                                             )
-                                            built_mixed.append(("seg", hdr_segs))
+                                            built_mixed.append(_MixedSegLine(hdr_segs))
                                             for b_line in block_lines[1:]:
-                                                built_mixed.append(("ansi", b_line))
-                                            built_mixed.append(("ansi", ""))
+                                                built_mixed.append(_MixedAnsiLine(b_line))
+                                            built_mixed.append(_MixedAnsiLine(""))
                                             built_links.append(
                                                 _PreviewLink(
                                                     url=browser_img_url,
@@ -6337,7 +6363,7 @@ def _prompt_output_dir(default_dir: Path, input_fn: Callable[[str], str] = input
     return Path(raw).expanduser() if raw else default_dir
 
 
-def _copy_text_status_kind(res: ClipboardResult) -> str:
+def _copy_text_status_kind(res: ClipboardResult) -> StatusKind:
     if res.ok or res.backend == "none" or "exceeds" in res.message:
         return "light"
     return "sticky"
@@ -6815,7 +6841,7 @@ def _open_url_with_autologin(
     cooldown_sec: float,
     state_path: Path | None = None,
     now_fn: Callable[[], float] = time.time,
-) -> tuple[bool, str, str]:
+) -> tuple[bool, str, StatusLevel]:
     del cooldown_sec
     try:
         autologin_url = client.get_autologin_url(url, timeout=_AUTOLOGIN_TIMEOUT_SECONDS)
@@ -7551,7 +7577,7 @@ def _handle_completed_downloads(state: BrowserState, download_mgr: DownloadManag
             and set(state.selected.keys()) == job.selected_ids
         ):
             state.selected.clear()
-        level = "error" if job.failed_files > 0 else "normal"
+        level: StatusLevel = "error" if job.failed_files > 0 else "normal"
         state.set_status(f"{summary} · t tasks", kind="sticky", level=level)
         if not state.show_downloads:
             state._downloads_badge_seen = False
