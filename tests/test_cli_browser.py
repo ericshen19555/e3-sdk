@@ -6294,9 +6294,10 @@ def test_preview_chrome_media_headers_and_status_styles(
     assert "\x1b[36m[PDF p.1/3]\x1b[0m" in frame_pdf
     assert "\x1b[2m── \x1b[0m" in frame_pdf
 
-    # 3. Right-pane loading renders in cyan
+    # 3. Right-pane loading renders metadata as formatted Markdown with cyan loading status
     state_load = BrowserState(root=root, loader=_StatusLoader("loading"))  # type: ignore[arg-type]
     frame_load = _cli_browser._render_frame(state_load, tc_console)
+    assert "# " not in frame_load
     assert "\x1b[36m" in frame_load and "Loading preview..." in frame_load
 
     # 4. Right-pane Preview unavailable renders in bold red

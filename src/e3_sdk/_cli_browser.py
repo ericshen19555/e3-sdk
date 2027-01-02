@@ -5222,10 +5222,28 @@ def _prepare_frame(
             if not state.raw_preview:
                 dir_children = state.current_preview_dir_children(target=target)
                 if loading_preview:
-                    text_lines_for_render = [
+                    if "\n\n" in preview_text:
+                        md_body, loading_line = preview_text.rsplit("\n\n", 1)
+                    else:
+                        md_body, loading_line = "", preview_text
+                    styled_loading = [
                         _style_str(line, _THEME.status_info, console)
-                        for line in _wrap_visual_lines(preview_text, preview_content_w)
+                        for line in _wrap_visual_lines(loading_line, preview_content_w)
                     ]
+                    if md_body.strip():
+                        try:
+                            seg_lines_for_render = _render_markdown_lines(
+                                md_body,
+                                preview_content_w,
+                                console,
+                                cache.preview,
+                                base_url=state.base_url,
+                            )
+                        except Exception:
+                            text_lines_for_render = _wrap_visual_lines(md_body, preview_content_w)
+                        suffix_lines_for_render = ["", *styled_loading]
+                    else:
+                        text_lines_for_render = styled_loading
                     extracted_links = []
                 elif (
                     dir_children is not None
