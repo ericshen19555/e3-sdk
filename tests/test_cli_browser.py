@@ -6425,3 +6425,165 @@ def test_open_local_file_key_config_sync_async_and_cache_reuse(
         loader.close()
 
 
+def test_open_local_file_rich_detail_single_and_multi_attachments(tmp_path: Path) -> None:
+    import os
+    import stat
+    import time
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_clipboard import BrowseCopyConfig, ClipboardStagingCache
+
+    att1_url = "https://e3.example/pluginfile.php/1/mod_forum/attachment/1/notice.pdf"
+    att2_url = "https://e3.example/pluginfile.php/1/mod_assign/introattachment/1/spec.pdf"
+    att3_url = "https://e3.example/pluginfile.php/1/mod_assign/submission/1/hw1.pdf"
+    pdf_bytes = b"%PDF-1.4\nattachment"
+
+    att1 = VfsNode(
+        id="att1",
+        label="notice.pdf",
+        kind="file",
+        rel_path="notice.pdf",
+        downloadable=True,
+        meta={"remote_file": {"url": att1_url, "filename": "notice.pdf", "size": len(pdf_bytes)}},
+    )
+    att2 = VfsNode(
+        id="att2",
+        label="spec.pdf",
+        kind="file",
+        rel_path="spec.pdf",
+        downloadable=True,
+        meta={"remote_file": {"url": att2_url, "filename": "spec.pdf", "size": len(pdf_bytes)}},
+    )
+    att3 = VfsNode(
+        id="att3",
+        label="hw1.pdf",
+        kind="file",
+        rel_path="hw1.pdf",
+        downloadable=True,
+        meta={"remote_file": {"url": att3_url, "filename": "hw1.pdf", "size": len(pdf_bytes)}},
+    )
+    single_disc = VfsNode(
+        id="disc1",
+        label="Announcement",
+        kind="discussion",
+        is_dir=True,
+        preview_loader=lambda: "# Announcement",
+        children_loader=lambda: [att1],
+    )
+    multi_assign = VfsNode(
+        id="asg1",
+        label="HW1",
+        kind="assignment",
+        is_dir=True,
+        preview_loader=lambda: "# HW1",
+        children_loader=lambda: [att2, att3],
+    )
+    empty_page = VfsNode(
+        id="pg1",
+        label="Empty Page",
+        kind="page",
+        is_dir=True,
+        preview_loader=lambda: "# Page",
+        children_loader=lambda: [],
+    )
+    general_folder = VfsNode(
+        id="fld1",
+        label="Folder",
+        kind="folder",
+        is_dir=True,
+        children_loader=lambda: [att1],
+    )
+    root = VfsNode(
+        id="root",
+        label="root",
+        kind="root",
+        is_dir=True,
+        children_loader=lambda: [single_disc, multi_assign, empty_page, general_folder],
+    )
+
+    class _FakeClient:
+        def fetch_bytes(self, url: str, *, max_bytes: int | None = None) -> bytes:
+            return pdf_bytes
+
+    # Even with open_file_default="local", Rich Detail keeps o -> browser, O -> open_local_file.
+    st = BrowserState(root=root, copy_config=BrowseCopyConfig(open_file_default="local"))
+    assert st.highlighted is single_disc
+    assert st.handle_key("o") == "open_in_browser"
+    assert st.handle_key("O") == "open_local_file"
+
+    # Synchronous single attachment opens read-only 0o444.
+    open_cache = ClipboardStagingCache(cache_dir=tmp_path / "open", read_only=True)
+    opened: list[Path] = []
+    _cli_browser._run_open_local_file_action(
+        st,
+        client=_FakeClient(),
+        opener=lambda p: (opened.append(p) or True, "ok"),
+        open_cache=open_cache,
+    )
+    assert len(opened) == 1 and opened[0].name == "notice.pdf"
+    if os.name == "posix":
+        assert stat.S_IMODE(opened[0].stat().st_mode) == 0o444
+    assert "Opened notice.pdf (read-only; press d to save)" == st.status
+
+    # Multi-attachment assignment prompts user to press Enter.
+    st.handle_key("j")
+    assert st.highlighted is multi_assign
+    _cli_browser._run_open_local_file_action(
+        st,
+        client=_FakeClient(),
+        opener=lambda p: (opened.append(p) or True, "ok"),
+        open_cache=open_cache,
+    )
+    assert len(opened) == 1
+    assert st.status == "2 attachments; press Enter to choose."
+
+    # Rich Detail with 0 downloadable attachments reports clearly.
+    st.handle_key("j")
+    assert st.highlighted is empty_page
+    _cli_browser._run_open_local_file_action(
+        st,
+        client=_FakeClient(),
+        opener=lambda p: (opened.append(p) or True, "ok"),
+        open_cache=open_cache,
+    )
+    assert st.status == "No downloadable attachments; press o for browser."
+
+    # General folder with 1 file still refuses local open.
+    st.handle_key("j")
+    assert st.highlighted is general_folder
+    _cli_browser._run_open_local_file_action(
+        st,
+        client=_FakeClient(),
+        opener=lambda p: (opened.append(p) or True, "ok"),
+        open_cache=open_cache,
+    )
+    assert st.status == "Cannot open a folder locally; press o for browser or d to download."
+
+    # Async loader resolves single attachment off-thread.
+    loader = _cli_browser._AsyncVfsLoader(
+        client=_FakeClient(),
+        open_cache=ClipboardStagingCache(cache_dir=tmp_path / "open_async", read_only=True),
+    )
+    try:
+        st_a = BrowserState(root=root, loader=loader)
+        assert st_a.highlighted is single_disc
+        async_opened: list[Path] = []
+        _cli_browser._run_open_local_file_action(
+            st_a,
+            opener=lambda p: (async_opened.append(p) or True, "ok"),
+            loader=loader,
+        )
+        deadline = time.monotonic() + 3.0
+        events: list[tuple[str, str, str]] = []
+        while time.monotonic() < deadline:
+            events = loader.consume_open_events()
+            if events:
+                break
+            time.sleep(0.02)
+        assert events and events[0][0] == "Opened notice.pdf (read-only; press d to save)"
+        assert len(async_opened) == 1 and async_opened[0].name == "notice.pdf"
+    finally:
+        loader.close()
+
+
+

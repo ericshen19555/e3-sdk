@@ -480,12 +480,42 @@ def _build_unique_links(links: Sequence[_PreviewLink]) -> list[_UniqueLink]:
     ]
 
 
+_RICH_ATTACHMENT_DIR_KINDS: frozenset[str] = frozenset(
+    {"discussion", "assignment", "submission", "page", "url", "label"}
+)
+
+
+def _is_rich_attachment_dir(node: VfsNode | None) -> bool:
+    """Return True if *node* is a Rich Detail folder whose unique attachment O may open."""
+    return (
+        node is not None
+        and node.is_dir
+        and node.preview_loader is not None
+        and node.kind in _RICH_ATTACHMENT_DIR_KINDS
+    )
+
+
 def _is_local_openable_file(node: VfsNode | None) -> bool:
     """Return True if *node* is a downloadable remote file suitable for local open."""
     if node is None or node.is_dir or not node.downloadable:
         return False
     remote = node.meta.get("remote_file")
     return isinstance(remote, Mapping) and bool(remote.get("url"))
+
+
+def _resolve_single_attachment(
+    node: VfsNode,
+    *,
+    cached_children: Sequence[VfsNode] | None = None,
+) -> tuple[VfsNode | None, str | None]:
+    """Return ``(single_file_node, message)`` for a Rich Detail folder."""
+    children = list(cached_children) if cached_children is not None else list(node.load_children())
+    files = [child for child in children if _is_local_openable_file(child)]
+    if not files:
+        return (None, "No downloadable attachments; press o for browser.")
+    if len(files) > 1:
+        return (None, f"{len(files)} attachments; press Enter to choose.")
+    return (files[0], None)
 
 
 def _find_preview_temp_hit(temp_cache: PreviewTempCache, url: str) -> Path | None:
@@ -1354,9 +1384,34 @@ class _AsyncVfsLoader:
         max_file_bytes: int,
         opener: Callable[[Path], tuple[bool, str]] | None = None,
     ) -> tuple[str, str, str]:
+        if _is_rich_attachment_dir(node):
+            with self._lock:
+                cached = self._dir_results.get(node.id)
+                cached_children = list(cached) if cached is not None else None
+            try:
+                resolved_file, resolve_msg = _resolve_single_attachment(
+                    node, cached_children=cached_children
+                )
+            except E3Error as exc:
+                return (f"Open failed: {exc}", "sticky", "error")
+            if resolved_file is None:
+                return (
+                    resolve_msg or "No downloadable attachments; press o for browser.",
+                    "light",
+                    "normal",
+                )
+            node = resolved_file
         remote = node.meta.get("remote_file")
         if not isinstance(remote, Mapping) or not remote.get("url"):
             return ("No remote file to open locally; press o for browser.", "light", "normal")
+        size_raw = remote.get("size")
+        size = int(size_raw) if isinstance(size_raw, int) and size_raw > 0 else None
+        if size is not None and size > max_file_bytes:
+            return (
+                f"File too large (> {max_file_bytes // (1024 * 1024)} MB); press d to download.",
+                "sticky",
+                "normal",
+            )
         url = str(remote["url"])
         filename = str(remote.get("filename") or node.label)
         effective_opener = open_path if opener is None else opener
@@ -6272,11 +6327,35 @@ def _run_open_local_file_action(
     """Stage and open a remote file read-only via the local system viewer."""
     target = state.highlighted or state.current_node
     if target.is_dir:
-        state.set_status(
-            "Cannot open a folder locally; press o for browser or d to download.",
-            kind="light",
-        )
-        return
+        if not _is_rich_attachment_dir(target):
+            state.set_status(
+                "Cannot open a folder locally; press o for browser or d to download.",
+                kind="light",
+            )
+            return
+        if opener is None and is_ssh_session():
+            state.set_status("Skipped local open (SSH session); press d to download.", kind="light")
+            return
+        if loader is not None and hasattr(loader, "submit_local_file_open"):
+            state.set_status(f"Opening attachment for {target.label}...", kind="busy")
+            loader.submit_local_file_open(
+                target,
+                max_file_bytes=state.copy_config.max_file_bytes,
+                opener=opener,
+            )
+            return
+        try:
+            resolved_file, resolve_msg = _resolve_single_attachment(target)
+        except E3Error as exc:
+            state.set_status(f"Open failed: {exc}", kind="sticky", level="error")
+            return
+        if resolved_file is None:
+            state.set_status(
+                resolve_msg or "No downloadable attachments; press o for browser.",
+                kind="light",
+            )
+            return
+        target = resolved_file
     remote = target.meta.get("remote_file")
     if not isinstance(remote, Mapping) or not remote.get("url"):
         state.set_status("No remote file to open locally; press o for browser.", kind="light")
