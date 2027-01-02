@@ -6990,6 +6990,67 @@ def test_async_loader_cached_markdown_inline_image_preserves_meta() -> None:
         loader.close()
 
 
+def test_explicit_refresh_status_tag_and_preview_content_structure() -> None:
+    from e3_sdk import _cli_browser
+
+    class _StateLoader:
+        def __init__(self, st: str, text: str = "") -> None:
+            self.st = st
+            self.text = text
+
+        def get_children_state(self, node):
+            return (self.st, [], None)
+
+        def get_preview_state(self, node):
+            return (self.st, self.text)
+
+        def get_dir_progress(self, node):
+            return None
+
+        def has_active_loads(self) -> bool:
+            return self.st == "loading"
+
+        def request_children(self, node, *, refresh: bool = True) -> None:
+            pass
+
+        def request_preview(self, node, *, refresh: bool = True, force_dir: bool = False) -> None:
+            pass
+
+    leaf = VfsNode(id="n1", label="Note", kind="page", preview_loader=lambda: "# Note\n\nBody")
+    root = VfsNode(id="r", label="root", kind="dir", is_dir=True, children_loader=lambda: [leaf])
+
+    # Loading separates Markdown header and status line without string concatenation splitting.
+    load_loader = _StateLoader("loading")
+    st_load = BrowserState(root=root, loader=load_loader)  # type: ignore[arg-type]
+    pc_load = _cli_browser._read_preview_content(st_load, leaf, spinner="⠋")
+    assert pc_load.state == "loading"
+    assert pc_load.loading_header_md.startswith("# Note")
+    assert pc_load.loading_status == "⠋ Loading preview..."
+
+    # Refresh status uses explicit status_tag == "refresh" (independent of display text).
+    st_load.refresh()
+    assert st_load.status_tag == "refresh"
+    st_load.set_status("Still loading...", kind="busy", tag="refresh")
+    load_loader.st = "ready"
+    st_load._clear_completed_refresh_status()
+    assert st_load.status == ""
+    assert st_load.status_tag is None
+
+    # Untagged "Refreshing..." busy status is NOT cleared by refresh completion.
+    st_load.set_status("Refreshing...", kind="busy")
+    assert st_load.status_tag is None
+    st_load._clear_completed_refresh_status()
+    assert st_load.status == "Refreshing..."
+
+    # Error preview carries explicit state="error" and error_message.
+    err_loader = _StateLoader("error", "Network down")
+    st_err = BrowserState(root=root, loader=err_loader)  # type: ignore[arg-type]
+    pc_err = _cli_browser._read_preview_content(st_err, leaf, spinner="⠋")
+    assert pc_err.state == "error"
+    assert pc_err.error_message == "Network down"
+
+
+
 
 
 

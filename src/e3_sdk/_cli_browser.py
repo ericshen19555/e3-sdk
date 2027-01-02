@@ -192,8 +192,20 @@ class _PendingCopyConfirm:
 LinkMode = Literal["focus", "list"]
 StatusKind = Literal["light", "sticky", "busy"]
 StatusLevel = Literal["normal", "error"]
+StatusTag = Literal["refresh"]
 BodyKind = Literal["help", "download_confirm", "downloads", "browser"]
 LoaderState = Literal["ready", "loading", "error"]
+
+
+@dataclass(frozen=True)
+class _PreviewContent:
+    """Structured preview state separating content, loading chrome, and errors."""
+
+    state: LoaderState
+    text: str = ""
+    loading_header_md: str = ""
+    loading_status: str = ""
+    error_message: str = ""
 
 
 @dataclass(frozen=True)
@@ -1895,6 +1907,7 @@ class BrowserState:
     status: str = ""
     status_kind: StatusKind = "light"
     status_level: StatusLevel = "normal"
+    status_tag: StatusTag | None = None
     status_set_at: float | None = None
     update_notice: str | None = None
     pending_action: str | None = None
@@ -1951,14 +1964,22 @@ class BrowserState:
     def breadcrumbs(self) -> str:
         return " / ".join(f.node.label for f in self.stack)
 
-    def set_status(self, message: str, *, kind: StatusKind = "light", level: StatusLevel = "normal") -> None:
-        """Set status text with lifecycle *kind* (``light``, ``sticky``, or ``busy``) and *level*."""
+    def set_status(
+        self,
+        message: str,
+        *,
+        kind: StatusKind = "light",
+        level: StatusLevel = "normal",
+        tag: StatusTag | None = None,
+    ) -> None:
+        """Set status text with lifecycle *kind*, *level*, and optional semantic *tag*."""
         if not message:
             self.clear_status()
             return
         self.status = message
         self.status_kind = kind
         self.status_level = level
+        self.status_tag = tag
         self.status_set_at = self._clock()
 
     def clear_status(self) -> None:
@@ -1966,6 +1987,7 @@ class BrowserState:
         self.status = ""
         self.status_kind = "light"
         self.status_level = "normal"
+        self.status_tag = None
         self.status_set_at = None
 
     def expire_status(self, *, on_keypress: bool = False) -> bool:
@@ -1986,7 +2008,7 @@ class BrowserState:
         return False
 
     def _clear_completed_refresh_status(self) -> None:
-        if self.status != "Refreshing..." or self.loader is None:
+        if self.status_tag != "refresh" or self.loader is None:
             return
         if hasattr(self.loader, "has_active_loads"):
             if not self.loader.has_active_loads():
@@ -2488,7 +2510,7 @@ class BrowserState:
             ):
                 target.clear_cache()
                 self.loader.request_preview(target, refresh=True, force_dir=True)
-            self.set_status("Refreshing...", kind="busy")
+            self.set_status("Refreshing...", kind="busy", tag="refresh")
             return
         raw_items = self.raw_entries(refresh=True)
         self._reconcile_entries_ready(raw_items)
@@ -4926,7 +4948,7 @@ def _evaluate_status_for_frame(state: BrowserState) -> tuple[str, StatusLevel, b
     """
     if not state.status:
         return ("", state.status_level, False, state.status_set_at, False)
-    if state.status == "Refreshing..." and state.loader is not None:
+    if state.status_tag == "refresh" and state.loader is not None:
         if hasattr(state.loader, "has_active_loads"):
             if not state.loader.has_active_loads():
                 return ("", "normal", True, None, False)
@@ -4945,6 +4967,50 @@ def _evaluate_status_for_frame(state: BrowserState) -> tuple[str, StatusLevel, b
     elif age >= _STATUS_STICKY_MAX_TTL:
         return ("", "normal", True, None, False)
     return (state.status, state.status_level, False, state.status_set_at, False)
+
+
+def _read_preview_content(
+    state: BrowserState,
+    target: VfsNode,
+    *,
+    spinner: str,
+) -> _PreviewContent:
+    """Read preview content for *target* without mutating ``state`` or splitting chrome strings."""
+    if state.loader is not None:
+        st, payload_text = state.loader.get_preview_state(target)
+        if st == "loading":
+            prog = state.current_dir_progress(target=target)
+            msg = prog if prog else "Loading preview..."
+            header_md = target.default_preview()
+            status_line = f"{spinner} {msg}"
+            return _PreviewContent(
+                state="loading",
+                text=f"{header_md}\n\n{status_line}",
+                loading_header_md=header_md,
+                loading_status=status_line,
+            )
+        if st == "error" or payload_text.startswith("Preview unavailable:"):
+            return _PreviewContent(state="error", text=payload_text, error_message=payload_text)
+        return _PreviewContent(state="ready", text=payload_text)
+
+    dir_target = target.preview_dir_target()
+    if (
+        target.preview_loader is None
+        and not target.wants_dir_preview()
+        and dir_target.is_dir
+        and dir_target._children_cache is not None
+    ):
+        return _PreviewContent(
+            state="ready", text=format_dir_preview(target, dir_target._children_cache)
+        )
+    try:
+        loaded = target.load_preview()
+    except E3Error as exc:
+        err_msg = f"Preview unavailable: {exc}"
+        return _PreviewContent(state="error", text=err_msg, error_message=err_msg)
+    if loaded.startswith("Preview unavailable:"):
+        return _PreviewContent(state="error", text=loaded, error_message=loaded)
+    return _PreviewContent(state="ready", text=loaded)
 
 
 def _read_entries_for_frame(state: BrowserState) -> tuple[list[VfsNode], bool, str | None]:
@@ -5126,9 +5192,11 @@ def _prepare_frame(
             local_kitty_overlay = ""
             preview_content_w = _content_budget(cur_right_w)
             right_x = cur_left_w + 1
-            loading_preview = (state.loader is not None and state.loader.get_preview_state(target)[0] == "loading")
+            preview_content = _read_preview_content(state, target, spinner=spinner)
+            loading_preview = preview_content.state == "loading"
+            error_preview = preview_content.state == "error"
             payload = state.current_preview_payload(target=target)
-            preview_text = state.current_preview_text(target=target, allow_side_effects=False)
+            preview_text = preview_content.text
             rendered_preview = None
             total_lines = 0
             max_scroll = 0
@@ -5256,33 +5324,28 @@ def _prepare_frame(
             if not state.raw_preview:
                 dir_children = state.current_preview_dir_children(target=target)
                 if loading_preview:
-                    if "\n\n" in preview_text:
-                        md_body, loading_line = preview_text.rsplit("\n\n", 1)
-                    else:
-                        md_body, loading_line = "", preview_text
                     styled_loading = [
                         _style_str(line, _THEME.status_info, console)
-                        for line in _wrap_visual_lines(loading_line, preview_content_w)
+                        for line in _wrap_visual_lines(preview_content.loading_status, preview_content_w)
                     ]
-                    if md_body.strip():
+                    if preview_content.loading_header_md.strip():
                         try:
                             seg_lines_for_render = _render_markdown_lines(
-                                md_body,
+                                preview_content.loading_header_md,
                                 preview_content_w,
                                 console,
                                 cache.preview,
                                 base_url=state.base_url,
                             )
                         except Exception:
-                            text_lines_for_render = _wrap_visual_lines(md_body, preview_content_w)
+                            text_lines_for_render = _wrap_visual_lines(
+                                preview_content.loading_header_md, preview_content_w
+                            )
                         suffix_lines_for_render = ["", *styled_loading]
                     else:
                         text_lines_for_render = styled_loading
                     extracted_links = []
-                elif (
-                    dir_children is not None
-                    and not preview_text.startswith("Preview unavailable:")
-                ):
+                elif dir_children is not None and not error_preview:
                     n_items = len(dir_children)
                     title_badge = (
                         " [empty]"
@@ -5454,10 +5517,7 @@ def _prepare_frame(
                 else:
                     fmt_fn = target.meta.get("formatted_preview") if payload is None else None
                     formatted_card: str | None = None
-                    if (
-                        callable(fmt_fn)
-                        and not preview_text.startswith("Preview unavailable:")
-                    ):
+                    if callable(fmt_fn) and not error_preview:
                         try:
                             candidate = fmt_fn()
                             if isinstance(candidate, str) and candidate.strip():
@@ -5486,7 +5546,7 @@ def _prepare_frame(
                         elif (
                             payload is None
                             and preview_text.strip()
-                            and not preview_text.startswith("Preview unavailable:")
+                            and not error_preview
                             and not _should_render_markdown(target, preview_text)
                         ):
                             syntax_lexer = detect_syntax_lexer(
@@ -5666,10 +5726,11 @@ def _prepare_frame(
                 and text_lines_for_render is None
             ):
                 wrapped_lines = _wrap_visual_lines(preview_text, preview_content_w)
-                if not state.raw_preview and preview_text.startswith("Preview unavailable:"):
+                if not state.raw_preview and error_preview:
+                    err_lines = _wrap_visual_lines(preview_content.error_message, preview_content_w)
                     text_lines_for_render = [
                         _style_str(line, _THEME.status_error_strong, console)
-                        for line in wrapped_lines
+                        for line in err_lines
                     ]
                     extracted_links = []
                 else:
