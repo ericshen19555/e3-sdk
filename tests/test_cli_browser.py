@@ -5236,9 +5236,9 @@ def test_open_in_browser_key_fallback_and_plain_mode(monkeypatch, capsys):
     )
     state = BrowserState(root=root, base_url=base)
 
-    # Normal mode binds lowercase `o` and leaves uppercase `O` unbound.
+    # Normal mode binds lowercase `o` to browser and uppercase `O` to local read-only file open.
     assert state.handle_key("o") == "open_in_browser"
-    assert state.handle_key("O") is None
+    assert state.handle_key("O") == "open_local_file"
 
     # Help text documents `o`.
     assert "Open current item in browser" in _cli_browser._help_text()
@@ -6286,5 +6286,142 @@ def test_preview_chrome_media_headers_and_status_styles(
     state_err = BrowserState(root=root, loader=_StatusLoader("error"))  # type: ignore[arg-type]
     frame_err = _cli_browser._render_frame(state_err, tc_console)
     assert "\x1b[1;31mPreview unavailable: network timeout\x1b[0m" in frame_err
+
+
+def test_open_local_file_key_config_sync_async_and_cache_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import stat
+    import time
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_clipboard import BrowseCopyConfig, ClipboardStagingCache
+    from e3_sdk._cli_preview import PreviewTempCache
+
+    file_url = "https://e3.example/pluginfile.php/1/mod_resource/content/1/slides.pdf"
+    file_bytes = b"%PDF-1.4\nhello local open"
+    file_node = VfsNode(
+        id="f1",
+        label="slides.pdf",
+        kind="file",
+        rel_path="slides.pdf",
+        downloadable=True,
+        meta={"remote_file": {"url": file_url, "filename": "slides.pdf", "size": len(file_bytes)}},
+    )
+    dir_node = VfsNode(id="d1", label="folder", kind="folder", rel_path="folder", is_dir=True, children_loader=lambda: [])
+    skip_node = VfsNode(
+        id="s1",
+        label="video",
+        kind="supervideo",
+        rel_path="video",
+        downloadable=False,
+        meta={"remote_file": {"url": "https://e3.example/v", "filename": "v"}, "skipped_reason": "supervideo skipped"},
+    )
+    root = VfsNode(
+        id="root",
+        label="root",
+        kind="root",
+        is_dir=True,
+        children_loader=lambda: [file_node, dir_node, skip_node],
+    )
+
+    # open_file_default="local" flips o/O on remote files only; non-files keep o -> browser.
+    cfg_local = BrowseCopyConfig(open_file_default="local")
+    st_local = BrowserState(root=root, copy_config=cfg_local)
+    assert st_local.highlighted is file_node
+    assert st_local.handle_key("o") == "open_local_file"
+    assert st_local.handle_key("O") == "open_in_browser"
+    st_local.handle_key("j")  # dir_node
+    assert st_local.highlighted is dir_node
+    assert st_local.handle_key("o") == "open_in_browser"
+    assert st_local.handle_key("O") == "open_local_file"
+
+    # Guardrails: directory, non-downloadable, SSH, oversized.
+    opened: list[Path] = []
+    _cli_browser._run_open_local_file_action(st_local, opener=lambda p: (opened.append(p) or True, "ok"))
+    assert "Cannot open a folder" in st_local.status
+    st_local.handle_key("j")  # skip_node
+    assert st_local.highlighted is skip_node
+    _cli_browser._run_open_local_file_action(st_local, opener=lambda p: (opened.append(p) or True, "ok"))
+    assert "supervideo skipped" in st_local.status
+    st_local.handle_key("g")  # back to file_node
+    assert st_local.highlighted is file_node
+    monkeypatch.setattr(_cli_browser, "is_ssh_session", lambda: True)
+    _cli_browser._run_open_local_file_action(st_local)
+    assert "SSH session" in st_local.status
+    monkeypatch.setattr(_cli_browser, "is_ssh_session", lambda: False)
+
+    # Synchronous 3-tier reuse: temp_cache img: prefix hit -> zero network fetch, 0o444 read-only!
+    open_cache = ClipboardStagingCache(cache_dir=tmp_path / "open", read_only=True)
+    clip_cache = ClipboardStagingCache(cache_dir=tmp_path / "clip", read_only=False)
+    temp_cache = PreviewTempCache()
+    fetch_calls: list[str] = []
+
+    class _CountingClient:
+        def fetch_bytes(self, url: str, *, max_bytes: int | None = None) -> bytes:
+            fetch_calls.append(url)
+            return file_bytes
+
+    try:
+        temp_cache.put_bytes(file_bytes, cache_key=f"img:{file_url}", suffix=".pdf")
+        _cli_browser._run_open_local_file_action(
+            st_local,
+            client=_CountingClient(),
+            opener=lambda p: (opened.append(p) or True, "ok"),
+            open_cache=open_cache,
+            staging_cache=clip_cache,
+            temp_cache=temp_cache,
+        )
+        assert fetch_calls == []
+        assert len(opened) == 1
+        assert opened[0].parent.parent == (tmp_path / "open")
+        assert opened[0].read_bytes() == file_bytes
+        if os.name == "posix":
+            assert stat.S_IMODE(opened[0].stat().st_mode) == 0o444
+        assert "read-only; press d to save" in st_local.status
+    finally:
+        temp_cache.close()
+
+    # Async loader: clipboard_cache hit reuses file with zero network fetch; cold miss fetches once.
+    open_cache_a = ClipboardStagingCache(cache_dir=tmp_path / "open_a", read_only=True)
+    clip_cache_a = ClipboardStagingCache(cache_dir=tmp_path / "clip_a", read_only=False)
+    clip_cache_a.stage_bytes(file_bytes, cache_key=file_url, filename="slides.pdf")
+    async_opened: list[Path] = []
+    async_fetches: list[str] = []
+
+    class _AsyncClient:
+        def fetch_bytes(self, url: str, *, max_bytes: int | None = None) -> bytes:
+            async_fetches.append(url)
+            return file_bytes
+
+    loader = _cli_browser._AsyncVfsLoader(
+        client=_AsyncClient(),
+        staging_cache=clip_cache_a,
+        open_cache=open_cache_a,
+    )
+    try:
+        st_async = BrowserState(root=root, loader=loader)
+        st_async.frame.cursor = 0
+        _cli_browser._run_open_local_file_action(
+            st_async,
+            opener=lambda p: (async_opened.append(p) or True, "ok"),
+            loader=loader,
+        )
+        deadline = time.monotonic() + 3.0
+        events: list[tuple[str, str, str]] = []
+        while time.monotonic() < deadline:
+            events = loader.consume_open_events()
+            if events:
+                break
+            time.sleep(0.02)
+        assert events and "read-only; press d to save" in events[0][0]
+        assert async_fetches == []
+        assert len(async_opened) == 1
+        assert async_opened[0].parent.parent == (tmp_path / "open_a")
+        if os.name == "posix":
+            assert stat.S_IMODE(async_opened[0].stat().st_mode) == 0o444
+    finally:
+        loader.close()
 
 

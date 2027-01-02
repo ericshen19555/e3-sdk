@@ -78,7 +78,7 @@ def test_config_show_default_and_active_table_and_json(tmp_path, monkeypatch, ca
 
     assert cli.main(["config", "show", "--default", "--json"]) == 0
     schema_json = json.loads(capsys.readouterr().out)
-    assert len(schema_json) == len(CONFIG_SCHEMA) == 28
+    assert len(schema_json) == len(CONFIG_SCHEMA) == 29
     by_default_key = {item["key"]: item for item in schema_json}
     assert by_default_key["archive.output_dir"]["default"] is None
     assert by_default_key["tui.download_dir"]["default"] is None
@@ -522,3 +522,31 @@ def test_tui_browser_autologin_config_defaults_floor_and_env(tmp_path, monkeypat
     )
     assert cc.browser_autologin is True
     assert cc.browser_autologin_cooldown == 360
+
+
+def test_tui_open_file_default_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    import json
+
+    from e3_sdk import cli
+    from e3_sdk._cli_clipboard import load_browse_copy_config
+    from e3_sdk._cli_config import default_config_path, load_config_lenient
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("E3_OPEN_FILE_DEFAULT", raising=False)
+
+    assert cli.main(["config", "show", "--json"]) == 0
+    by_key = {item["key"]: item for item in json.loads(capsys.readouterr().out)["entries"]}
+    assert by_key["tui.open_file_default"]["value"] == "browser"
+
+    cfg_path = default_config_path()
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text('[tui]\nopen_file_default = "local"\n', encoding="utf-8")
+    loaded = load_config_lenient(cfg_path)
+    assert loaded.sections["tui"]["open_file_default"] == "local"
+    assert not loaded.issues
+
+    cc = load_browse_copy_config(
+        toml_values={"open_file_default": "local"},
+        environ={"E3_OPEN_FILE_DEFAULT": "browser"},
+    )
+    assert cc.open_file_default == "browser"

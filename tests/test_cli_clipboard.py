@@ -784,3 +784,70 @@ def test_wsl_open_path_and_url(tmp_path: Path) -> None:
         )
     assert ok_url_exp
     assert captured["cmd"] == ["explorer.exe", url]
+
+
+def test_staging_cache_read_only_and_open_file_default_config(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    from e3_sdk._cli_clipboard import (
+        ClipboardStagingCache,
+        default_open_cache_dir,
+        load_browse_copy_config,
+    )
+
+    assert default_open_cache_dir().name == "open"
+    assert load_browse_copy_config(toml_values={}, environ={}).open_file_default == "browser"
+    assert (
+        load_browse_copy_config(
+            toml_values={"open_file_default": "local"}, environ={}
+        ).open_file_default
+        == "local"
+    )
+    assert (
+        load_browse_copy_config(
+            toml_values={"open_file_default": "local"},
+            environ={"E3_OPEN_FILE_DEFAULT": "browser"},
+        ).open_file_default
+        == "browser"
+    )
+    assert (
+        load_browse_copy_config(
+            toml_values={"open_file_default": "invalid"}, environ={}
+        ).open_file_default
+        == "browser"
+    )
+
+    now = [1000.0]
+    cache = ClipboardStagingCache(
+        cache_dir=tmp_path / "open",
+        max_bytes=100,
+        protect_seconds=10.0,
+        stale_seconds=20.0,
+        read_only=True,
+        now_fn=lambda: now[0],
+    )
+    p1, prot = cache.stage_bytes(b"hello", cache_key="k1", filename="slide.pdf")
+    assert p1 is not None and not prot
+    if os.name == "posix":
+        assert stat.S_IMODE(p1.stat().st_mode) == 0o444
+
+    # Overwriting the same read-only entry works cleanly.
+    p1_new, prot2 = cache.stage_bytes(b"hello world", cache_key="k1", filename="slide.pdf")
+    assert p1_new == p1 and not prot2
+    assert p1_new.read_bytes() == b"hello world"
+    if os.name == "posix":
+        assert stat.S_IMODE(p1_new.stat().st_mode) == 0o444
+
+    # Eviction / prune_stale removes read-only files cleanly.
+    now[0] = 2000.0
+    cache2 = ClipboardStagingCache(
+        cache_dir=tmp_path / "open",
+        max_bytes=100,
+        protect_seconds=10.0,
+        stale_seconds=20.0,
+        read_only=True,
+        now_fn=lambda: now[0],
+    )
+    cache2.prune_stale()
+    assert not p1_new.exists()

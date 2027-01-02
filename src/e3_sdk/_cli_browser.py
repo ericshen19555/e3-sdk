@@ -48,6 +48,7 @@ from e3_sdk._cli_clipboard import (
     ClipboardStagingCache,
     copy_files,
     copy_text,
+    default_open_cache_dir,
     is_ssh_session,
     open_path,
     open_url,
@@ -479,6 +480,23 @@ def _build_unique_links(links: Sequence[_PreviewLink]) -> list[_UniqueLink]:
     ]
 
 
+def _is_local_openable_file(node: VfsNode | None) -> bool:
+    """Return True if *node* is a downloadable remote file suitable for local open."""
+    if node is None or node.is_dir or not node.downloadable:
+        return False
+    remote = node.meta.get("remote_file")
+    return isinstance(remote, Mapping) and bool(remote.get("url"))
+
+
+def _find_preview_temp_hit(temp_cache: PreviewTempCache, url: str) -> Path | None:
+    """Return an existing temp-cached preview file for *url* across all preview key prefixes."""
+    for key in (url, f"img:{url}", f"office:{url}", f"arc:{url}"):
+        hit = temp_cache.get_existing(key)
+        if hit is not None:
+            return hit
+    return None
+
+
 def decide_copy_mode(
     node: VfsNode,
     config: BrowseCopyConfig,
@@ -539,6 +557,7 @@ class _AsyncVfsLoader:
         caps: TerminalCapabilities | None = None,
         copy_config: BrowseCopyConfig | None = None,
         staging_cache: ClipboardStagingCache | None = None,
+        open_cache: ClipboardStagingCache | None = None,
         preview_debounce: float = 0.08,
         preload_debounce: float = 0.25,
         on_dirty: Callable[[], None] | None = None,
@@ -565,6 +584,15 @@ class _AsyncVfsLoader:
             staging_cache
             if staging_cache is not None
             else ClipboardStagingCache(max_bytes=self._copy_config.cache_bytes)
+        )
+        self._open_cache = (
+            open_cache
+            if open_cache is not None
+            else ClipboardStagingCache(
+                cache_dir=default_open_cache_dir(),
+                max_bytes=self._copy_config.cache_bytes,
+                read_only=True,
+            )
         )
         self._preview_debounce = max(0.0, float(preview_debounce))
         self._preload_debounce = max(0.0, float(preload_debounce))
@@ -600,7 +628,7 @@ class _AsyncVfsLoader:
 
         self._open_cond = threading.Condition()
         self._open_inflight = False
-        self._desired_open: tuple[str, str, Any, Callable[[str], tuple[bool, str]], float, Path | None, Callable[[], float]] | None = None
+        self._desired_open: tuple[Any, ...] | None = None
         self._open_events: list[tuple[str, str, str]] = []
 
         self._dir_thread = threading.Thread(
@@ -1103,7 +1131,11 @@ class _AsyncVfsLoader:
                 data_for_confirm: bytes | None = collected_bytes.get(url)
 
                 if staged_path is None:
-                    preview_hit = self._temp_cache.get_existing(url) if data_for_confirm is None else None
+                    preview_hit = (
+                        _find_preview_temp_hit(self._temp_cache, url)
+                        if data_for_confirm is None
+                        else None
+                    )
                     if preview_hit is not None:
                         preview_size = preview_hit.stat().st_size
                         if preview_size > max_file_bytes:
@@ -1283,6 +1315,7 @@ class _AsyncVfsLoader:
             if self._stopped:
                 return
             self._desired_open = (
+                "browser",
                 url,
                 base_url,
                 client,
@@ -1293,6 +1326,19 @@ class _AsyncVfsLoader:
             )
             self._open_cond.notify()
 
+    def submit_local_file_open(
+        self,
+        node: VfsNode,
+        *,
+        max_file_bytes: int,
+        opener: Callable[[Path], tuple[bool, str]] | None = None,
+    ) -> None:
+        with self._open_cond:
+            if self._stopped:
+                return
+            self._desired_open = ("local_file", node, max_file_bytes, opener)
+            self._open_cond.notify()
+
     def consume_open_events(self) -> list[tuple[str, str, str]]:
         with self._open_cond:
             if not self._open_events:
@@ -1301,7 +1347,87 @@ class _AsyncVfsLoader:
             self._open_events.clear()
             return events
 
+    def _execute_local_file_open(
+        self,
+        node: VfsNode,
+        *,
+        max_file_bytes: int,
+        opener: Callable[[Path], tuple[bool, str]] | None = None,
+    ) -> tuple[str, str, str]:
+        remote = node.meta.get("remote_file")
+        if not isinstance(remote, Mapping) or not remote.get("url"):
+            return ("No remote file to open locally; press o for browser.", "light", "normal")
+        url = str(remote["url"])
+        filename = str(remote.get("filename") or node.label)
+        effective_opener = open_path if opener is None else opener
+
+        try:
+            staged_path = self._open_cache.get_existing(url, filename)
+            if staged_path is None:
+                clip_hit = self._staging_cache.get_existing(url, filename)
+                source_hit = (
+                    clip_hit
+                    if clip_hit is not None
+                    else _find_preview_temp_hit(self._temp_cache, url)
+                )
+                if source_hit is not None:
+                    src_size = source_hit.stat().st_size
+                    if src_size > max_file_bytes:
+                        return (
+                            f"File too large (> {max_file_bytes // (1024 * 1024)} MB); press d to download.",
+                            "sticky",
+                            "normal",
+                        )
+                    if src_size > self._open_cache.max_bytes:
+                        return (
+                            f"File exceeds {self._open_cache.max_bytes // (1024 * 1024)} MB cache limit;"
+                            " tune E3_COPY_CACHE_MB or press d.",
+                            "sticky",
+                            "normal",
+                        )
+                    staged_path, _ = self._open_cache.stage_from_file(
+                        source_hit,
+                        cache_key=url,
+                        filename=filename,
+                        allow_evict_protected=True,
+                    )
+                else:
+                    if self._client is None:
+                        return ("No client available to fetch file.", "light", "error")
+                    data = self._client.fetch_bytes(url, max_bytes=max_file_bytes)
+                    if len(data) > self._open_cache.max_bytes:
+                        return (
+                            f"File exceeds {self._open_cache.max_bytes // (1024 * 1024)} MB cache limit;"
+                            " tune E3_COPY_CACHE_MB or press d.",
+                            "sticky",
+                            "normal",
+                        )
+                    staged_path, _ = self._open_cache.stage_bytes(
+                        data,
+                        cache_key=url,
+                        filename=filename,
+                        allow_evict_protected=True,
+                    )
+        except E3Error as exc:
+            if getattr(exc, "errorcode", None) == "toolarge":
+                return (
+                    f"File too large (> {max_file_bytes // (1024 * 1024)} MB); press d to download.",
+                    "sticky",
+                    "normal",
+                )
+            return (f"Open failed: {exc}", "sticky", "error")
+        except OSError as exc:
+            return (f"Open failed: {exc}", "sticky", "error")
+
+        if staged_path is None:
+            return ("Open failed: could not stage file.", "sticky", "error")
+        ok, msg = effective_opener(staged_path)
+        if ok:
+            return (f"Opened {staged_path.name} (read-only; press d to save)", "sticky", "normal")
+        return (msg, "light", "error")
+
     def _open_worker(self) -> None:
+        self._open_cache.prune_stale()
         while True:
             with self._open_cond:
                 while self._desired_open is None and not self._stopped:
@@ -1312,24 +1438,32 @@ class _AsyncVfsLoader:
                 self._desired_open = None
                 self._open_inflight = True
             assert req is not None
-            url, base_url, client, opener, cooldown_sec, state_path, now_fn = req
-            try:
-                _ok, msg, level = _open_url_with_autologin(
-                    url,
-                    base_url=base_url,
-                    client=client,
-                    opener=opener,
-                    cooldown_sec=cooldown_sec,
-                    state_path=state_path,
-                    now_fn=now_fn,
+            kind_tag = req[0]
+            if kind_tag == "local_file":
+                _, node, max_file_bytes, local_opener = req
+                msg, status_kind, level = self._execute_local_file_open(
+                    node, max_file_bytes=max_file_bytes, opener=local_opener
                 )
-            except Exception:
-                ok, fallback_msg = opener(url)
-                msg = fallback_msg
-                level = "normal" if ok else "error"
+            else:
+                _, url, base_url, client, opener, cooldown_sec, state_path, now_fn = req
+                status_kind = "light"
+                try:
+                    _ok, msg, level = _open_url_with_autologin(
+                        url,
+                        base_url=base_url,
+                        client=client,
+                        opener=opener,
+                        cooldown_sec=cooldown_sec,
+                        state_path=state_path,
+                        now_fn=now_fn,
+                    )
+                except Exception:
+                    ok, fallback_msg = opener(url)
+                    msg = fallback_msg
+                    level = "normal" if ok else "error"
             with self._open_cond:
                 self._open_inflight = False
-                self._open_events.append((msg, "light", level))
+                self._open_events.append((msg, status_kind, level))
             self._mark_dirty()
 
     def schedule_preload(self, requests: Sequence[tuple[str, dict[str, Any]]]) -> None:
@@ -2890,8 +3024,15 @@ class BrowserState:
             return "copy_default"
         if key == "Y":
             return "copy_reverse"
-        if key == "o":
-            return "open_in_browser"
+        if key in ("o", "O"):
+            target = self.highlighted or self.current_node
+            prefer_local = (
+                self.copy_config.open_file_default == "local"
+                and _is_local_openable_file(target)
+            )
+            if prefer_local:
+                return "open_local_file" if key == "o" else "open_in_browser"
+            return "open_in_browser" if key == "o" else "open_local_file"
         if key == "d":
             return "download_current"
         if key == "D":
@@ -2989,7 +3130,8 @@ def _help_text() -> str:
         "  m                 Toggle raw / formatted preview\n"
         "  f                 Focus preview links (1-9 jump, Enter/o open, y copy)\n"
         "  u                 Unique links list view\n"
-        "  o                 Open current item in browser\n"
+        "  o                 Open current item in browser (or local if configured)\n"
+        "  O                 Open remote file read-only locally (or browser if inverted)\n"
         "  [ / ]             Previous / next PDF page\n"
         "\n"
         "Search & Selection\n"
@@ -6117,6 +6259,137 @@ def _run_open_browser_action(
     )
 
 
+def _run_open_local_file_action(
+    state: BrowserState,
+    *,
+    client: Any = None,
+    opener: Callable[[Path], tuple[bool, str]] | None = None,
+    loader: _AsyncVfsLoader | None = None,
+    open_cache: ClipboardStagingCache | None = None,
+    staging_cache: ClipboardStagingCache | None = None,
+    temp_cache: PreviewTempCache | None = None,
+) -> None:
+    """Stage and open a remote file read-only via the local system viewer."""
+    target = state.highlighted or state.current_node
+    if target.is_dir:
+        state.set_status(
+            "Cannot open a folder locally; press o for browser or d to download.",
+            kind="light",
+        )
+        return
+    remote = target.meta.get("remote_file")
+    if not isinstance(remote, Mapping) or not remote.get("url"):
+        state.set_status("No remote file to open locally; press o for browser.", kind="light")
+        return
+    if not target.downloadable:
+        reason = target.meta.get("skipped_reason") or "not downloadable"
+        state.set_status(f"Cannot open locally: {reason}", kind="light")
+        return
+    if opener is None and is_ssh_session():
+        state.set_status("Skipped local open (SSH session); press d to download.", kind="light")
+        return
+
+    max_file_bytes = state.copy_config.max_file_bytes
+    size_raw = remote.get("size")
+    size = int(size_raw) if isinstance(size_raw, int) and size_raw > 0 else None
+    if size is not None and size > max_file_bytes:
+        state.set_status(
+            f"File too large (> {state.copy_config.max_file_mb} MB); press d to download.",
+            kind="light",
+        )
+        return
+
+    url = str(remote["url"])
+    filename = str(remote.get("filename") or target.label)
+    if loader is not None and hasattr(loader, "submit_local_file_open"):
+        state.set_status(f"Opening {filename}...", kind="busy")
+        loader.submit_local_file_open(target, max_file_bytes=max_file_bytes, opener=opener)
+        return
+
+    # Synchronous fallback (direct callers / tests without async loader).
+    eff_open_cache = (
+        open_cache
+        if open_cache is not None
+        else ClipboardStagingCache(
+            cache_dir=default_open_cache_dir(),
+            max_bytes=state.copy_config.cache_bytes,
+            read_only=True,
+        )
+    )
+    eff_opener = open_path if opener is None else opener
+    try:
+        staged_path = eff_open_cache.get_existing(url, filename)
+        if staged_path is None:
+            source_hit: Path | None = None
+            if staging_cache is not None:
+                source_hit = staging_cache.get_existing(url, filename)
+            if source_hit is None and temp_cache is not None:
+                source_hit = _find_preview_temp_hit(temp_cache, url)
+            if source_hit is not None:
+                src_size = source_hit.stat().st_size
+                if src_size > max_file_bytes:
+                    state.set_status(
+                        f"File too large (> {state.copy_config.max_file_mb} MB); press d to download.",
+                        kind="sticky",
+                    )
+                    return
+                if src_size > eff_open_cache.max_bytes:
+                    state.set_status(
+                        f"File exceeds {eff_open_cache.max_bytes // (1024 * 1024)} MB cache limit;"
+                        " tune E3_COPY_CACHE_MB or press d.",
+                        kind="sticky",
+                    )
+                    return
+                staged_path, _ = eff_open_cache.stage_from_file(
+                    source_hit,
+                    cache_key=url,
+                    filename=filename,
+                    allow_evict_protected=True,
+                )
+            else:
+                if client is None:
+                    state.set_status("No client available to fetch file.", kind="light", level="error")
+                    return
+                data = client.fetch_bytes(url, max_bytes=max_file_bytes)
+                if len(data) > eff_open_cache.max_bytes:
+                    state.set_status(
+                        f"File exceeds {eff_open_cache.max_bytes // (1024 * 1024)} MB cache limit;"
+                        " tune E3_COPY_CACHE_MB or press d.",
+                        kind="sticky",
+                    )
+                    return
+                staged_path, _ = eff_open_cache.stage_bytes(
+                    data,
+                    cache_key=url,
+                    filename=filename,
+                    allow_evict_protected=True,
+                )
+    except E3Error as exc:
+        if getattr(exc, "errorcode", None) == "toolarge":
+            state.set_status(
+                f"File too large (> {state.copy_config.max_file_mb} MB); press d to download.",
+                kind="sticky",
+            )
+        else:
+            state.set_status(f"Open failed: {exc}", kind="sticky", level="error")
+        return
+    except OSError as exc:
+        state.set_status(f"Open failed: {exc}", kind="sticky", level="error")
+        return
+
+    if staged_path is None:
+        state.set_status("Open failed: could not stage file.", kind="sticky", level="error")
+        return
+    ok, msg = eff_opener(staged_path)
+    if ok:
+        state.set_status(
+            f"Opened {staged_path.name} (read-only; press d to save)",
+            kind="sticky",
+        )
+    else:
+        state.set_status(msg, kind="light", level="error")
+
+
 def _apply_open_events(state: BrowserState, loader: _AsyncVfsLoader | None) -> None:
     if loader is None or not hasattr(loader, "consume_open_events"):
         return
@@ -6802,6 +7075,9 @@ def run_browser(
                         action = None
                     elif action == "open_in_browser":
                         _run_open_browser_action(state, client=client, loader=loader)
+                        action = None
+                    elif action == "open_local_file":
+                        _run_open_local_file_action(state, client=client, loader=loader)
                         action = None
                     elif action == "copy_focused_link":
                         _run_copy_link_action(state, write_tty=_write_frame)

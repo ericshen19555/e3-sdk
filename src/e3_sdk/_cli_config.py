@@ -151,6 +151,11 @@ CONFIG_SCHEMA: tuple[ConfigField, ...] = (
         comment_hint="1800 = 30 min (min 360)",
         min_value=360,
     ),
+    ConfigField(
+        "tui.open_file_default", "tui", "open_file_default", "enum", "browser",
+        "Default action for o on remote files (browser or local)",
+        choices=("browser", "local"), env_var="E3_OPEN_FILE_DEFAULT", comment_hint='"browser" or "local"',
+    ),
     # [update] (1 key)
     ConfigField(
         "update.check", "update", "check", "bool", True,

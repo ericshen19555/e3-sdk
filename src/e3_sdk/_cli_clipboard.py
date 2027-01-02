@@ -93,6 +93,7 @@ class BrowseCopyConfig:
     link_exit_on_open: bool = False
     browser_autologin: bool = True
     browser_autologin_cooldown: int = 1800
+    open_file_default: str = "browser"  # "browser" | "local"
 
     @property
     def max_file_bytes(self) -> int:
@@ -182,6 +183,9 @@ def load_browse_copy_config(
     text_default_raw = (_get("copy_text_default", "E3_COPY_TEXT_DEFAULT") or "content").strip().lower()
     text_default = text_default_raw if text_default_raw in ("content", "file") else "content"
 
+    open_file_raw = (_get("open_file_default", "E3_OPEN_FILE_DEFAULT") or "browser").strip().lower()
+    open_file_default = open_file_raw if open_file_raw in ("browser", "local") else "browser"
+
     # Merge config.toml rules first, then process-env rules so per-ext overrides compose cleanly.
     merged_rules: dict[str, str] = {}
     if "copy_ext_rules" in toml_map:
@@ -207,6 +211,7 @@ def load_browse_copy_config(
             360,
             _parse_positive_int(_get("browser_autologin_cooldown", "E3_BROWSER_AUTOLOGIN_COOLDOWN"), 1800),
         ),
+        open_file_default=open_file_default,
     )
 
 
@@ -215,6 +220,13 @@ def default_clipboard_cache_dir() -> Path:
     xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
     base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
     return base / "e3-sdk" / "clipboard"
+
+
+def default_open_cache_dir() -> Path:
+    """Return the persistent private read-only staging directory for locally opened files."""
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
+    return base / "e3-sdk" / "open"
 
 
 def is_ssh_session(env: Mapping[str, str] | None = None) -> bool:
@@ -691,12 +703,14 @@ class ClipboardStagingCache:
         max_bytes: int = DEFAULT_COPY_CACHE_MB * 1024 * 1024,
         protect_seconds: float = CLIPBOARD_PROTECT_SECONDS,
         stale_seconds: float = CLIPBOARD_STALE_SECONDS,
+        read_only: bool = False,
         now_fn: Callable[[], float] = time.time,
     ) -> None:
         self._cache_dir = Path(cache_dir) if cache_dir is not None else default_clipboard_cache_dir()
         self._max_bytes = max(1, int(max_bytes))
         self._protect_seconds = max(0.0, float(protect_seconds))
         self._stale_seconds = max(0.0, float(stale_seconds))
+        self._read_only = bool(read_only)
         self._now_fn = now_fn
         self._lock = threading.Lock()
         self._session_keys: set[str] = set()
@@ -763,7 +777,21 @@ class ClipboardStagingCache:
         entries.sort(key=lambda e: e.mtime)
         return entries
 
+    def _make_writable(self, path: Path) -> None:
+        if os.name == "posix":
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+
     def _remove_entry_locked(self, entry: StagingEntry) -> None:
+        if os.name == "posix":
+            try:
+                for child in entry.entry_dir.iterdir():
+                    if child.is_file():
+                        self._make_writable(child)
+            except OSError:
+                pass
         try:
             shutil.rmtree(entry.entry_dir, ignore_errors=True)
         except OSError:
@@ -883,6 +911,8 @@ class ClipboardStagingCache:
         tmp_path = entry_dir / f".tmp.{threading.get_ident()}"
         try:
             writer(tmp_path)
+            if dest.exists():
+                self._make_writable(dest)
             os.replace(tmp_path, dest)
         except OSError:
             try:
@@ -897,10 +927,17 @@ class ClipboardStagingCache:
         except OSError:
             pass
 
+        if self._read_only and os.name == "posix":
+            try:
+                os.chmod(dest, 0o444)
+            except OSError:
+                pass
+
         # Remove any stale sibling file left under the same entry key after a rename.
         try:
             for child in entry_dir.iterdir():
                 if child != dest and child.is_file() and not child.name.startswith("."):
+                    self._make_writable(child)
                     child.unlink(missing_ok=True)
         except OSError:
             pass
