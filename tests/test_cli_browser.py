@@ -6794,5 +6794,33 @@ def test_target_change_restores_auto_expanded_wide_preview_before_layout():
     assert "Preview: Second" in rows[3]
 
 
+def test_prepare_frame_and_pure_paint_frame_contract():
+    from dataclasses import FrozenInstanceError
+
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_clipboard import BrowseCopyConfig
+
+    leaf = VfsNode(id="p1", label="Item", kind="discussion", preview_loader=lambda: "Visit https://example.org")
+    root = VfsNode(id="root", label="announcements", kind="dir", is_dir=True, children_loader=lambda: [leaf])
+    state = BrowserState(root=root, copy_config=BrowseCopyConfig(link_auto_expand=True))
+    console = Console(width=120, height=30, force_terminal=True, color_system="truecolor")
+
+    assert state.enter_link_mode("focus") is True
+    prepared = _cli_browser._prepare_frame(state, console, size=(120, 30))
+    assert prepared.link_mode == "focus"
+    assert prepared.wide_preview is True
+    assert prepared.preview_border == _cli_browser._THEME.border_active_mode
+    with pytest.raises(FrozenInstanceError):
+        prepared.link_mode = None  # type: ignore[misc]
+
+    painted = _cli_browser._paint_frame(prepared, console)
+    built, sz = _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    assert sz == (120, 30)
+    assert painted == built
+
+
+
 
 

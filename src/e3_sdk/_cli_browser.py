@@ -1809,7 +1809,6 @@ class BrowserState:
     downloads_scroll: int = 0
     download_manager: DownloadManager | None = field(default=None, repr=False)
     _downloads_badge_seen: bool = False
-    _download_overlay_hints: str = ""
     base_url: str = ""
     link_mode: str | None = None  # None | "focus" | "list"
     link_cursor: int = 0
@@ -4692,14 +4691,65 @@ def _build_image_visual_block(
     return ([caption], None)
 
 
-def _build_frame_rows(
+@dataclass(frozen=True)
+class _PreparedFrame:
+    """Immutable, reconciled frame snapshot passed into pure :func:`_paint_frame`."""
+
+    term_w: int
+    term_h: int
+    header_h: int
+    body_h: int
+    inner_h: int
+    body_top_row: int
+    body_bot_row: int
+    left_w: int
+    right_w: int
+    # Header
+    breadcrumbs: str
+    link_mode: str | None
+    filter_query: str
+    filtering: bool
+    sel_count: int
+    dl_jobs: tuple[DownloadJob, ...]
+    downloads_badge_seen: bool
+    update_notice: str | None
+    # Body mode & overlays
+    body_kind: str  # "help" | "download_confirm" | "downloads" | "browser"
+    overlay_title: str = ""
+    overlay_border: str = ""
+    overlay_lines: tuple[str, ...] = ()
+    overlay_hints: str = ""
+    # Browser panes
+    preview_border: str = ""
+    raw_preview_title: str = ""
+    rendered_preview: tuple[str, ...] = ()
+    list_title_raw: str = ""
+    list_window: tuple[VfsNode, ...] = ()
+    list_scroll: int = 0
+    list_cursor: int = 0
+    list_selected: frozenset[str] = field(default_factory=frozenset)
+    list_highlight_ids: frozenset[str] = field(default_factory=frozenset)
+    left_special: tuple[str, str] | None = None
+    # Footer
+    pending_quit_confirm: bool = False
+    pending_copy_evict_names: tuple[str, ...] = ()
+    status: str = ""
+    status_level: str = "normal"
+    link_footer_text: str = ""
+    dir_progress: str = ""
+    spinner_char: str = ""
+    wide_preview: bool = False
+    # Graphics output
+    kitty_overlay: str = ""
+
+
+def _prepare_frame(
     state: BrowserState,
     console: Console,
     *,
     size: tuple[int, int] | None = None,
-    _rebuilding: bool = False,
-) -> tuple[list[str], tuple[int, int]]:
-    """Build self-contained absolute-positioned ANSI row strings for the current frame."""
+) -> _PreparedFrame:
+    """Reconcile state, layout active panes/overlays, and return an immutable frame snapshot."""
     if size is None:
         term_sz = shutil.get_terminal_size((console.size.width, console.size.height))
         cols, lines = term_sz.columns, term_sz.lines
@@ -4713,8 +4763,12 @@ def _build_frame_rows(
     body_h = max(6, term_h - header_h - footer_h)
     inner_h = max(4, body_h - 2)  # top + bottom panel border
     state._last_inner_h = inner_h
+    body_top_row = header_h + 1
+    body_bot_row = body_top_row + body_h - 1
 
-    # Reset link mode before computing pane widths so auto-expanded wide_preview restores cleanly.
+    # Reconcile status lifecycle and target changes upfront before layout/painting.
+    state._clear_completed_refresh_status()
+    state.expire_status(on_keypress=False)
     current_target_id = (state.highlighted or state.current_node).id
     if state._last_preview_node_id is not None and current_target_id != state._last_preview_node_id:
         state.exit_link_mode()
@@ -4729,128 +4783,64 @@ def _build_frame_rows(
     left_w, right_w = _compute_pane_widths(
         term_w, wide_preview=state.wide_preview, show_help=state.show_help
     )
+    dl_jobs: tuple[DownloadJob, ...] = tuple(
+        state.download_manager.snapshot() if state.download_manager is not None else ()
+    )
+    spinner = state.spinner_char()
 
-    state._kitty_overlay = ""
-    rows: list[str] = []
+    body_kind = "browser"
+    overlay_title = ""
+    overlay_border = ""
+    overlay_lines: tuple[str, ...] = ()
+    overlay_hints = ""
 
-    # Header (rows 1..3)
-    sel_count = len(state.selected)
-    header_prefix = "e3:// "
-    dl_jobs: list[DownloadJob] = state.download_manager.snapshot() if state.download_manager is not None else []
-    header_suffix_items: list[tuple[str, str]] = []
-    if state.link_mode == "list":
-        header_suffix_items.append(("[LINKS:LIST]", _THEME.status_warning_strong))
-    elif state.link_mode == "focus":
-        header_suffix_items.append(("[LINKS]", _THEME.status_warning_strong))
-    if state.frame.filter_query or state.filtering:
-        clean_filter = _sanitize_terminal_text(state.frame.filter_query, multiline=False)
-        header_suffix_items.append((f"[/{clean_filter}{'_' if state.filtering else ''}]", _THEME.status_warning_strong))
-    if sel_count:
-        header_suffix_items.append((f"[{sel_count} selected]", _THEME.status_success_strong))
-    dl_badge = format_download_header_badge(dl_jobs, seen=state._downloads_badge_seen)
-    if dl_badge is not None:
-        header_suffix_items.append(dl_badge)
-    if state.update_notice and term_w >= _DUAL_PANE_MIN_WIDTH:
-        header_suffix_items.append((_sanitize_terminal_text(state.update_notice, multiline=False), _THEME.status_warning_strong))
-    header_suffix = "  ".join(text for text, _ in header_suffix_items)
-    header_inner_w = _content_budget(term_w)
-    suffix_reserve = (_display_width(header_suffix) + 2) if header_suffix else 0
-    crumbs_budget = max(4, header_inner_w - _display_width(header_prefix) - suffix_reserve)
-    crumbs_str = _truncate_cells(state.breadcrumbs, crumbs_budget)
+    preview_border = ""
+    raw_preview_title = ""
+    rendered_preview: tuple[str, ...] = ()
+    list_title_raw = ""
+    list_window: tuple[VfsNode, ...] = ()
+    list_scroll = 0
+    list_cursor = 0
+    list_highlight_ids: frozenset[str] = frozenset()
+    left_special: tuple[str, str] | None = None
+    kitty_overlay = ""
 
-    rows.append("\x1b[1;1H\x1b[0m\x1b[2K" + _box_top_row(1, 1, term_w, _THEME.border_primary, None, console))
-    header_row = [
-        "\x1b[2;1H\x1b[0m\x1b[2K",
-        f"\x1b[2;1H{_style_str('│', _THEME.border_primary, console)}",
-        f"\x1b[2;3H{_style_str(header_prefix, _THEME.status_info_strong, console)}",
-        _style_str(crumbs_str, _THEME.text_strong, console),
-    ]
-    if header_suffix_items:
-        suffix_col = max(3, term_w - 1 - _display_width(header_suffix))
-        styled_suffix = "  ".join(_style_str(text, st, console) for text, st in header_suffix_items)
-        header_row.append(
-            f"\x1b[2;{suffix_col}H\x1b[0m\x1b[K{styled_suffix}"
-        )
-    header_row.append(f"\x1b[2;{term_w}H\x1b[0m\x1b[K{_style_str('│', _THEME.border_primary, console)}\x1b[0m")
-    rows.append("".join(header_row))
-    rows.append("\x1b[3;1H\x1b[0m\x1b[2K" + _box_bottom_row(3, 1, term_w, _THEME.border_primary, console))
-
-    body_top_row = header_h + 1
-    body_bot_row = body_top_row + body_h - 1
-    state._download_overlay_hints = ""
-
-    # Body
     if state.show_help:
+        body_kind = "help"
         all_help_lines = _render_help_lines(_content_budget(term_w), console)
         help_max_scroll = max(0, len(all_help_lines) - inner_h)
         state._last_help_max_scroll = help_max_scroll
         state.help_scroll = max(0, min(state.help_scroll, help_max_scroll))
-        help_lines = all_help_lines[state.help_scroll : state.help_scroll + inner_h]
-        help_title = "Keybindings (↑/↓ scroll, Esc/? close)"
+        overlay_lines = tuple(all_help_lines[state.help_scroll : state.help_scroll + inner_h])
+        overlay_title = "Keybindings (↑/↓ scroll, Esc/? close)"
         if help_max_scroll > 0:
-            help_title += f" ({state.help_scroll + 1}/{len(all_help_lines)})"
-        rows.append(
-            f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
-            + _box_top_row(
-                body_top_row,
-                1,
-                term_w,
-                _THEME.border_help,
-                help_title,
-                console,
-            )
-        )
-        for offset in range(inner_h):
-            r = body_top_row + 1 + offset
-            text_line = help_lines[offset] if offset < len(help_lines) else ""
-            rows.append(
-                f"\x1b[{r};1H\x1b[0m\x1b[2K"
-                f"\x1b[{r};1H{_style_str('│', _THEME.border_help, console)}"
-                f"\x1b[{r};3H{text_line}"
-                f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', _THEME.border_help, console)}\x1b[0m"
-            )
-        rows.append(
-            f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
-            + _box_bottom_row(body_bot_row, 1, term_w, _THEME.border_help, console)
-        )
+            overlay_title += f" ({state.help_scroll + 1}/{len(all_help_lines)})"
+        overlay_border = _THEME.border_help
     elif state.download_confirm is not None:
+        body_kind = "download_confirm"
         ov_title, ov_lines, ov_hints = build_confirm_overlay_lines(
             state.download_confirm,
             _content_budget(term_w),
             inner_h,
-            state.spinner_char(),
+            spinner,
             display_width=_display_width,
             truncate_cells=_truncate_cells,
             sanitize=lambda s: _sanitize_terminal_text(s, multiline=False),
             style=lambda t, st: _style_str(t, st, console) if st else t,
         )
-        state._download_overlay_hints = ov_hints
-        border_col = _THEME.border_active_mode if state.download_confirm.editing_path else _THEME.border_primary
-        rows.append(
-            f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
-            + _box_top_row(body_top_row, 1, term_w, border_col, ov_title, console)
-        )
-        for offset in range(inner_h):
-            r = body_top_row + 1 + offset
-            text_line = ov_lines[offset] if offset < len(ov_lines) else ""
-            rows.append(
-                f"\x1b[{r};1H\x1b[0m\x1b[2K"
-                f"\x1b[{r};1H{_style_str('│', border_col, console)}"
-                f"\x1b[{r};3H{text_line}"
-                f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', border_col, console)}\x1b[0m"
-            )
-        rows.append(
-            f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
-            + _box_bottom_row(body_bot_row, 1, term_w, border_col, console)
-        )
+        overlay_title = ov_title
+        overlay_lines = tuple(ov_lines)
+        overlay_hints = ov_hints
+        overlay_border = _THEME.border_active_mode if state.download_confirm.editing_path else _THEME.border_primary
     elif state.show_downloads:
+        body_kind = "downloads"
         ov_title, ov_lines, ov_hints, new_cur, new_scroll = build_downloads_overlay_lines(
-            dl_jobs,
+            list(dl_jobs),
             state.downloads_cursor,
             state.downloads_scroll,
             _content_budget(term_w),
             inner_h,
-            state.spinner_char(),
+            spinner,
             display_width=_display_width,
             truncate_cells=_truncate_cells,
             sanitize=lambda s: _sanitize_terminal_text(s, multiline=False),
@@ -4858,32 +4848,17 @@ def _build_frame_rows(
         )
         state.downloads_cursor = new_cur
         state.downloads_scroll = new_scroll
-        state._download_overlay_hints = ov_hints
-        border_col = _THEME.border_primary
-        rows.append(
-            f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
-            + _box_top_row(body_top_row, 1, term_w, border_col, ov_title, console)
-        )
-        for offset in range(inner_h):
-            r = body_top_row + 1 + offset
-            text_line = ov_lines[offset] if offset < len(ov_lines) else ""
-            rows.append(
-                f"\x1b[{r};1H\x1b[0m\x1b[2K"
-                f"\x1b[{r};1H{_style_str('│', border_col, console)}"
-                f"\x1b[{r};3H{text_line}"
-                f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', border_col, console)}\x1b[0m"
-            )
-        rows.append(
-            f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
-            + _box_bottom_row(body_bot_row, 1, term_w, border_col, console)
-        )
+        overlay_title = ov_title
+        overlay_lines = tuple(ov_lines)
+        overlay_hints = ov_hints
+        overlay_border = _THEME.border_primary
     else:
         loading_entries = state.is_loading_entries()
-        rendered_preview: list[str] | None = None
-        raw_preview_title = ""
-        if right_w > 0:
-            preview_content_w = _content_budget(right_w)
-            right_x = left_w + 1
+
+        def _layout_preview(cur_left_w: int, cur_right_w: int) -> tuple[list[str], str, str, bool]:
+            local_kitty_overlay = ""
+            preview_content_w = _content_budget(cur_right_w)
+            right_x = cur_left_w + 1
             target = state.highlighted or state.current_node
             loading_preview = state.is_loading_preview(target)
             payload = state.current_preview_payload()
@@ -4892,7 +4867,6 @@ def _build_frame_rows(
             total_lines = 0
             max_scroll = 0
             title_badge = ""
-            preview_border = _THEME.border_active_mode if state.link_mode is not None else _THEME.border_secondary
             extracted_links: list[_PreviewLink] = []
             seg_lines_for_render: list[list[Any]] | None = None
             text_lines_for_render: list[str] | None = None
@@ -5171,8 +5145,8 @@ def _build_frame_rows(
                                 console,
                             )
                             prefix_list = [hdr, *([""] * img_rows_h), ""]
-                            kitty_col = (right_x + 2) if left_w else 3
-                            state._kitty_overlay = encode_kitty_graphics(
+                            kitty_col = (right_x + 2) if cur_left_w else 3
+                            local_kitty_overlay = encode_kitty_graphics(
                                 png_bytes,
                                 row=body_top_row + 2,
                                 col=kitty_col,
@@ -5420,11 +5394,10 @@ def _build_frame_rows(
                 state._preview_links_synced_key = (target.id, state.raw_preview, state.pdf_page)
             if state.link_mode is not None and not extracted_links:
                 state.exit_link_mode()
-                if not _rebuilding:
-                    return _build_frame_rows(state, console, size=size, _rebuilding=True)
+                return ([], "", "", True)
 
             if state.link_mode == "list":
-                state._kitty_overlay = ""
+                local_kitty_overlay = ""
                 rendered_preview, total_lines, max_scroll = _render_unique_links_lines(
                     state, preview_content_w, inner_h, console
                 )
@@ -5451,7 +5424,7 @@ def _build_frame_rows(
                     mixed_lines=mixed_lines_for_render,
                 )
                 if kitty_placements and state.link_mode is None:
-                    kitty_col = (right_x + 2) if left_w else 3
+                    kitty_col = (right_x + 2) if cur_left_w else 3
                     overlay_parts: list[str] = []
                     for p in kitty_placements:
                         if p.abs_start_line >= last_vis_start and (p.abs_start_line + p.rows) <= last_vis_end:
@@ -5466,7 +5439,7 @@ def _build_frame_rows(
                                 )
                             )
                     if overlay_parts:
-                        state._kitty_overlay = "".join(overlay_parts)
+                        local_kitty_overlay = "".join(overlay_parts)
                 raw_preview_title = f"Preview: {_node_full_label(target)}"
                 if state.raw_preview:
                     raw_preview_title += " [RAW]"
@@ -5477,26 +5450,26 @@ def _build_frame_rows(
                 elif max_scroll > 0:
                     raw_preview_title += f" ({state.preview_scroll + 1}/{total_lines})"
 
-        if left_w == 0:
-            rows.append(
-                f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
-                + _box_top_row(body_top_row, 1, term_w, preview_border, raw_preview_title, console)
-            )
-            for offset in range(inner_h):
-                r = body_top_row + 1 + offset
-                p_line = rendered_preview[offset] if rendered_preview and offset < len(rendered_preview) else ""
-                rows.append(
-                    f"\x1b[{r};1H\x1b[0m\x1b[2K"
-                    f"\x1b[{r};1H{_style_str('│', preview_border, console)}"
-                    f"\x1b[{r};3H{p_line}"
-                    f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', preview_border, console)}\x1b[0m"
+            return (rendered_preview or [], raw_preview_title, local_kitty_overlay, False)
+
+        if right_w > 0:
+            prev_lines, raw_preview_title, kitty_overlay, exited_link_mode = _layout_preview(left_w, right_w)
+            rendered_preview = tuple(prev_lines)
+            if exited_link_mode:
+                left_w, right_w = _compute_pane_widths(
+                    term_w, wide_preview=state.wide_preview, show_help=state.show_help
                 )
-            rows.append(
-                f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
-                + _box_bottom_row(body_bot_row, 1, term_w, preview_border, console)
-            )
-        else:
-            left_inner_w = max(11, left_w - 5)  # borders + left padding (2) + right padding (1)
+                if right_w > 0:
+                    prev_lines, raw_preview_title, kitty_overlay, _ = _layout_preview(left_w, right_w)
+                    rendered_preview = tuple(prev_lines)
+                else:
+                    raw_preview_title = ""
+                    kitty_overlay = ""
+                    rendered_preview = ()
+
+        preview_border = _THEME.border_active_mode if state.link_mode is not None else _THEME.border_secondary
+
+        if left_w > 0:
             entries = state.current_entries()
             state.clamp_cursor()
             if entries:
@@ -5504,26 +5477,16 @@ def _build_frame_rows(
                     state.frame.scroll = state.frame.cursor
                 elif state.frame.cursor >= state.frame.scroll + inner_h:
                     state.frame.scroll = state.frame.cursor - inner_h + 1
-            window = entries[state.frame.scroll : state.frame.scroll + inner_h]
-
+            list_scroll = state.frame.scroll
+            list_cursor = state.frame.cursor
+            list_window = tuple(entries[list_scroll : list_scroll + inner_h])
+            list_highlight_ids = state.frame.highlight_ids
             list_title_raw = (
                 f"{state.current_node.label} (loading...)"
                 if loading_entries
                 else f"{state.current_node.label} ({len(entries)})"
             )
-            right_x = left_w + 1
-            top_row = (
-                f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
-                + _box_top_row(body_top_row, 1, left_w, _THEME.border_primary, list_title_raw, console)
-            )
-            if right_w > 0:
-                top_row += _box_top_row(
-                    body_top_row, right_x, right_w, preview_border, raw_preview_title, console
-                )
-            rows.append(top_row)
-
             left_msg_w = max(8, _content_budget(left_w) - 1)
-            left_special: tuple[str, str] | None = None
             if state.current_error:
                 left_special = (
                     _truncate_cells(f"Error: {state.current_error}", left_msg_w),
@@ -5532,9 +5495,9 @@ def _build_frame_rows(
             elif loading_entries:
                 prog = state.current_dir_progress()
                 msg = (
-                    f"{state.spinner_char()} {prog}"
+                    f"{spinner} {prog}"
                     if prog
-                    else f"{state.spinner_char()} Loading {state.current_node.label}..."
+                    else f"{spinner} Loading {state.current_node.label}..."
                 )
                 left_special = (
                     _truncate_cells(msg, left_msg_w),
@@ -5546,208 +5509,369 @@ def _build_frame_rows(
                     _THEME.text_muted,
                 )
 
-            for offset in range(inner_h):
-                r = body_top_row + 1 + offset
-                parts = [
-                    f"\x1b[{r};1H\x1b[0m\x1b[2K",
-                    f"\x1b[{r};1H{_style_str('│', _THEME.border_primary, console)}",
-                ]
-                if left_special is not None:
-                    if offset == 0:
-                        msg, msg_style = left_special
-                        parts.append(f"\x1b[{r};4H{_style_str(msg, msg_style, console)}")
-                elif offset < len(window):
-                    node = window[offset]
-                    idx = state.frame.scroll + offset
-                    is_cur = idx == state.frame.cursor
-                    is_sel = node.id in state.selected
-                    is_hl = node.id in state.frame.highlight_ids
-                    chk, name_str, info_str = _format_list_row(
-                        node,
-                        is_sel=is_sel,
-                        inner_width=left_inner_w,
-                        show_checkbox=bool(sel_count),
-                    )
-                    if is_cur:
-                        cur_name_style = (
-                            _THEME.item_selected_cursor
-                            if is_sel
-                            else (
-                                _THEME.item_highlight_cursor
-                                if is_hl
-                                else (
-                                    _THEME.item_dir_cursor
-                                    if node.is_dir
-                                    else (
-                                        _THEME.text_disabled_cursor
-                                        if not node.downloadable
-                                        else _THEME.text_strong
-                                    )
-                                )
-                            )
-                        )
-                        use_prefix_style = (
-                            bool(_node_prefix(node))
-                            and not is_sel
-                            and not is_hl
-                            and node.downloadable
-                        )
-                        styled_name = _style_name_with_prefix(
-                            name_str,
-                            use_prefix_style,
-                            cur_name_style,
-                            _THEME.item_prefix_cursor,
-                            console,
-                        )
-                        parts.append(f"\x1b[{r};3H{_style_str('▎', _THEME.cursor_browse, console)}")
-                        if chk:
-                            cur_chk_style = (
-                                _THEME.item_selected_cursor
-                                if is_sel
-                                else (_THEME.text_disabled_cursor if not node.downloadable else _THEME.cursor_browse)
-                            )
-                            parts.append(
-                                f"\x1b[{r};4H{_style_str(chk, cur_chk_style, console)}"
-                                " "
-                                f"{styled_name}"
-                            )
-                        else:
-                            parts.append(f"\x1b[{r};4H{styled_name}")
-                        if info_str:
-                            cur_info_style = (
-                                _THEME.item_upcoming_meta
-                                if (is_hl or node.meta.get("overview_bucket") == "upcoming")
-                                else _THEME.text_default
-                            )
-                            info_col = max(4, left_w - 1 - _display_width(info_str))
-                            styled_info = _style_row_metadata(node, info_str, cur_info_style, console)
-                            if info_col > 4:
-                                parts.append(
-                                    f"\x1b[{r};{info_col - 1}H\x1b[0m\x1b[K {styled_info}"
-                                )
-                            else:
-                                parts.append(
-                                    f"\x1b[{r};{info_col}H\x1b[0m\x1b[K{styled_info}"
-                                )
-                    else:
-                        if is_hl:
-                            parts.append(f"\x1b[{r};3H{_style_str('•', _THEME.highlight_marker, console)}")
-                        chk_style = (
-                            _THEME.item_selected_cursor
-                            if is_sel
-                            else (_THEME.text_disabled if not node.downloadable else _THEME.text_default)
-                        )
-                        name_style = (
-                            _THEME.item_selected
-                            if is_sel
-                            else (
-                                _THEME.item_highlight
-                                if is_hl
-                                else (
-                                    _THEME.item_dir
-                                    if node.is_dir
-                                    else (
-                                        _THEME.text_disabled
-                                        if not node.downloadable
-                                        else _THEME.text_default
-                                    )
-                                )
-                            )
-                        )
-                        use_prefix_style = (
-                            bool(_node_prefix(node))
-                            and not is_sel
-                            and not is_hl
-                            and node.downloadable
-                        )
-                        styled_name = _style_name_with_prefix(
-                            name_str,
-                            use_prefix_style,
-                            name_style,
-                            _THEME.item_prefix,
-                            console,
-                        )
-                        if chk:
-                            parts.append(
-                                f"\x1b[{r};4H{_style_str(chk, chk_style, console)}"
-                                " "
-                                f"{styled_name}"
-                            )
-                        else:
-                            parts.append(f"\x1b[{r};4H{styled_name}")
-                        if info_str:
-                            row_info_style = (
-                                _THEME.item_upcoming_meta
-                                if (is_hl or node.meta.get("overview_bucket") == "upcoming")
-                                else _THEME.text_muted
-                            )
-                            info_col = max(4, left_w - 1 - _display_width(info_str))
-                            styled_info = _style_row_metadata(node, info_str, row_info_style, console)
-                            if info_col > 4:
-                                parts.append(
-                                    f"\x1b[{r};{info_col - 1}H\x1b[0m\x1b[K {styled_info}"
-                                )
-                            else:
-                                parts.append(
-                                    f"\x1b[{r};{info_col}H\x1b[0m\x1b[K{styled_info}"
-                                )
+    footer_inner_w = _content_budget(term_w)
+    link_footer_text = (
+        _format_link_footer_bar(state, footer_inner_w, console)
+        if state.link_mode is not None
+        else ""
+    )
+    copy_evict_names = (
+        state.pending_copy_confirm.evict_names
+        if state.pending_copy_confirm is not None
+        else ()
+    )
 
-                # Isolation barrier: wipe left spillover before painting left right-border.
-                parts.append(f"\x1b[{r};{left_w}H\x1b[0m\x1b[K{_style_str('│', _THEME.border_primary, console)}")
-                if right_w > 0:
-                    parts.append(f"\x1b[{r};{right_x}H{_style_str('│', preview_border, console)}")
-                    p_line = rendered_preview[offset] if rendered_preview and offset < len(rendered_preview) else ""
-                    parts.append(f"\x1b[{r};{right_x + 2}H{p_line}")
-                    parts.append(
-                        f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', preview_border, console)}\x1b[0m"
-                    )
-                else:
-                    parts.append("\x1b[0m")
-                rows.append("".join(parts))
+    return _PreparedFrame(
+        term_w=term_w,
+        term_h=term_h,
+        header_h=header_h,
+        body_h=body_h,
+        inner_h=inner_h,
+        body_top_row=body_top_row,
+        body_bot_row=body_bot_row,
+        left_w=left_w,
+        right_w=right_w,
+        breadcrumbs=state.breadcrumbs,
+        link_mode=state.link_mode,
+        filter_query=state.frame.filter_query,
+        filtering=state.filtering,
+        sel_count=len(state.selected),
+        dl_jobs=dl_jobs,
+        downloads_badge_seen=state._downloads_badge_seen,
+        update_notice=state.update_notice,
+        body_kind=body_kind,
+        overlay_title=overlay_title,
+        overlay_border=overlay_border,
+        overlay_lines=overlay_lines,
+        overlay_hints=overlay_hints,
+        preview_border=preview_border,
+        raw_preview_title=raw_preview_title,
+        rendered_preview=rendered_preview,
+        list_title_raw=list_title_raw,
+        list_window=list_window,
+        list_scroll=list_scroll,
+        list_cursor=list_cursor,
+        list_selected=frozenset(state.selected),
+        list_highlight_ids=list_highlight_ids,
+        left_special=left_special,
+        pending_quit_confirm=state.pending_quit_confirm,
+        pending_copy_evict_names=copy_evict_names,
+        status=state.status,
+        status_level=state.status_level,
+        link_footer_text=link_footer_text,
+        dir_progress=state.current_dir_progress() or "",
+        spinner_char=spinner,
+        wide_preview=state.wide_preview,
+        kitty_overlay=kitty_overlay,
+    )
 
-            bot_row = (
-                f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
-                + _box_bottom_row(body_bot_row, 1, left_w, _THEME.border_primary, console)
+
+def _paint_frame(frame: _PreparedFrame, console: Console) -> list[str]:
+    """Render absolute-positioned ANSI rows purely from an immutable :class:`_PreparedFrame`."""
+    term_w = frame.term_w
+    term_h = frame.term_h
+    inner_h = frame.inner_h
+    body_top_row = frame.body_top_row
+    body_bot_row = frame.body_bot_row
+    left_w = frame.left_w
+    right_w = frame.right_w
+    sel_count = frame.sel_count
+    rows: list[str] = []
+
+    # Header (rows 1..3)
+    header_prefix = "e3:// "
+    header_suffix_items: list[tuple[str, str]] = []
+    if frame.link_mode == "list":
+        header_suffix_items.append(("[LINKS:LIST]", _THEME.status_warning_strong))
+    elif frame.link_mode == "focus":
+        header_suffix_items.append(("[LINKS]", _THEME.status_warning_strong))
+    if frame.filter_query or frame.filtering:
+        clean_filter = _sanitize_terminal_text(frame.filter_query, multiline=False)
+        header_suffix_items.append(
+            (f"[/{clean_filter}{'_' if frame.filtering else ''}]", _THEME.status_warning_strong)
+        )
+    if sel_count:
+        header_suffix_items.append((f"[{sel_count} selected]", _THEME.status_success_strong))
+    dl_badge = format_download_header_badge(list(frame.dl_jobs), seen=frame.downloads_badge_seen)
+    if dl_badge is not None:
+        header_suffix_items.append(dl_badge)
+    if frame.update_notice and term_w >= _DUAL_PANE_MIN_WIDTH:
+        header_suffix_items.append(
+            (_sanitize_terminal_text(frame.update_notice, multiline=False), _THEME.status_warning_strong)
+        )
+    header_suffix = "  ".join(text for text, _ in header_suffix_items)
+    header_inner_w = _content_budget(term_w)
+    suffix_reserve = (_display_width(header_suffix) + 2) if header_suffix else 0
+    crumbs_budget = max(4, header_inner_w - _display_width(header_prefix) - suffix_reserve)
+    crumbs_str = _truncate_cells(frame.breadcrumbs, crumbs_budget)
+
+    rows.append("\x1b[1;1H\x1b[0m\x1b[2K" + _box_top_row(1, 1, term_w, _THEME.border_primary, None, console))
+    header_row = [
+        "\x1b[2;1H\x1b[0m\x1b[2K",
+        f"\x1b[2;1H{_style_str('│', _THEME.border_primary, console)}",
+        f"\x1b[2;3H{_style_str(header_prefix, _THEME.status_info_strong, console)}",
+        _style_str(crumbs_str, _THEME.text_strong, console),
+    ]
+    if header_suffix_items:
+        suffix_col = max(3, term_w - 1 - _display_width(header_suffix))
+        styled_suffix = "  ".join(_style_str(text, st, console) for text, st in header_suffix_items)
+        header_row.append(
+            f"\x1b[2;{suffix_col}H\x1b[0m\x1b[K{styled_suffix}"
+        )
+    header_row.append(f"\x1b[2;{term_w}H\x1b[0m\x1b[K{_style_str('│', _THEME.border_primary, console)}\x1b[0m")
+    rows.append("".join(header_row))
+    rows.append("\x1b[3;1H\x1b[0m\x1b[2K" + _box_bottom_row(3, 1, term_w, _THEME.border_primary, console))
+
+    # Body
+    if frame.body_kind != "browser":
+        border_col = frame.overlay_border
+        rows.append(
+            f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
+            + _box_top_row(body_top_row, 1, term_w, border_col, frame.overlay_title, console)
+        )
+        for offset in range(inner_h):
+            r = body_top_row + 1 + offset
+            text_line = frame.overlay_lines[offset] if offset < len(frame.overlay_lines) else ""
+            rows.append(
+                f"\x1b[{r};1H\x1b[0m\x1b[2K"
+                f"\x1b[{r};1H{_style_str('│', border_col, console)}"
+                f"\x1b[{r};3H{text_line}"
+                f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', border_col, console)}\x1b[0m"
             )
+        rows.append(
+            f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
+            + _box_bottom_row(body_bot_row, 1, term_w, border_col, console)
+        )
+    elif left_w == 0:
+        rows.append(
+            f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
+            + _box_top_row(body_top_row, 1, term_w, frame.preview_border, frame.raw_preview_title, console)
+        )
+        for offset in range(inner_h):
+            r = body_top_row + 1 + offset
+            p_line = frame.rendered_preview[offset] if offset < len(frame.rendered_preview) else ""
+            rows.append(
+                f"\x1b[{r};1H\x1b[0m\x1b[2K"
+                f"\x1b[{r};1H{_style_str('│', frame.preview_border, console)}"
+                f"\x1b[{r};3H{p_line}"
+                f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', frame.preview_border, console)}\x1b[0m"
+            )
+        rows.append(
+            f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
+            + _box_bottom_row(body_bot_row, 1, term_w, frame.preview_border, console)
+        )
+    else:
+        left_inner_w = max(11, left_w - 5)  # borders + left padding (2) + right padding (1)
+        right_x = left_w + 1
+        top_row = (
+            f"\x1b[{body_top_row};1H\x1b[0m\x1b[2K"
+            + _box_top_row(body_top_row, 1, left_w, _THEME.border_primary, frame.list_title_raw, console)
+        )
+        if right_w > 0:
+            top_row += _box_top_row(
+                body_top_row, right_x, right_w, frame.preview_border, frame.raw_preview_title, console
+            )
+        rows.append(top_row)
+
+        for offset in range(inner_h):
+            r = body_top_row + 1 + offset
+            parts = [
+                f"\x1b[{r};1H\x1b[0m\x1b[2K",
+                f"\x1b[{r};1H{_style_str('│', _THEME.border_primary, console)}",
+            ]
+            if frame.left_special is not None:
+                if offset == 0:
+                    msg, msg_style = frame.left_special
+                    parts.append(f"\x1b[{r};4H{_style_str(msg, msg_style, console)}")
+            elif offset < len(frame.list_window):
+                node = frame.list_window[offset]
+                idx = frame.list_scroll + offset
+                is_cur = idx == frame.list_cursor
+                is_sel = node.id in frame.list_selected
+                is_hl = node.id in frame.list_highlight_ids
+                chk, name_str, info_str = _format_list_row(
+                    node,
+                    is_sel=is_sel,
+                    inner_width=left_inner_w,
+                    show_checkbox=bool(sel_count),
+                )
+                if is_cur:
+                    cur_name_style = (
+                        _THEME.item_selected_cursor
+                        if is_sel
+                        else (
+                            _THEME.item_highlight_cursor
+                            if is_hl
+                            else (
+                                _THEME.item_dir_cursor
+                                if node.is_dir
+                                else (
+                                    _THEME.text_disabled_cursor
+                                    if not node.downloadable
+                                    else _THEME.text_strong
+                                )
+                            )
+                        )
+                    )
+                    use_prefix_style = (
+                        bool(_node_prefix(node))
+                        and not is_sel
+                        and not is_hl
+                        and node.downloadable
+                    )
+                    styled_name = _style_name_with_prefix(
+                        name_str,
+                        use_prefix_style,
+                        cur_name_style,
+                        _THEME.item_prefix_cursor,
+                        console,
+                    )
+                    parts.append(f"\x1b[{r};3H{_style_str('▎', _THEME.cursor_browse, console)}")
+                    if chk:
+                        cur_chk_style = (
+                            _THEME.item_selected_cursor
+                            if is_sel
+                            else (_THEME.text_disabled_cursor if not node.downloadable else _THEME.cursor_browse)
+                        )
+                        parts.append(
+                            f"\x1b[{r};4H{_style_str(chk, cur_chk_style, console)}"
+                            " "
+                            f"{styled_name}"
+                        )
+                    else:
+                        parts.append(f"\x1b[{r};4H{styled_name}")
+                    if info_str:
+                        cur_info_style = (
+                            _THEME.item_upcoming_meta
+                            if (is_hl or node.meta.get("overview_bucket") == "upcoming")
+                            else _THEME.text_default
+                        )
+                        info_col = max(4, left_w - 1 - _display_width(info_str))
+                        styled_info = _style_row_metadata(node, info_str, cur_info_style, console)
+                        if info_col > 4:
+                            parts.append(
+                                f"\x1b[{r};{info_col - 1}H\x1b[0m\x1b[K {styled_info}"
+                            )
+                        else:
+                            parts.append(
+                                f"\x1b[{r};{info_col}H\x1b[0m\x1b[K{styled_info}"
+                            )
+                else:
+                    if is_hl:
+                        parts.append(f"\x1b[{r};3H{_style_str('•', _THEME.highlight_marker, console)}")
+                    chk_style = (
+                        _THEME.item_selected_cursor
+                        if is_sel
+                        else (_THEME.text_disabled if not node.downloadable else _THEME.text_default)
+                    )
+                    name_style = (
+                        _THEME.item_selected
+                        if is_sel
+                        else (
+                            _THEME.item_highlight
+                            if is_hl
+                            else (
+                                _THEME.item_dir
+                                if node.is_dir
+                                else (
+                                    _THEME.text_disabled
+                                    if not node.downloadable
+                                    else _THEME.text_default
+                                )
+                            )
+                        )
+                    )
+                    use_prefix_style = (
+                        bool(_node_prefix(node))
+                        and not is_sel
+                        and not is_hl
+                        and node.downloadable
+                    )
+                    styled_name = _style_name_with_prefix(
+                        name_str,
+                        use_prefix_style,
+                        name_style,
+                        _THEME.item_prefix,
+                        console,
+                    )
+                    if chk:
+                        parts.append(
+                            f"\x1b[{r};4H{_style_str(chk, chk_style, console)}"
+                            " "
+                            f"{styled_name}"
+                        )
+                    else:
+                        parts.append(f"\x1b[{r};4H{styled_name}")
+                    if info_str:
+                        row_info_style = (
+                            _THEME.item_upcoming_meta
+                            if (is_hl or node.meta.get("overview_bucket") == "upcoming")
+                            else _THEME.text_muted
+                        )
+                        info_col = max(4, left_w - 1 - _display_width(info_str))
+                        styled_info = _style_row_metadata(node, info_str, row_info_style, console)
+                        if info_col > 4:
+                            parts.append(
+                                f"\x1b[{r};{info_col - 1}H\x1b[0m\x1b[K {styled_info}"
+                            )
+                        else:
+                            parts.append(
+                                f"\x1b[{r};{info_col}H\x1b[0m\x1b[K{styled_info}"
+                            )
+
+            # Isolation barrier: wipe left spillover before painting left right-border.
+            parts.append(f"\x1b[{r};{left_w}H\x1b[0m\x1b[K{_style_str('│', _THEME.border_primary, console)}")
             if right_w > 0:
-                bot_row += _box_bottom_row(body_bot_row, right_x, right_w, preview_border, console)
-            rows.append(bot_row)
+                parts.append(f"\x1b[{r};{right_x}H{_style_str('│', frame.preview_border, console)}")
+                p_line = frame.rendered_preview[offset] if offset < len(frame.rendered_preview) else ""
+                parts.append(f"\x1b[{r};{right_x + 2}H{p_line}")
+                parts.append(
+                    f"\x1b[{r};{term_w}H\x1b[0m\x1b[K{_style_str('│', frame.preview_border, console)}\x1b[0m"
+                )
+            else:
+                parts.append("\x1b[0m")
+            rows.append("".join(parts))
+
+        bot_row = (
+            f"\x1b[{body_bot_row};1H\x1b[0m\x1b[2K"
+            + _box_bottom_row(body_bot_row, 1, left_w, _THEME.border_primary, console)
+        )
+        if right_w > 0:
+            bot_row += _box_bottom_row(body_bot_row, right_x, right_w, frame.preview_border, console)
+        rows.append(bot_row)
 
     # Footer (rows term_h - 2 .. term_h)
     footer_top = term_h - 2
     footer_mid = term_h - 1
     footer_bot = term_h
     footer_inner_w = _content_budget(term_w)
-    state._clear_completed_refresh_status()
-    state.expire_status(on_keypress=False)
-    if state.pending_quit_confirm:
+    if frame.pending_quit_confirm:
         prompt = "Active download(s) still running — quit and cancel? [y/N]"
         footer_text = _style_str(_truncate_cells(prompt, footer_inner_w), _THEME.status_warning_strong, console)
-    elif state.pending_copy_confirm is not None:
-        names = ", ".join(state.pending_copy_confirm.evict_names[:3])
-        if len(state.pending_copy_confirm.evict_names) > 3:
-            names += f" +{len(state.pending_copy_confirm.evict_names) - 3}"
+    elif frame.pending_copy_evict_names:
+        names = ", ".join(frame.pending_copy_evict_names[:3])
+        if len(frame.pending_copy_evict_names) > 3:
+            names += f" +{len(frame.pending_copy_evict_names) - 3}"
         prompt = f"Evict recent clipboard file(s) ({names})? [y/N] (tune E3_COPY_CACHE_MB)"
         footer_text = _style_str(_truncate_cells(prompt, footer_inner_w), _THEME.status_warning_strong, console)
-    elif state.download_confirm is not None or state.show_downloads:
-        hints = state._download_overlay_hints
-        footer_text = _style_str(_truncate_cells(hints, footer_inner_w), _THEME.text_muted, console)
-    elif state.status:
-        status_style = _THEME.status_error_strong if state.status_level == "error" else _THEME.status_warning_strong
+    elif frame.body_kind in ("download_confirm", "downloads"):
+        footer_text = _style_str(_truncate_cells(frame.overlay_hints, footer_inner_w), _THEME.text_muted, console)
+    elif frame.status:
+        status_style = _THEME.status_error_strong if frame.status_level == "error" else _THEME.status_warning_strong
         footer_text = _style_str(
-            _truncate_cells(state.status, footer_inner_w), status_style, console
+            _truncate_cells(frame.status, footer_inner_w), status_style, console
         )
-    elif state.link_mode is not None:
-        footer_text = _format_link_footer_bar(state, footer_inner_w, console)
-    elif dir_prog := state.current_dir_progress():
+    elif frame.link_mode is not None:
+        footer_text = frame.link_footer_text
+    elif frame.dir_progress:
         footer_text = _style_str(
-            _truncate_cells(f"{state.spinner_char()} {dir_prog}", footer_inner_w),
+            _truncate_cells(f"{frame.spinner_char} {frame.dir_progress}", footer_inner_w),
             _THEME.status_info,
             console,
         )
     else:
         dl_bar = format_download_footer_bar(
-            dl_jobs,
+            list(frame.dl_jobs),
             footer_inner_w,
             display_width=_display_width,
             truncate_cells=_truncate_cells,
@@ -5755,7 +5879,7 @@ def _build_frame_rows(
         if dl_bar is not None:
             footer_text = _style_str(dl_bar, _THEME.status_info, console)
         else:
-            if state.wide_preview:
+            if frame.wide_preview:
                 hints = "↑/↓ scroll · PgUp/PgDn half-page · g/G top/end · m raw · f/u links · o web · y copy · d dl · Esc/Tab back"
             else:
                 hints = "↑/↓ · →/← · J/K preview · o web · f/u links · Space sel · y/Y copy · d dl · t tasks · / filter · ? help · q quit"
@@ -5774,8 +5898,20 @@ def _build_frame_rows(
         f"\x1b[{footer_bot};1H\x1b[0m\x1b[2K"
         + _box_bottom_row(footer_bot, 1, term_w, _THEME.border_muted, console)
     )
-    return rows, (term_w, term_h)
+    return rows
 
+
+def _build_frame_rows(
+    state: BrowserState,
+    console: Console,
+    *,
+    size: tuple[int, int] | None = None,
+) -> tuple[list[str], tuple[int, int]]:
+    """Build self-contained absolute-positioned ANSI row strings for the current frame."""
+    prepared = _prepare_frame(state, console, size=size)
+    state._kitty_overlay = prepared.kitty_overlay
+    rows = _paint_frame(prepared, console)
+    return rows, (prepared.term_w, prepared.term_h)
 
 def _render_frame(
     state: BrowserState,
