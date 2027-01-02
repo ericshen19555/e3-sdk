@@ -6586,4 +6586,213 @@ def test_open_local_file_rich_detail_single_and_multi_attachments(tmp_path: Path
         loader.close()
 
 
+def test_inline_image_link_mode_focus_and_open_local(tmp_path):
+    import base64
+    import stat
+
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser, _cli_preview
+    from e3_sdk._cli_clipboard import ClipboardStagingCache
+
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    img_path = tmp_path / "cached_img.png"
+    img_path.write_bytes(png_bytes)
+
+    base = "https://e3.example"
+    ws_img = f"{base}/webservice/pluginfile.php/10/mod_forum/post/1/bottle%20%281%29.jpg"
+    browser_img = f"{base}/pluginfile.php/10/mod_forum/post/1/bottle%20%281%29.jpg"
+    md = f"Lost water bottle\n\n![image]({ws_img})\n"
+    leaf = VfsNode(id="disc_img", label="Lost bottle", kind="discussion", preview_loader=lambda: md)
+    root = VfsNode(id="root", label="announcements", kind="dir", is_dir=True, children_loader=lambda: [leaf])
+    payload = _cli_preview.PreviewPayload(
+        mode="markdown",
+        text=md,
+        inline_images={ws_img: img_path},
+        inline_image_meta={ws_img: {"dimensions": "280x497"}},
+    )
+
+    class _PayloadLoader:
+        def get_children_state(self, node):
+            return ("ready", [leaf], None) if node.id == "root" else ("ready", [], None)
+
+        def get_preview_state(self, node):
+            return ("ready", payload.text)
+
+        def get_preview_payload(self, node):
+            return payload
+
+        def request_children(self, node, **kw):
+            pass
+
+        def request_preview(self, node, **kw):
+            pass
+
+    state = BrowserState(root=root, loader=_PayloadLoader(), base_url=base)
+    console = Console(width=120, height=30, force_terminal=True, color_system="truecolor")
+
+    # Initial frame registers hydrated inline image header as a focusable link.
+    _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    assert len(state._preview_links) == 1
+    lnk = state._preview_links[0]
+    assert lnk.url == browser_img
+    assert lnk.local_path == img_path
+    assert lnk.line == 1
+
+    # Pressing f stays in focus mode after re-render and shows O in footer controls.
+    state.handle_key("f")
+    rows_focus, _ = _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    assert state.link_mode == "focus"
+    assert "[LINKS]" in rows_focus[1]
+    assert "Enter/O/y/u/Esc" in rows_focus[-2]
+    rows_wide, _ = _cli_browser._build_frame_rows(state, console, size=(160, 30))
+    assert "O local" in rows_wide[-2]
+
+    # Pressing O in focus mode stages the image read-only (0o444) and opens it.
+    assert state.handle_key("O") == "open_focused_link_local"
+    open_cache = ClipboardStagingCache(cache_dir=tmp_path / "open_cache", read_only=True)
+    opened: list[Path] = []
+    _cli_browser._run_open_link_local_action(
+        state,
+        opener=lambda p: (opened.append(p) or True, "ok"),
+        open_cache=open_cache,
+    )
+    assert len(opened) == 1
+    assert opened[0].name == "bottle (1).jpg"
+    assert stat.S_IMODE(opened[0].stat().st_mode) == 0o444
+    assert state.status == "Opened bottle (1).jpg (read-only; press d to save)"
+
+    # Switching to list view preserves local_path and supports O as well.
+    state.handle_key("u")
+    assert state.link_mode == "list"
+    assert state.focused_link() is not None
+    assert state.focused_link().local_path == img_path
+    assert state.handle_key("O") == "open_focused_link_local"
+    opened_list: list[Path] = []
+    _cli_browser._run_open_link_local_action(
+        state,
+        opener=lambda p: (opened_list.append(p) or True, "ok"),
+        open_cache=open_cache,
+    )
+    assert len(opened_list) == 1
+
+    # Normal web link without local_path reports a clear light status on O.
+    state._preview_links = [
+        _cli_browser._PreviewLink(url="https://example.org", label="Example", line=0, col_start=0, col_end=7)
+    ]
+    state.link_mode = "focus"
+    state.link_cursor = 0
+    _cli_browser._run_open_link_local_action(
+        state,
+        opener=lambda p: (opened_list.append(p) or True, "ok"),
+        open_cache=open_cache,
+    )
+    assert state.status == "Not a cached local image; press o to open in browser."
+    assert len(opened_list) == 1
+
+
+def test_link_mode_no_fallback_after_zero_link_render_and_rebuild_on_exit():
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser, _cli_preview
+    from e3_sdk._cli_clipboard import BrowseCopyConfig
+
+    base = "https://e3.example"
+    md_with_img = f"Notice\n\n![pic]({base}/pic.png)\n"
+    leaf = VfsNode(id="item1", label="Notice", kind="discussion", preview_loader=lambda: md_with_img)
+    root = VfsNode(id="root", label="announcements", kind="dir", is_dir=True, children_loader=lambda: [leaf])
+
+    current_payload = {"val": _cli_preview.PreviewPayload(mode="markdown", text="Plain text only.")}
+
+    class _DynLoader:
+        def get_children_state(self, node):
+            return ("ready", [leaf], None) if node.id == "root" else ("ready", [], None)
+
+        def get_preview_state(self, node):
+            return ("ready", current_payload["val"].text)
+
+        def get_preview_payload(self, node):
+            return current_payload["val"]
+
+        def request_children(self, node, **kw):
+            pass
+
+        def request_preview(self, node, **kw):
+            pass
+
+    state = BrowserState(
+        root=root,
+        loader=_DynLoader(),
+        base_url=base,
+        copy_config=BrowseCopyConfig(link_auto_expand=True),
+    )
+    console = Console(width=120, height=30, force_terminal=True, color_system="truecolor")
+
+    # 1. After rendering a 0-link preview, even if underlying raw text has markdown links,
+    #    _ensure_preview_links_fallback must NOT override the synced 0-link result.
+    _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    assert state._preview_links == []
+    assert state._preview_links_synced_key == ("item1", False, 1)
+    # Force preview text to contain a link without re-rendering first:
+    current_payload["val"] = _cli_preview.PreviewPayload(mode="markdown", text=md_with_img)
+    assert state.enter_link_mode("focus") is False
+    assert state.link_mode is None
+    assert state.status == "No links in preview."
+
+    # 2. Switching preview mode (m) clears _preview_links_synced_key so fallback works again.
+    state.handle_key("m")
+    assert state._preview_links_synced_key is None
+    assert state.enter_link_mode("focus") is True
+    assert state.link_mode == "focus"
+    assert state.wide_preview is True
+
+    # 3. If links disappear on the next rendered frame, _build_frame_rows exits link mode
+    #    and rebuilds so neither [LINKS] nor yellow border remains in the returned frame.
+    current_payload["val"] = _cli_preview.PreviewPayload(mode="markdown", text="No links now.")
+    rows_rebuilt, _ = _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    assert state.link_mode is None
+    assert state.wide_preview is False
+    assert "[LINKS]" not in rows_rebuilt[1]
+    assert "\x1b[33m╭" not in rows_rebuilt[3]
+    # Dual-pane restored (both announcements list border and Preview border appear on row 3).
+    assert "announcements (1)" in rows_rebuilt[3]
+    assert "Preview: Notice" in rows_rebuilt[3]
+
+
+def test_target_change_restores_auto_expanded_wide_preview_before_layout():
+    from rich.console import Console
+
+    from e3_sdk import _cli_browser
+    from e3_sdk._cli_clipboard import BrowseCopyConfig
+
+    leaf1 = VfsNode(id="l1", label="First", kind="discussion", preview_loader=lambda: "See https://example.org")
+    leaf2 = VfsNode(id="l2", label="Second", kind="discussion", preview_loader=lambda: "No links")
+    root = VfsNode(id="root", label="announcements", kind="dir", is_dir=True, children_loader=lambda: [leaf1, leaf2])
+
+    state = BrowserState(
+        root=root,
+        copy_config=BrowseCopyConfig(link_auto_expand=True),
+    )
+    console = Console(width=120, height=30, force_terminal=True, color_system="truecolor")
+
+    _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    assert state.enter_link_mode("focus") is True
+    assert state.wide_preview is True
+    assert state._link_auto_expanded is True
+
+    # Move cursor to leaf2 and render; frame must already be dual-pane (not wide_preview).
+    state.move(1)
+    assert state.highlighted is leaf2
+    rows, _ = _cli_browser._build_frame_rows(state, console, size=(120, 30))
+    assert state.link_mode is None
+    assert state.wide_preview is False
+    assert state._link_auto_expanded is False
+    assert "[LINKS]" not in rows[1]
+    assert "announcements (2)" in rows[3]
+    assert "Preview: Second" in rows[3]
+
+
+
 

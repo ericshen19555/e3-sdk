@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from e3_sdk._cli_cache import CachingMoodleClient
 from e3_sdk._cli_clipboard import (
@@ -207,6 +207,7 @@ class _PreviewLink:
     col_start: int
     col_end: int
     spans: tuple[tuple[int, int, int], ...] = ()
+    local_path: Path | None = None
 
     def __post_init__(self) -> None:
         if not self.spans:
@@ -221,6 +222,7 @@ class _UniqueLink:
     label: str
     count: int
     first_index: int
+    local_path: Path | None = None
 
 
 _BARE_URL_RE = re.compile(r"https?://[^\s<>\"'）)】\]]+")
@@ -463,18 +465,21 @@ def _build_unique_links(links: Sequence[_PreviewLink]) -> list[_UniqueLink]:
     for idx, lnk in enumerate(links):
         if lnk.url not in info:
             order.append(lnk.url)
-            info[lnk.url] = [lnk.label, 1, idx]
+            info[lnk.url] = [lnk.label, 1, idx, lnk.local_path]
         else:
             entry = info[lnk.url]
             entry[1] += 1
             if (not entry[0] or entry[0] == lnk.url) and lnk.label and lnk.label != lnk.url:
                 entry[0] = lnk.label
+            if entry[3] is None and lnk.local_path is not None:
+                entry[3] = lnk.local_path
     return [
         _UniqueLink(
             url=url,
             label=str(info[url][0] or url),
             count=int(info[url][1]),
             first_index=int(info[url][2]),
+            local_path=info[url][3],
         )
         for url in order
     ]
@@ -1820,6 +1825,7 @@ class BrowserState:
     _last_preview_max_scroll: int | None = None
     _last_help_max_scroll: int = 0
     _last_preview_node_id: str | None = None
+    _preview_links_synced_key: tuple[str, bool, int] | None = None
     loader: _AsyncVfsLoader | None = field(default=None, repr=False)
     spinner_tick: int = 0
     _clock: Callable[[], float] = field(default=time.monotonic, repr=False)
@@ -2440,14 +2446,22 @@ class BrowserState:
             idx = max(0, min(self.link_list_cursor, len(self._unique_links) - 1))
             self.link_list_cursor = idx
             u = self._unique_links[idx]
-            return _PreviewLink(url=u.url, label=u.label, line=0, col_start=0, col_end=0)
+            return _PreviewLink(
+                url=u.url,
+                label=u.label,
+                line=0,
+                col_start=0,
+                col_end=0,
+                local_path=u.local_path,
+            )
         return None
 
     def _ensure_preview_links_fallback(self) -> None:
         """Populate links from preview text when no rendered frame has extracted them yet."""
-        if self._preview_links:
-            return
         target = self.highlighted or self.current_node
+        sync_key = (target.id, self.raw_preview, self.pdf_page)
+        if self._preview_links or self._preview_links_synced_key == sync_key:
+            return
         chunks: list[str] = []
         header_md = str(target.meta.get("dir_preview_header") or "").strip()
         if header_md:
@@ -2469,6 +2483,7 @@ class BrowserState:
         if target.id != self._last_preview_node_id:
             self._preview_links = []
             self._unique_links = []
+            self._preview_links_synced_key = None
             self._last_preview_node_id = target.id
         self._ensure_preview_links_fallback()
         if not self._preview_links:
@@ -2883,6 +2898,8 @@ class BrowserState:
                 return None
             if key in ("ENTER", "o"):
                 return "open_focused_link"
+            if key == "O":
+                return "open_focused_link_local"
             if key == "y":
                 return "copy_focused_link"
             if self.link_mode == "focus":
@@ -3036,6 +3053,9 @@ class BrowserState:
             self.raw_preview = not self.raw_preview
             self.preview_scroll = 0
             self._last_preview_max_scroll = None
+            self._preview_links = []
+            self._unique_links = []
+            self._preview_links_synced_key = None
             self.set_status(
                 "Preview: raw text" if self.raw_preview else "Preview: formatted",
                 kind="light",
@@ -3047,6 +3067,9 @@ class BrowserState:
                 self.pdf_page -= 1
                 self.preview_scroll = 0
                 self._last_preview_max_scroll = None
+                self._preview_links = []
+                self._unique_links = []
+                self._preview_links_synced_key = None
                 self.set_status(f"PDF page {self.pdf_page}/{payload.pdf_pages}", kind="light")
             return None
         if key == "]":
@@ -3055,6 +3078,9 @@ class BrowserState:
                 self.pdf_page += 1
                 self.preview_scroll = 0
                 self._last_preview_max_scroll = None
+                self._preview_links = []
+                self._unique_links = []
+                self._preview_links_synced_key = None
                 self.set_status(f"PDF page {self.pdf_page}/{payload.pdf_pages}", kind="light")
             return None
         if key == "J":
@@ -3183,7 +3209,7 @@ def _help_text() -> str:
         "  J / K             Scroll preview pane (up to 8 lines)\n"
         "  Tab               Toggle wide preview\n"
         "  m                 Toggle raw / formatted preview\n"
-        "  f                 Focus preview links (1-9 jump, Enter/o open, y copy)\n"
+        "  f                 Focus preview links (1-9 jump, Enter/o open, O local img, y copy)\n"
         "  u                 Unique links list view\n"
         "  o                 Open current item in browser (or local if configured)\n"
         "  O                 Open remote file read-only locally (or browser if inverted)\n"
@@ -4341,16 +4367,25 @@ def _format_link_footer_bar(state: BrowserState, max_w: int, console: Console) -
     lnk = state.focused_link()
     if lnk is None:
         return _style_str(_truncate_cells("No links in preview.", max_w), _THEME.text_muted, console)
+    has_local = lnk.local_path is not None
     if state.link_mode == "list":
         idx = state.link_list_cursor + 1
         total = len(state._unique_links)
-        full_controls = "  ·  Enter open · y copy · u focus · Esc"
-        short_controls = "  ·  Enter/y/u/Esc"
+        if has_local:
+            full_controls = "  ·  Enter open · O local · y copy · u focus · Esc"
+            short_controls = "  ·  Enter/O/y/u/Esc"
+        else:
+            full_controls = "  ·  Enter open · y copy · u focus · Esc"
+            short_controls = "  ·  Enter/y/u/Esc"
     else:
         idx = state.link_cursor + 1
         total = len(state._preview_links)
-        full_controls = "  ·  Enter open · y copy · u list · Esc"
-        short_controls = "  ·  Enter/y/u/Esc"
+        if has_local:
+            full_controls = "  ·  Enter open · O local · y copy · u list · Esc"
+            short_controls = "  ·  Enter/O/y/u/Esc"
+        else:
+            full_controls = "  ·  Enter open · y copy · u list · Esc"
+            short_controls = "  ·  Enter/y/u/Esc"
 
     counter = f"[{idx}/{total}] "
     badge, badge_style, _allowed = _classify_url(lnk.url, state.base_url)
@@ -4518,6 +4553,55 @@ def _format_preview_media_header(
     )
 
 
+def _format_preview_media_header_segments(
+    tag: str,
+    meta: str,
+    width: int,
+    console: Console,
+    *,
+    link_url: str | None = None,
+) -> tuple[list[Segment], int, int]:
+    """Render a ruled media chrome header as Rich segments with an optional link span."""
+    lead = "── "
+    tag_txt = f"[{tag}]"
+    lead_w = _display_width(lead)
+    tag_w = _display_width(tag_txt)
+    color_sys = _console_color_system(console)
+
+    def _seg(text: str, style_str: str, *, link: str | None = None) -> Segment:
+        if color_sys is None:
+            st: Style | None = Style(link=link) if link else None
+        else:
+            parsed = Style.parse(style_str) if style_str else Style()
+            st = parsed + Style(link=link) if link else parsed
+        return Segment(text, st)
+
+    if width <= lead_w + tag_w:
+        clipped = _truncate_cells(tag_txt, max(1, width))
+        return ([_seg(clipped, _THEME.preview_media_tag, link=link_url)], 0, _display_width(clipped))
+
+    meta_clean = meta.strip()
+    rem_after_tag = width - lead_w - tag_w
+    meta_part = ""
+    meta_w = 0
+    if meta_clean and rem_after_tag >= 2:
+        meta_truncated = _truncate_cells(meta_clean, rem_after_tag - 1)
+        meta_part = f" {meta_truncated}"
+        meta_w = _display_width(meta_part)
+
+    rem_w = width - lead_w - tag_w - meta_w
+    tail = (" " + ("─" * (rem_w - 1))) if rem_w >= 2 else ""
+    segs: list[Segment] = [
+        _seg(lead, _THEME.preview_media_meta),
+        _seg(tag_txt, _THEME.preview_media_tag, link=link_url),
+    ]
+    if meta_part:
+        segs.append(_seg(meta_part, _THEME.preview_media_meta, link=link_url))
+    if tail:
+        segs.append(_seg(tail, _THEME.preview_media_meta))
+    return (segs, lead_w, lead_w + tag_w + meta_w)
+
+
 def _build_image_visual_block(
     image_path: Path,
     meta: Mapping[str, str],
@@ -4613,6 +4697,7 @@ def _build_frame_rows(
     console: Console,
     *,
     size: tuple[int, int] | None = None,
+    _rebuilding: bool = False,
 ) -> tuple[list[str], tuple[int, int]]:
     """Build self-contained absolute-positioned ANSI row strings for the current frame."""
     if size is None:
@@ -4629,14 +4714,7 @@ def _build_frame_rows(
     inner_h = max(4, body_h - 2)  # top + bottom panel border
     state._last_inner_h = inner_h
 
-    left_w, right_w = _compute_pane_widths(
-        term_w, wide_preview=state.wide_preview, show_help=state.show_help
-    )
-
-    state._kitty_overlay = ""
-    rows: list[str] = []
-
-    # Reset link mode if highlighted target changed since last rendered frame.
+    # Reset link mode before computing pane widths so auto-expanded wide_preview restores cleanly.
     current_target_id = (state.highlighted or state.current_node).id
     if state._last_preview_node_id is not None and current_target_id != state._last_preview_node_id:
         state.exit_link_mode()
@@ -4645,7 +4723,15 @@ def _build_frame_rows(
         state.link_list_scroll = 0
         state._preview_links = []
         state._unique_links = []
+        state._preview_links_synced_key = None
     state._last_preview_node_id = current_target_id
+
+    left_w, right_w = _compute_pane_widths(
+        term_w, wide_preview=state.wide_preview, show_help=state.show_help
+    )
+
+    state._kitty_overlay = ""
+    rows: list[str] = []
 
     # Header (rows 1..3)
     sel_count = len(state.selected)
@@ -5221,19 +5307,55 @@ def _build_frame_rows(
                                                 continue
                                             i_meta = payload.inline_image_meta.get(p_val.url, {})
                                             block_start = len(built_mixed)
+                                            browser_img_url = to_browser_pluginfile_url(
+                                                p_val.url, state.base_url or None
+                                            )
+                                            img_label = (
+                                                p_val.alt
+                                                or unquote(Path(urlsplit(p_val.url).path).name)
+                                                or "image"
+                                            )
                                             block_lines, placement = _build_image_visual_block(
                                                 img_path,
                                                 i_meta,
-                                                label=p_val.alt or Path(p_val.url).name,
+                                                label=img_label,
                                                 max_cols=preview_content_w,
                                                 max_rows=inline_max_h,
                                                 caps=caps,
                                                 state=state,
                                                 console=console,
                                             )
-                                            for b_line in block_lines:
+                                            img_level = detect_image_preview_level(caps)
+                                            dims = i_meta.get("dimensions", "")
+                                            caption_parts: list[str] = []
+                                            if img_label:
+                                                caption_parts.append(img_label)
+                                            if dims:
+                                                caption_parts.append(dims)
+                                            caption_parts.append(img_level)
+                                            hdr_segs, link_start, link_end = (
+                                                _format_preview_media_header_segments(
+                                                    "IMG",
+                                                    " · ".join(caption_parts),
+                                                    preview_content_w,
+                                                    console,
+                                                    link_url=browser_img_url,
+                                                )
+                                            )
+                                            built_mixed.append(("seg", hdr_segs))
+                                            for b_line in block_lines[1:]:
                                                 built_mixed.append(("ansi", b_line))
                                             built_mixed.append(("ansi", ""))
+                                            built_links.append(
+                                                _PreviewLink(
+                                                    url=browser_img_url,
+                                                    label=img_label,
+                                                    line=block_start,
+                                                    col_start=link_start,
+                                                    col_end=link_end,
+                                                    local_path=img_path,
+                                                )
+                                            )
                                             if placement is not None:
                                                 kitty_placements.append(
                                                     _KittyPlacement(
@@ -5294,8 +5416,12 @@ def _build_frame_rows(
 
             state._preview_links = extracted_links
             state._unique_links = _build_unique_links(extracted_links)
+            if not loading_preview:
+                state._preview_links_synced_key = (target.id, state.raw_preview, state.pdf_page)
             if state.link_mode is not None and not extracted_links:
                 state.exit_link_mode()
+                if not _rebuilding:
+                    return _build_frame_rows(state, console, size=size, _rebuilding=True)
 
             if state.link_mode == "list":
                 state._kitty_overlay = ""
@@ -6503,6 +6629,85 @@ def _run_open_link_action(
         state.exit_link_mode()
 
 
+def _run_open_link_local_action(
+    state: BrowserState,
+    *,
+    opener: Callable[[Path], tuple[bool, str]] | None = None,
+    loader: _AsyncVfsLoader | None = None,
+    open_cache: ClipboardStagingCache | None = None,
+) -> None:
+    """Stage a cached inline image from Link Mode read-only and open it locally."""
+    lnk = state.focused_link()
+    if lnk is None:
+        state.set_status("No link focused.", kind="light")
+        return
+    if lnk.local_path is None or not lnk.local_path.is_file():
+        state.set_status(
+            "Not a cached local image; press o to open in browser.",
+            kind="light",
+        )
+        return
+    if opener is None and is_ssh_session():
+        state.set_status("Skipped local open (SSH session); press d to download.", kind="light")
+        return
+
+    filename = unquote(Path(urlsplit(lnk.url).path).name) or lnk.local_path.name
+    max_file_bytes = state.copy_config.max_file_bytes
+    eff_open_cache = (
+        open_cache
+        if open_cache is not None
+        else (
+            loader._open_cache
+            if loader is not None and hasattr(loader, "_open_cache")
+            else ClipboardStagingCache(
+                cache_dir=default_open_cache_dir(),
+                max_bytes=state.copy_config.cache_bytes,
+                read_only=True,
+            )
+        )
+    )
+    eff_opener = open_path if opener is None else opener
+    try:
+        src_size = lnk.local_path.stat().st_size
+        if src_size > max_file_bytes:
+            state.set_status(
+                f"File too large (> {state.copy_config.max_file_mb} MB); press d to download.",
+                kind="sticky",
+            )
+            return
+        if src_size > eff_open_cache.max_bytes:
+            state.set_status(
+                f"File exceeds {eff_open_cache.max_bytes // (1024 * 1024)} MB cache limit;"
+                " tune E3_COPY_CACHE_MB or press d.",
+                kind="sticky",
+            )
+            return
+        staged_path, _ = eff_open_cache.stage_from_file(
+            lnk.local_path,
+            cache_key=lnk.url,
+            filename=filename,
+            allow_evict_protected=True,
+        )
+    except OSError as exc:
+        state.set_status(f"Open failed: {exc}", kind="sticky", level="error")
+        return
+
+    if staged_path is None:
+        state.set_status("Open failed: could not stage file.", kind="sticky", level="error")
+        return
+
+    ok, msg = eff_opener(staged_path)
+    if ok:
+        state.set_status(
+            f"Opened {staged_path.name} (read-only; press d to save)",
+            kind="sticky",
+        )
+        if state.copy_config.link_exit_on_open:
+            state.exit_link_mode()
+    else:
+        state.set_status(msg, kind="light", level="error")
+
+
 def _run_copy_link_action(
     state: BrowserState,
     *,
@@ -7151,6 +7356,9 @@ def run_browser(
                         action = None
                     elif action == "open_focused_link":
                         _run_open_link_action(state, client=client, loader=loader)
+                        action = None
+                    elif action == "open_focused_link_local":
+                        _run_open_link_local_action(state, loader=loader)
                         action = None
                     elif action == "open_in_browser":
                         _run_open_browser_action(state, client=client, loader=loader)
