@@ -6938,6 +6938,57 @@ def test_build_frame_rows_is_strictly_read_only_on_state():
     assert state._preview_links_synced_key == ("a2", False, 1)
 
 
+def test_async_loader_cached_markdown_inline_image_preserves_meta() -> None:
+    import time
+
+    from e3_sdk._cli_browser import _AsyncVfsLoader
+    from e3_sdk._cli_preview import TerminalCapabilities
+
+    png_bytes = _make_test_png(12, 8)
+    img_url = "https://e3.nycu.edu.tw/pluginfile.php/1/mod_page/content/0/cached.png"
+    md = f"Header\n\n![cached]({img_url})\n"
+
+    class _NoFetchClient:
+        base_url = "https://e3.nycu.edu.tw"
+
+        def fetch_bytes(self, url: str, *, max_bytes: int | None = None) -> bytes:
+            raise AssertionError(f"Unexpected network fetch for cached image: {url}")
+
+    caps = TerminalCapabilities(
+        color_system="truecolor",
+        no_color=False,
+        kitty_graphics=True,
+        has_pdftoppm=False,
+        has_pdftotext=False,
+        has_pdfinfo=False,
+        has_mutool=False,
+        has_chafa=False,
+    )
+    node = VfsNode(id="md:cached", label="note.md", kind="page", preview_loader=lambda: md)
+    loader = _AsyncVfsLoader(client=_NoFetchClient(), caps=caps)
+    try:
+        # Pre-seed PreviewTempCache so Stage 2 takes the cached hit path only.
+        loader._temp_cache.put_bytes(png_bytes, cache_key=f"img:{img_url}", suffix=".png")
+        loader.request_preview(node, refresh=False)
+        deadline = time.monotonic() + 3.0
+        payload = None
+        while time.monotonic() < deadline:
+            payload = loader.get_preview_payload(node)
+            if payload is not None and img_url in payload.inline_images:
+                break
+            time.sleep(0.02)
+        assert payload is not None
+        assert img_url in payload.inline_images
+        meta = payload.inline_image_meta.get(img_url)
+        assert meta is not None
+        assert meta.get("width") == "12"
+        assert meta.get("height") == "8"
+        assert meta.get("dimensions") == "12x8"
+    finally:
+        loader.close()
+
+
+
 
 
 

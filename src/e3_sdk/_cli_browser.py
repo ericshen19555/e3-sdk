@@ -78,6 +78,7 @@ from e3_sdk._cli_preview import (
     extract_markdown_image_urls,
     fetch_markdown_inline_images,
     fit_image_cells,
+    inspect_image_basic,
     is_pdf_filename,
     is_text_previewable,
     load_remote_file_preview,
@@ -1091,10 +1092,17 @@ class _AsyncVfsLoader:
                 img_urls = extract_markdown_image_urls(text)
                 if img_urls:
                     cached_imgs: dict[str, Path] = {}
+                    cached_metas: dict[str, dict[str, str]] = {}
                     for img_url in img_urls:
                         existing = self._temp_cache.get_existing(f"img:{img_url}")
                         if existing is not None:
                             cached_imgs[img_url] = existing
+                            try:
+                                cached_metas[img_url] = inspect_image_basic(
+                                    existing.read_bytes(), filename=existing.name
+                                )
+                            except OSError:
+                                cached_metas[img_url] = {}
                     if cached_imgs:
                         base_badge = payload.badge if payload is not None else ""
                         with self._lock:
@@ -1104,6 +1112,7 @@ class _AsyncVfsLoader:
                                     mode="markdown",
                                     badge=base_badge,
                                     inline_images=dict(cached_imgs),
+                                    inline_image_meta=dict(cached_metas),
                                 )
                                 self._mark_dirty()
                     needs_fetch = refresh or len(cached_imgs) < len(img_urls)
